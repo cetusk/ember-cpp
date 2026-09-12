@@ -1,0 +1,8 @@
+Internal ctest changing into directory: C:/repo/build/msvc-stage3/build
+Test project C:/repo/build/msvc-stage3/build
+    Start 1: a0_smoke
+1/1 Test #1: a0_smoke .........................   Passed    0.01 sec
+
+100% tests passed, 0 tests failed out of 1
+
+Total Test time (real) =   0.03 sec

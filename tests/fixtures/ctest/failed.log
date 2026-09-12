@@ -1,0 +1,8 @@
+Test project C:/repo/build/msvc-stage3/build
+    Start 1: a0_smoke
+1/1 Test #1: a0_smoke .........................***Failed    0.01 sec
+
+0% tests passed, 1 tests failed out of 1
+
+The following tests FAILED:
+	  1 - a0_smoke (Failed)

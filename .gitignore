@@ -1,0 +1,68 @@
+# --- ビルド生成物 -----------------------------------------------------------
+build/
+*.o
+*.a
+*.so
+__pycache__/
+
+# --- 外部配布物（リポジトリに入れない） -------------------------------------
+#
+# EMBER 論文 PDF・ACM/研究室配布の補足資料（benchmark-cases.json、画像、字幕）。
+# 再配布ライセンスが MIT と別なので同梱しない（docs/HANDOVER.md §7）。
+# 取得元と SHA-256 は docs/CATCHUP_REVIEW.md §1・R6・§7.3 に記録。
+/external/
+
+# Thingi10K のモデルなど、取得して使う外部データの置き場（将来用）。
+# 各モデルのライセンスは Thingi10K のメタデータに従い、同梱しない。
+/data/
+
+# --- 作業文書・エージェント設定（ソフトウェアの一部ではない） ---------------
+#
+# 作業者（AI エージェント）向けの指示書と起動ラッパ。
+# このソフトウェアを読む人には関係しない。
+CLAUDE.md
+AGENTS.md
+.claude/
+.codex/
+claude_sandbox.bat
+codex_sandbox.bat
+
+# --- 内部保全（公開対象から外す） -------------------------------------------
+#
+# 作業の経過記録（引継ぎ・日誌・進捗・レビュー）は、ソフトウェアの一部ではない。
+# 原本は手元に残し、追跡対象から外す。
+# ★ ここに挙げたものは削除しない。追跡しないだけである。
+
+# 引継ぎ・実装日誌・進捗
+/docs/HANDOVER.md
+/docs/IMPL.md
+/docs/PROGRESS.md
+
+# 担当間のレビュー文書
+/docs/ARITHMETIC_REVIEW.md
+/docs/BENCH_REVIEW.md
+/docs/CATCHUP_REVIEW.md
+/docs/CODE_REVIEW.md
+/docs/NEXT_PLANS_REVIEW.md
+/docs/PMU_MSVC_REVIEW.md
+
+# 公開安全監査の文書（本監査の報告と適用整理）
+/docs/PUBLICATION_SAFETY_AUDIT.md
+/docs/PUBLICATION_SAFETY_REVIEW.md
+
+# 次工程計画
+/docs/NEXT_PLANS.md
+
+# 現在の形では内部保全（必要な技術的結論は公開用文書へ別途整理する）
+/docs/NOTE_C4.md
+/docs/BENCH_C5_PLAN.md
+
+# --- 公開用の整理が済むまで登録しない ---------------------------------------
+#
+# 技術仕様だが、承認履歴・担当間レビューへの参照が混在している
+# （SPEC 43 行 / ARITHMETIC_BOUNDS 41 行 / BENCH_SPEC 8 行）。
+# ★ 原本は残す。技術仕様・根拠・再現手順・未完了範囲を保ったまま、
+#    内部のやり取りを分離した別成果物を作ってから登録する。
+/docs/SPEC.md
+/docs/ARITHMETIC_BOUNDS.md
+/docs/BENCH_SPEC.md
