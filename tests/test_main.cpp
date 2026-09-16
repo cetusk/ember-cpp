@@ -4253,9 +4253,10 @@ static void a5_generate() {
           const bool payload_ok = diag.has_main_axis && diag.main_axis == 2 &&
                                   diag.has_last_scale && diag.last_k == 54 &&
                                   diag.last_offset_i == 1 && diag.alternative_tries == 1;
-          CHECK(diag.main_axis == 2);
-          CHECK(diag.last_k == 54);
-          CHECK(diag.last_offset_i == 1);
+          // ★ CHECK は停止しないので、有効フラグが偽のときに値の比較へ進ませない。
+          CHECK(diag.has_main_axis && diag.main_axis == 2);
+          CHECK(diag.has_last_scale && diag.last_k == 54);
+          CHECK(diag.has_last_scale && diag.last_offset_i == 1);
           if (payload_ok) bump("a5g_diag_payload_expected");
         }
 
@@ -4659,7 +4660,7 @@ static void a5_generate() {
             CHECK(diag.alternative_tries >= 1);
             CHECK(diag.interior_accepted >= 1);
             CHECK(diag.has_main_axis);
-            CHECK(diag.main_axis == 2);  // 支持は z=0（法線 +z）
+            CHECK(diag.has_main_axis && diag.main_axis == 2);  // 支持は z=0（法線 +z）
             // ★ bump の条件は CHECK と【同じ】にする。片方だけ弱いと、
             //   「番人が発火した＝その機構が働いた」という読み方が成立しなくなる。
             // 公開した前後 WNV（この配置の期待値）
@@ -4674,6 +4675,205 @@ static void a5_generate() {
             if (promoted) bump("a5g_edge_bound_promoted");
           }
         }
+      }
+    }
+  }
+
+  // ---- D1: 同頂点の第 2 試行へ到達することと、その予算消費 ----------------------
+  //
+  // ★ 葉は【有効な凸多角形】で、境界は実際の辺の巡回列である（SPEC 版0.12 §190 の契約）。
+  //   領域: {0 <= x <= 1, 0 <= y <= h}、h = 2^-54。葉の支持は z=0。
+  //   隣接交点は (1,0) / (1,h) / (0,h) / (0,0) の 4 頂点で、すべて全半空間の内にある。
+  //
+  // ★ 第 1 候補が棄却される理由は【等式】である（近似の大小比較ではない）。
+  //   下辺 y>=0 は係数 (0,-1,0) なので push_scaled_offset_max_k は k=54 を選ぶ
+  //   （2^54 <= N = 8V^2 < 2^55）。拡大後の半空間は y >= offset * 2^-54 になる。
+  //   - 試行 0（offset は (1,1) 固定）: 候補は (1-h, h)。y = h は【上辺の上】なので
+  //     classify が 0 を返し、is_strict_interior は偽 → interior_outside。
+  //   - 試行 1（種 12345・offset_limit=8 の LCG から offset = 5, 4）: 候補は (1-4h, 5h)。
+  //     y = 5h > h なので【領域の外】 → interior_outside。
+  //   ★ 頂点 1（右辺と上辺）は別の理由で落ちる。2 枚目の基底が上辺 (0, 2^54, 0, -1) なので
+  //     |2^54 * 2^k| <= N から k=54..1 はすべて失敗し、k=0 が選ばれる。拡大後は y <= 0 で、
+  //     候補は (1-h, 0)。今度は【下辺の上】に載って棄却される（理由コードは同じ interior_outside）。
+  //     頂点 2 は (h, 0) で下辺上、頂点 3 は (h, h) で上辺上。
+  //   ★ したがってどの頂点でも棄却され、段 1 は成功せず exhausted になる。
+  //
+  // ★ 最大 k は定数項の制約にも依る（push_scaled_offset は |d*2^k + offset| <= D も見る）。
+  //   この配置では d が 0 か -1 なので効かないが、「係数だけで決まる」わけではない。
+  //
+  // ★ 検出器: attempts_per_vertex だけを変えて呼び、last_offset_i で識別する。
+  //   計数は同じ値になるので、【試行 0 のオフセットが (1,1) 固定】であることを使う。
+  {
+    std::vector<SupportPlane> v;
+    v.reserve(32);
+    Box box;
+    bool ok = true;
+    ok = ok && g_push_axis(&v, 2, 0, 1);   // 0: z=0（法線 +z）＝葉の支持
+    ok = ok && g_push_axis(&v, 1, 0, -1);  // 1: 境界 0 ＝ 下辺 y>=0
+    ok = ok && g_push_axis(&v, 0, 1, 1);   // 2: 境界 1 ＝ 右辺 x<=1
+    // 3: 境界 2 ＝ 上辺 y <= 2^-54（2^54 * y - 1 <= 0）。★ 既存の入口で作る
+    {
+      BoundedInt<56> zero56, cy;
+      const bool okc = BoundedInt<56>::try_from_i64(static_cast<std::int64_t>(1) << 54, cy);
+      BoundedInt<84> dm1;
+      const bool okd = BoundedInt<84>::try_from_i64(-1, dm1);
+      CHECK(okc && okd);
+      ok = ok && okc && okd;
+      if (ok) {
+        Fallible<SupportPlane, PlaneEntryError> top =
+            Entry::make_plane(zero56, cy, zero56, dm1);
+        CHECK(top.ok());
+        if (top.ok()) v.push_back(top.value());
+        else ok = false;
+      }
+    }
+    ok = ok && g_push_axis(&v, 0, 0, -1);  // 4: 境界 3 ＝ 左辺 x>=0
+    ok = ok && g_make_box(&v, -2, 2, &box);  // 5..10
+    ok = ok && g_push_axis(&v, 0, 0, 1);   // 11: x=0
+    ok = ok && g_push_axis(&v, 1, 0, 1);   // 12: y=0
+    ok = ok && g_push_axis(&v, 2, 1, 1);   // 13: z=1
+    CHECK(ok);
+    if (ok) {
+      const int prefix = static_cast<int>(v.size());
+      SupportPlane proto = v[0];  // ★ 充填構築の原型（自己参照の resize を避ける）
+      v.resize(static_cast<std::size_t>(prefix) + 160, proto);
+      SupportPlane* planes = v.data();
+      const BoundKind bk[4] = {BoundKind::support, BoundKind::support, BoundKind::support,
+                               BoundKind::support};
+      int bidx[4] = {1, 2, 3, 4};  // 巡回順: 下辺 → 右辺 → 上辺 → 左辺
+      PolygonBounds pb;
+      pb.kind = bk; pb.index = bidx; pb.edges = nullptr; pb.supports = planes; pb.count = 4;
+      std::int64_t dw[1] = {1};
+      SoupFace face;
+      face.bounds = pb; face.support_index = 0; face.dw = dw; face.id = 1;
+      Soup soup;
+      soup.faces = &face; soup.count = 1; soup.dim = 1;
+      PlaneArrays pl;
+      pl.edges = nullptr; pl.supports = planes;
+      // ★ 契約の確認を試験でも行う（手計算だけで済ませない）。
+      //   列挙器が見るのは【交点の一意性】だけなので、「隣接交点が全半空間の内にある」は
+      //   locate_in_bounds で別に確かめる（非正なら内か境界上）。
+      bool verts_ok = true;
+      {
+        VertexSlot probe[4];
+        Fallible<int, VertexEnumError> vr = enumerate_vertices(planes[0], pb, probe, 4);
+        CHECK(vr.ok());
+        verts_ok = vr.ok() && vr.value() == 4;
+        CHECK(verts_ok);
+        if (verts_ok) {
+          for (int i = 0; i < 4; ++i) {
+            CHECK(probe[i].written());
+            const int loc = probe[i].written()
+                                ? detail_a5g::locate_in_bounds(probe[i].point(), pl, pb)
+                                : 1;
+            CHECK(loc <= 0);
+            if (!probe[i].written() || loc > 0) verts_ok = false;
+          }
+        }
+        CHECK(verts_ok);
+      }
+      Fallible<HomogeneousPoint, IntersectError> ri =
+          intersect_3_planes(planes[11], planes[12], planes[13]);  // (0,0,1)
+      CHECK(ri.ok());
+      if (verts_ok && ri.ok()) {
+        DefinedPoint ref;
+        ref.slot.assign(ri.value());
+        ref.def[0] = 11; ref.def[1] = 12; ref.def[2] = 13;
+        std::int64_t wref[1] = {0};
+        LocalContext ctx;
+        ctx.soup = soup; ctx.pl = pl; ctx.box = box; ctx.reference = ref;
+        ctx.w_ref = wref; ctx.dim = 1;
+        VertexSlot pts[16];
+        VertexSlot verts[8];
+        PathSegment segs[3];
+        std::int64_t wbuf[3] = {0, 0, 0};
+        Workspace ws;
+        ws.store.planes = planes; ws.store.prefix_count = prefix; ws.store.used = prefix;
+        ws.store.capacity = static_cast<int>(v.size());
+        ws.points = pts; ws.point_capacity = 16;
+        ws.vertices = verts; ws.vertex_capacity = 8;
+        ws.segs = segs; ws.seg_capacity = 3;
+        ws.w = wbuf; ws.w_capacity = 3;
+        CandidateBudget base;
+        base.interior_candidates = 2; base.reference_candidates = 4; base.path_candidates = 40;
+        base.attempts_per_vertex = 1; base.seed = 12345u; base.offset_limit = 8;
+        base.use_fp_heuristic = false;  // ★ 段 0 を空にする（丸め候補を混ぜない）
+        base.trap_assurance = FpTrapAssurance::caller_guarantees_non_trapping;
+
+        // 3 通りを同じ手順で回す。tries は消費する内点候補の数、off は最後の試行のオフセット。
+        struct D1Case { int attempts; int interior; int tries; std::int64_t off; };
+        const D1Case cases[3] = {
+            {1, 2, 2, 1},  // A: 頂点 0・試行 0 → 頂点 1・試行 0（どちらも offset 1）
+            {2, 2, 2, 5},  // B: 頂点 0・試行 0 → ★ 頂点 0・試行 1（offset 5）
+            {2, 3, 3, 1},  // C: 予算 3。頂点 0 の 2 回 ＋ 頂点 1・試行 0（最後は offset 1 へ戻る）
+        };
+        int d1_ok = 0;
+        for (int ci = 0; ci < 3; ++ci) {
+          CandidateBudget b = base;
+          b.attempts_per_vertex = cases[ci].attempts;
+          b.interior_candidates = cases[ci].interior;
+          GenerationDiagnostics d;
+          LeafOutcome o;
+          BudgetState bs;
+          std::int64_t wf[1] = {9}, wb[1] = {9};
+          VertexSlot ip;
+          Workspace wsi = ws;
+          wsi.store.used = prefix;
+          Fallible<Completion, GenerationError> r =
+              classify_leaf(ctx, b, 0, pb, true, &wsi, &o, wf, wb, &bs, &ip, &d);
+          CHECK(r.ok());
+          if (!r.ok()) continue;
+          // 内点が 1 つも採れず、予算を使い切って終わる
+          CHECK(r.value() == Completion::exhausted);
+          CHECK(!o.published);
+          CHECK(!ip.written());          // 未公開なら採用内点は書かれない
+          CHECK(wf[0] == 9 && wb[0] == 9);
+          // 段 0 は空（FP の計装が 1 つも動いていない）
+          CHECK(d.fp_env_checks == 0);
+          CHECK(d.heuristic_candidates == 0);
+          bool probes_zero = true;
+          for (int i = 0; i < kFpProbeCount; ++i)
+            if (d.probe_runs[i] != 0) probes_zero = false;
+          CHECK(probes_zero);
+          // 段 1 は走ったが、どの候補も厳密内部に入らなかった
+          CHECK(d.alternative_tries == static_cast<std::uint64_t>(cases[ci].tries));
+          CHECK(d.rejections[static_cast<int>(RejectReason::interior_outside)] ==
+                static_cast<std::uint64_t>(cases[ci].tries));
+          CHECK(d.interior_accepted == 0);
+          CHECK(d.rejections[static_cast<int>(RejectReason::budget_exhausted)] >= 1);
+          // ★ 内点が採れていないので、経路の段へは 1 度も進んでいない（間接ではなく直接見る）
+          CHECK(d.path_candidates == 0);
+          CHECK(d.trace_calls == 0);
+          CHECK(bs.path_left == b.path_candidates);
+          // ★ 平面は作れている（has_last_scale が偽だと last_offset_i が前回値のまま残り、
+          //   識別子が死ぬ。ここを明示で検査する）
+          // ★ CHECK は停止しないので、有効フラグが偽のときに値の比較へ進ませない。
+          //   零初期化はされるが、「未設定の 0」と「設定された 0」を混ぜて読まない。
+          CHECK(d.has_last_scale);
+          CHECK(d.has_last_scale && d.last_offset_i == cases[ci].off);
+          // ★ 予算の消費（残りは 0）
+          CHECK(bs.interior_left == 0);
+          CHECK(d.has_main_axis);
+          CHECK(d.has_main_axis && d.main_axis == 2);
+          const bool case_ok =
+              r.value() == Completion::exhausted && !o.published && !ip.written() &&
+              wf[0] == 9 && wb[0] == 9 && d.fp_env_checks == 0 &&
+              d.heuristic_candidates == 0 && probes_zero &&
+              d.alternative_tries == static_cast<std::uint64_t>(cases[ci].tries) &&
+              d.rejections[static_cast<int>(RejectReason::interior_outside)] ==
+                  static_cast<std::uint64_t>(cases[ci].tries) &&
+              d.interior_accepted == 0 && d.has_last_scale &&
+              d.last_offset_i == cases[ci].off && bs.interior_left == 0 &&
+              d.has_main_axis && d.main_axis == 2 &&
+              d.rejections[static_cast<int>(RejectReason::budget_exhausted)] >= 1 &&
+              d.path_candidates == 0 && d.trace_calls == 0 &&
+              bs.path_left == b.path_candidates;
+          if (case_ok) ++d1_ok;
+        }
+        // ★ 3 通りそろって初めて発火する。B だけが last_offset_i != 1 になり、
+        //   それは【同じ頂点の第 2 試行】でしか起こらない。
+        CHECK(d1_ok == 3);
+        if (d1_ok == 3) bump("a5g_interior_second_attempt");
       }
     }
   }
@@ -5607,7 +5807,7 @@ static void a5_generate() {
               CHECK(dd.trace_calls == 1);
               CHECK(dd.published == 0);
               CHECK(dd.has_last_error);
-              CHECK(dd.last_error == GenerationError::internal_inconsistency);
+              CHECK(dd.has_last_error && dd.last_error == GenerationError::internal_inconsistency);
               if (rd.has_error(GenerationError::internal_inconsistency) &&
                   sd.path_left == b.path_candidates - 1 && dd.trace_calls == 1)
                 bump("a5g_err_internal_inconsistency");
@@ -6503,6 +6703,8 @@ int main(int argc, char** argv) {
       "a5g_fp_probe_runs_positive", "a5g_fp_entry_round", "a5g_diag_payload_expected",
       "a5g_reject_budget_exhausted", "a5g_reject_non_unique", "a5g_reject_degenerate_segment",
       "a5g_err_internal_inconsistency", "a5g_edge_bound_promoted",
+      // ★ D1: 同頂点の第 2 試行への到達と、その予算消費（予算 2／3 の 3 通りをまとめて見る）
+      "a5g_interior_second_attempt",
   };
   std::printf("---- 経路の発火件数（*_case は固定ケースの実行回数）と到達幅 ----\n");
   for (const auto& kv : g_count) std::printf("%-32s %ld\n", kv.first.c_str(), kv.second);
