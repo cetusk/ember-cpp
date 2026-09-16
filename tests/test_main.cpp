@@ -24,6 +24,7 @@
 #include "ember/split.hpp"
 #include "ember/bsp.hpp"
 #include "ember/trace.hpp"
+#include "ember/boolean.hpp"
 #include "ember/generate.hpp"
 
 // ★ FP 異常対照でだけ使う（本番コードは MXCSR を触らない。試験側にアーキで囲って置く）
@@ -3909,6 +3910,879 @@ static void a5g_fp_anomaly_checks(const char* self) {
   if (skipped > 0) bump("a5g_fp_anomaly_skipped_note");
 }
 
+// ---- A6: 最小 Boolean 統合の固定試験 ----------------------------------------
+//
+// ★ 範囲は SPEC 版0.13 / 作業案版6。整数三角形スープ 2 個・総面数 32 以下・単一セル。
+//   空間分割・fast-path・並列化は無い。論文の性能特性は何も主張しない。
+
+using A6Tri = ember::TriangleInput;
+
+// 箱 1 個を 12 三角形にする。★ 巡回順は固定（V5-D）:
+//   面の順は -x, +x, -y, +y, -z, +z。各面の辞書順最小の頂点を 0 として外向き反時計回り、
+//   三角形は 0-1-2 と 0-2-3。これで対角線まで決まる。
+static void a6_box(std::int64_t x0, std::int64_t y0, std::int64_t z0, std::int64_t x1,
+                   std::int64_t y1, std::int64_t z1, std::vector<A6Tri>* out) {
+  const std::int64_t q[6][4][3] = {
+      {{x0, y0, z0}, {x0, y0, z1}, {x0, y1, z1}, {x0, y1, z0}},  // -x
+      {{x1, y0, z0}, {x1, y1, z0}, {x1, y1, z1}, {x1, y0, z1}},  // +x
+      {{x0, y0, z0}, {x1, y0, z0}, {x1, y0, z1}, {x0, y0, z1}},  // -y
+      {{x0, y1, z0}, {x0, y1, z1}, {x1, y1, z1}, {x1, y1, z0}},  // +y
+      {{x0, y0, z0}, {x0, y1, z0}, {x1, y1, z0}, {x1, y0, z0}},  // -z
+      {{x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1}},  // +z
+  };
+  for (int f = 0; f < 6; ++f) {
+    const int idx[2][3] = {{0, 1, 2}, {0, 2, 3}};
+    for (int t = 0; t < 2; ++t) {
+      A6Tri tri;
+      for (int k = 0; k < 3; ++k)
+        for (int c = 0; c < 3; ++c) tri.v[k][c] = q[f][idx[t][k]][c];
+      out->push_back(tri);
+    }
+  }
+}
+
+// ---- 独立判定器（V5-B）--------------------------------------------------------
+//
+// ★ 期待領域は「正面積で重ならない矩形片」と「各片の期待外向き」で持つ。
+//   出力は片ごとに GMP の有理数で照合する。面積の一致だけでは位置の一致を言えないので、
+//   包含・面積一致・対ごとの交差面積 0・期待外向き・巡回順の符号を組にする。
+struct A6Region {
+  std::int64_t n[3];  // 期待する外向き法線（整数。比例のみ照合）
+  std::int64_t d;     // 期待平面 n.x + d = 0（★ 平面への所属を厳密に見る）
+  int plane_id;       // 同一の幾何平面をまとめる印（C3 の対象を決める）
+  std::vector<std::array<std::int64_t, 3>> quad;  // 期待外向きに対して反時計回り
+};
+
+// 2 倍面積ベクトルと法線の内積（＝ 2 * 面積 * |n|）。符号も大きさも厳密。
+static void a6_measure(const std::vector<std::array<Q, 3>>& p, const std::int64_t n[3], Q* out) {
+  Q acc;
+  mpq_set_ui(acc.v, 0, 1);
+  const std::size_t m = p.size();
+  for (std::size_t i = 0; i < m; ++i) {
+    const std::array<Q, 3>& u = p[i];
+    const std::array<Q, 3>& v = p[(i + 1) % m];
+    // cross(u, v) . n
+    for (int c = 0; c < 3; ++c) {
+      const int c1 = (c + 1) % 3, c2 = (c + 2) % 3;
+      Q t1, t2, d;
+      mpq_mul(t1.v, u[static_cast<std::size_t>(c1)].v, v[static_cast<std::size_t>(c2)].v);
+      mpq_mul(t2.v, u[static_cast<std::size_t>(c2)].v, v[static_cast<std::size_t>(c1)].v);
+      mpq_sub(d.v, t1.v, t2.v);
+      Q nc;
+      mpq_set_si(nc.v, static_cast<long>(n[c]), 1);
+      mpq_mul(d.v, d.v, nc.v);
+      mpq_add(acc.v, acc.v, d.v);
+    }
+  }
+  mpq_set(out->v, acc.v);
+}
+
+static std::vector<std::array<Q, 3>> a6_rational_quad(const A6Region& r) {
+  std::vector<std::array<Q, 3>> out;
+  for (std::size_t i = 0; i < r.quad.size(); ++i) {
+    std::array<Q, 3> p;
+    for (int c = 0; c < 3; ++c)
+      mpq_set_si(p[static_cast<std::size_t>(c)].v,
+                 static_cast<long>(r.quad[i][static_cast<std::size_t>(c)]), 1);
+    out.push_back(p);
+  }
+  return out;
+}
+
+// 平面 n.x + d <= 0 の半空間で凸多角形を切る（Sutherland-Hodgman。厳密）
+static std::vector<std::array<Q, 3>> a6_clip_half(const std::vector<std::array<Q, 3>>& poly,
+                                                  const Q hn[3], const Q& hd) {
+  std::vector<std::array<Q, 3>> out;
+  const std::size_t m = poly.size();
+  if (m == 0) return out;
+  std::vector<Q> s(m);
+  for (std::size_t i = 0; i < m; ++i) {
+    Q acc;
+    mpq_set(acc.v, hd.v);
+    for (int c = 0; c < 3; ++c) {
+      Q t;
+      mpq_mul(t.v, hn[c].v, poly[i][static_cast<std::size_t>(c)].v);
+      mpq_add(acc.v, acc.v, t.v);
+    }
+    mpq_set(s[i].v, acc.v);
+  }
+  for (std::size_t i = 0; i < m; ++i) {
+    const std::size_t j = (i + 1) % m;
+    const int si = mpq_sgn(s[i].v), sj = mpq_sgn(s[j].v);
+    if (si <= 0) out.push_back(poly[i]);
+    if ((si < 0 && sj > 0) || (si > 0 && sj < 0)) {
+      Q den, t;
+      mpq_sub(den.v, s[i].v, s[j].v);
+      mpq_div(t.v, s[i].v, den.v);  // 交点 = p_i + t (p_j - p_i)
+      std::array<Q, 3> x;
+      for (int c = 0; c < 3; ++c) {
+        Q diff;
+        mpq_sub(diff.v, poly[j][static_cast<std::size_t>(c)].v,
+                poly[i][static_cast<std::size_t>(c)].v);
+        mpq_mul(diff.v, diff.v, t.v);
+        mpq_add(x[static_cast<std::size_t>(c)].v, poly[i][static_cast<std::size_t>(c)].v, diff.v);
+      }
+      out.push_back(x);
+    }
+  }
+  return out;
+}
+
+// 凸多角形 poly を、凸多角形 by（法線 n、反時計回り）で切る
+static std::vector<std::array<Q, 3>> a6_clip_poly(const std::vector<std::array<Q, 3>>& poly,
+                                                  const std::vector<std::array<Q, 3>>& by,
+                                                  const std::int64_t n[3]) {
+  std::vector<std::array<Q, 3>> cur = poly;
+  const std::size_t m = by.size();
+  for (std::size_t i = 0; i < m && !cur.empty(); ++i) {
+    const std::array<Q, 3>& p0 = by[i];
+    const std::array<Q, 3>& p1 = by[(i + 1) % m];
+    Q e[3], hn[3];
+    for (int c = 0; c < 3; ++c) mpq_sub(e[c].v, p1[static_cast<std::size_t>(c)].v,
+                                        p0[static_cast<std::size_t>(c)].v);
+    // 外向き半空間の法線 = e × n（内部が非正になる向き）
+    for (int c = 0; c < 3; ++c) {
+      const int c1 = (c + 1) % 3, c2 = (c + 2) % 3;
+      Q n1, n2, t1, t2;
+      mpq_set_si(n1.v, static_cast<long>(n[c2]), 1);
+      mpq_set_si(n2.v, static_cast<long>(n[c1]), 1);
+      mpq_mul(t1.v, e[c1].v, n1.v);
+      mpq_mul(t2.v, e[c2].v, n2.v);
+      mpq_sub(hn[c].v, t1.v, t2.v);
+    }
+    Q hd;
+    mpq_set_ui(hd.v, 0, 1);
+    for (int c = 0; c < 3; ++c) {
+      Q t;
+      mpq_mul(t.v, hn[c].v, p0[static_cast<std::size_t>(c)].v);
+      mpq_sub(hd.v, hd.v, t.v);
+    }
+    cur = a6_clip_half(cur, hn, hd);
+  }
+  return cur;
+}
+
+// 出力 1 枚の頂点を有理数で取り出す
+static bool a6_poly_points(const ember::OutputSoup& out, int i, const ember::PlanePools& pools,
+                           std::vector<VertexSlot>* work, std::vector<std::array<Q, 3>>* pts) {
+  const ember::OutputPolygon& op = out.polys[i];
+  PolygonBounds pb;
+  pb.kind = &out.bound_kind[op.bounds_begin];
+  pb.index = &out.bound_index[op.bounds_begin];
+  pb.edges = pools.edges;
+  pb.supports = pools.supports;
+  pb.count = op.bounds_count;
+  if (static_cast<int>(work->size()) < op.bounds_count) return false;
+  Fallible<int, VertexEnumError> r =
+      enumerate_vertices(pools.supports[op.support_index], pb, work->data(),
+                         static_cast<int>(work->size()));
+  if (!r.ok()) return false;
+  pts->clear();
+  for (int k = 0; k < r.value(); ++k) pts->push_back(rational_of((*work)[static_cast<std::size_t>(k)].point()));
+  return true;
+}
+
+// 法線が期待外向きと【正の比例】か（係数値の一致は求めない）
+static bool a6_normal_positive(const SupportPlane& s, const std::int64_t n[3]) {
+  oracle::PlaneRef pr = plane_ref_of(s);
+  const Z* comp[3] = {&pr.a, &pr.b, &pr.c};
+  bool seen = false;
+  int sign = 0;
+  for (int c = 0; c < 3; ++c) {
+    const long want = static_cast<long>(n[c]);
+    const int got = mpz_sgn(comp[c]->v);
+    if (want == 0) {
+      if (got != 0) return false;
+      continue;
+    }
+    if (got == 0) return false;
+    const int sc = (got > 0 ? 1 : -1) * (want > 0 ? 1 : -1);
+    if (!seen) { sign = sc; seen = true; }
+    else if (sign != sc) return false;
+    // 大きさの比が全成分で同じことは、交差面積 0 と面積一致で間接に押さえる
+  }
+  return seen && sign > 0;
+}
+
+// ★ 判定器（V5-B の 1〜5）。期待にない支持平面を拒否し、包含・面積一致・
+//   対ごとの交差面積 0・期待外向き・巡回順の符号を組で見る。
+static bool a6_judge(const ember::OutputSoup& out, const ember::PlanePools& pools,
+                     const std::vector<A6Region>& regions, std::vector<VertexSlot>* work) {
+  const std::size_t rn = regions.size();
+  std::vector<Q> acc(rn);
+  for (std::size_t i = 0; i < rn; ++i) mpq_set_ui(acc[i].v, 0, 1);
+  std::vector<std::vector<std::array<Q, 3>>> polys;
+  std::vector<int> assign;
+  for (int i = 0; i < out.poly_count; ++i) {
+    std::vector<std::array<Q, 3>> pts;
+    if (!a6_poly_points(out, i, pools, work, &pts)) return false;
+    if (pts.size() < 3) return false;
+    int hit = -1;
+    for (std::size_t r = 0; r < rn && hit < 0; ++r) {
+      if (!a6_normal_positive(pools.supports[out.polys[i].support_index], regions[r].n)) continue;
+      // ★ 期待平面への所属を厳密に見る（切り取りだけでは平行な別平面を弾けない）
+      bool on_plane = true;
+      for (std::size_t k = 0; k < pts.size() && on_plane; ++k) {
+        Q acc2;
+        mpq_set_si(acc2.v, static_cast<long>(regions[r].d), 1);
+        for (int c = 0; c < 3; ++c) {
+          Q nc, t;
+          mpq_set_si(nc.v, static_cast<long>(regions[r].n[c]), 1);
+          mpq_mul(t.v, nc.v, pts[k][static_cast<std::size_t>(c)].v);
+          mpq_add(acc2.v, acc2.v, t.v);
+        }
+        if (mpq_sgn(acc2.v) != 0) on_plane = false;
+      }
+      if (!on_plane) continue;
+      // 包含: 期待片で切っても面積が変わらない
+      std::vector<std::array<Q, 3>> quad = a6_rational_quad(regions[r]);
+      std::vector<std::array<Q, 3>> cl = a6_clip_poly(pts, quad, regions[r].n);
+      Q m0, m1;
+      a6_measure(pts, regions[r].n, &m0);
+      if (cl.size() < 3) continue;
+      a6_measure(cl, regions[r].n, &m1);
+      if (mpq_sgn(m0.v) <= 0) return false;            // C5: 巡回順の符号は期待法線基準で正
+      if (mpq_cmp(m0.v, m1.v) != 0) continue;          // C1: この片には収まらない
+      hit = static_cast<int>(r);
+      mpq_add(acc[r].v, acc[r].v, m0.v);
+    }
+    if (hit < 0) return false;  // 期待にない支持平面・期待領域外
+    polys.push_back(pts);
+    assign.push_back(hit);
+  }
+  // C2: 期待領域の面積が過不足なく覆われている
+  for (std::size_t r = 0; r < rn; ++r) {
+    std::vector<std::array<Q, 3>> quad = a6_rational_quad(regions[r]);
+    Q want;
+    a6_measure(quad, regions[r].n, &want);
+    if (mpq_cmp(acc[r].v, want.v) != 0) return false;
+  }
+  // C3: 同一の幾何平面にある出力の全対で交差面積 0（共有辺・頂点は許す）
+  for (std::size_t i = 0; i + 1 < polys.size(); ++i) {
+    for (std::size_t j = i + 1; j < polys.size(); ++j) {
+      const A6Region& ri = regions[static_cast<std::size_t>(assign[i])];
+      const A6Region& rj = regions[static_cast<std::size_t>(assign[j])];
+      if (ri.plane_id != rj.plane_id) continue;  // ★ 同一の幾何平面だけを対象にする
+      std::vector<std::array<Q, 3>> cl = a6_clip_poly(polys[i], polys[j], ri.n);
+      if (cl.size() >= 3) {
+        Q m;
+        a6_measure(cl, ri.n, &m);
+        if (mpq_sgn(m.v) != 0) return false;
+      }
+    }
+  }
+  return true;
+}
+
+// 巻き方向を反転した箱（★ 内部の巻き数が -1 になる。負の WNV の対照）
+static void a6_box_inward(std::int64_t x0, std::int64_t y0, std::int64_t z0, std::int64_t x1,
+                          std::int64_t y1, std::int64_t z1, std::vector<A6Tri>* out) {
+  std::vector<A6Tri> tmp;
+  a6_box(x0, y0, z0, x1, y1, z1, &tmp);
+  for (std::size_t i = 0; i < tmp.size(); ++i) {
+    A6Tri t = tmp[i];
+    for (int c = 0; c < 3; ++c) {
+      const std::int64_t v = t.v[1][c];
+      t.v[1][c] = t.v[2][c];
+      t.v[2][c] = v;
+    }
+    out->push_back(t);
+  }
+}
+
+// 箱の 6 面を期待領域にする（★ 期待外向きは箱の外向き）
+static void a6_box_regions(std::int64_t x0, std::int64_t y0, std::int64_t z0, std::int64_t x1,
+                           std::int64_t y1, std::int64_t z1, int plane_base, bool invert,
+                           std::vector<A6Region>* out) {
+  const std::int64_t n[6][3] = {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0},
+                                {0, 1, 0},  {0, 0, -1}, {0, 0, 1}};
+  const std::int64_t off[6] = {x0, -x1, y0, -y1, z0, -z1};
+  const std::int64_t q[6][4][3] = {
+      {{x0, y0, z0}, {x0, y0, z1}, {x0, y1, z1}, {x0, y1, z0}},
+      {{x1, y0, z0}, {x1, y1, z0}, {x1, y1, z1}, {x1, y0, z1}},
+      {{x0, y0, z0}, {x1, y0, z0}, {x1, y0, z1}, {x0, y0, z1}},
+      {{x0, y1, z0}, {x0, y1, z1}, {x1, y1, z1}, {x1, y1, z0}},
+      {{x0, y0, z0}, {x0, y1, z0}, {x1, y1, z0}, {x1, y0, z0}},
+      {{x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1}},
+  };
+  for (int f = 0; f < 6; ++f) {
+    A6Region r;
+    const std::int64_t sgn = invert ? -1 : 1;
+    for (int c = 0; c < 3; ++c) r.n[c] = sgn * n[f][c];
+    r.d = sgn * off[f];  // n.x + d = 0
+    r.plane_id = plane_base + f;
+    for (int k = 0; k < 4; ++k) {
+      // ★ 反転する側は巡回順も反転する（期待外向きに対して反時計回りを保つ）
+      const int kk = invert ? (3 - k) : k;
+      std::array<std::int64_t, 3> v = {q[f][kk][0], q[f][kk][1], q[f][kk][2]};
+      r.quad.push_back(v);
+    }
+    out->push_back(r);
+  }
+}
+
+// 呼出側所有の記憶域一式（★ 動的確保は試験側の器のみ。製品は確保しない）
+struct A6Env {
+  std::vector<SupportPlane> sup;
+  std::vector<EdgePlane> edg;
+  std::vector<BoundKind> fk, lk, bk;
+  std::vector<int> fi, li, bi;
+  std::vector<CutPlaneRef> fer;
+  std::vector<PolygonBounds> fb;
+  std::vector<SoupFace> sf;
+  std::vector<std::int64_t> fdw, wbuf;
+  std::vector<BspNode> nodes;
+  std::vector<VertexSlot> wv, pts, verts, jwork;
+  std::vector<signed char> wsgn;
+  std::vector<PathSegment> segs;
+  std::vector<ember::OutputPolygon> opolys;
+  std::vector<BoundKind> obk;
+  std::vector<int> obi;
+};
+
+static void a6_setup(A6Env* e, const SupportPlane& sproto, const EdgePlane& eproto) {
+  const int m = 3 * (kBoolMaxFaces - 1);          // 93
+  const int leaves = 1 + m * (m + 1) / 2;          // 4372
+  e->sup.assign(2 * kBoolMaxFaces + 6 + 200, sproto);
+  e->edg.assign(6 * kBoolMaxFaces, eproto);
+  e->fk.assign(3 * kBoolMaxFaces, BoundKind::support);
+  e->fi.assign(3 * kBoolMaxFaces, 0);
+  e->fer.assign(3 * kBoolMaxFaces, detail_a5g::support_ref(0));
+  e->fb.assign(kBoolMaxFaces, PolygonBounds());
+  e->sf.assign(kBoolMaxFaces, SoupFace());
+  e->fdw.assign(2 * kBoolMaxFaces, 0);
+  e->lk.assign(3 + m, BoundKind::support);
+  e->li.assign(3 + m, 0);
+  e->nodes.assign(1 + 2 * (leaves - 1), BspNode());
+  e->bk.assign(3 + (leaves - 1) * (m + 7), BoundKind::support);
+  e->bi.assign(e->bk.size(), 0);
+  e->wv.assign(3 + m, VertexSlot());
+  e->wsgn.assign(3 + m, 0);
+  e->pts.assign(16, VertexSlot());
+  e->verts.assign(3 + m, VertexSlot());
+  e->segs.assign(3, PathSegment());
+  e->wbuf.assign(3 * kBoolDim, 0);
+  e->jwork.assign(3 + m, VertexSlot());
+  e->opolys.assign(4096, ember::OutputPolygon());
+  e->obk.assign(65536, BoundKind::support);
+  e->obi.assign(65536, 0);
+}
+
+static void a6_bind(A6Env* e, ember::PlanePools* pools, ember::BooleanWork* w,
+                    ember::OutputSoup* out) {
+  pools->supports = e->sup.data();
+  pools->support_capacity = static_cast<int>(e->sup.size());
+  pools->support_count = 0;
+  pools->edges = e->edg.data();
+  pools->edge_capacity = static_cast<int>(e->edg.size());
+  pools->edge_count = 0;
+  w->arena.nodes = e->nodes.data();
+  w->arena.node_capacity = static_cast<int>(e->nodes.size());
+  w->arena.node_count = 0;
+  w->arena.bound_kind = e->bk.data();
+  w->arena.bound_index = e->bi.data();
+  w->arena.bound_capacity = static_cast<int>(e->bk.size());
+  w->arena.bound_count = 0;
+  w->arena.work_vertices = e->wv.data();
+  w->arena.work_signs = e->wsgn.data();
+  w->arena.work_capacity = static_cast<int>(e->wv.size());
+  w->arena.max_depth = 3 * (kBoolMaxFaces - 1);  // ★ 論理上限。実スタックの安全性は未検証
+  for (int i = 0; i < 5; ++i) w->arena.branch_counts[i] = 0;
+  w->ws.points = e->pts.data();
+  w->ws.point_capacity = static_cast<int>(e->pts.size());
+  w->ws.vertices = e->verts.data();
+  w->ws.vertex_capacity = static_cast<int>(e->verts.size());
+  w->ws.segs = e->segs.data();
+  w->ws.seg_capacity = static_cast<int>(e->segs.size());
+  w->ws.w = e->wbuf.data();
+  w->ws.w_capacity = static_cast<int>(e->wbuf.size());
+  w->face_kind = e->fk.data();
+  w->face_index = e->fi.data();
+  w->face_edge_ref = e->fer.data();
+  w->face_bounds = e->fb.data();
+  w->soup_faces = e->sf.data();
+  w->face_dw = e->fdw.data();
+  w->face_capacity = kBoolMaxFaces;
+  w->leaf_kind = e->lk.data();
+  w->leaf_index = e->li.data();
+  w->leaf_capacity = static_cast<int>(e->lk.size());
+  out->polys = e->opolys.data();
+  out->poly_capacity = static_cast<int>(e->opolys.size());
+  out->poly_count = 0;
+  out->bound_kind = e->obk.data();
+  out->bound_index = e->obi.data();
+  out->bound_capacity = static_cast<int>(e->obk.size());
+  out->bound_count = 0;
+}
+
+static CandidateBudget a6_budget() {  // ★ V5-C の採用値。全フィールド明示
+  CandidateBudget b;
+  b.interior_candidates = 64;
+  b.reference_candidates = 1;  // ★ 使わなくても 1 以上が必須（budget_sane）
+  b.path_candidates = 64;
+  b.attempts_per_vertex = 2;
+  b.seed = 12345u;
+  b.offset_limit = 8;
+  b.use_fp_heuristic = false;                              // ★ 最初の統合試験は FP 無効
+  b.trap_assurance = FpTrapAssurance::not_assured;         // ★ FP 無効なら保証は不要
+  return b;
+}
+
+// 二走査で 1 件回す。★ 第 1 走査は数えるだけ、第 2 走査で書き、件数一致で公開。
+static bool a6_run(A6Env* e, const ember::MeshInput& A, const ember::MeshInput& B,
+                   ember::BoolOp op, ember::PlanePools* pools, ember::OutputSoup* out,
+                   ember::BooleanDiagnostics* d2, int* out_count1) {
+  ember::BooleanWork w;
+  ember::OutputSoup counted;
+  ember::BooleanDiagnostics d1;
+  // ★ 失敗して返る経路でも呼出側が診断を読むので、入口で零初期化する
+  //   （BooleanDiagnostics は素の集成体で、零初期化は boolean_execute の入口でしか起きない）
+  ember::boolean_diag_reset(&d1);
+  ember::boolean_diag_reset(d2);
+  a6_bind(e, pools, &w, out);
+  counted = *out;
+  counted.poly_capacity = 0;
+  counted.bound_capacity = 0;
+  const CandidateBudget b = a6_budget();
+  Fallible<int, ember::BooleanError> r1 =
+      ember::boolean_execute(A, B, op, ember::BooleanPass::count, b, pools, &w, &counted, &d1);
+  if (!r1.ok()) return false;
+  *out_count1 = r1.value();
+  a6_bind(e, pools, &w, out);  // ★ 規定初期状態へ戻してから第 2 走査
+  Fallible<int, ember::BooleanError> r2 =
+      ember::boolean_execute(A, B, op, ember::BooleanPass::fill, b, pools, &w, out, d2);
+  if (!r2.ok()) return false;
+  // ★ 件数が一致してから公開する（一致は内容の一致の証明ではない）
+  //   ★ 多角形の数だけでなく境界列の総数も照合する
+  return r2.value() == *out_count1 && out->poly_count == *out_count1 &&
+         out->bound_count == counted.bound_count;
+}
+
+// 1 件を回して判定器へ通す
+static bool a6_case(A6Env* e, const std::vector<A6Tri>& ta, const std::vector<A6Tri>& tb,
+                    ember::BoolOp op, const std::vector<A6Region>& regions, int expect_polys,
+                    ember::BooleanDiagnostics* diag) {
+  ember::MeshInput A, B;
+  A.tris = ta.empty() ? nullptr : ta.data();
+  A.count = static_cast<int>(ta.size());
+  B.tris = tb.empty() ? nullptr : tb.data();
+  B.count = static_cast<int>(tb.size());
+  ember::PlanePools pools;
+  ember::OutputSoup out;
+  int c1 = -1;
+  if (!a6_run(e, A, B, op, &pools, &out, diag, &c1)) return false;
+  if (expect_polys >= 0 && out.poly_count != expect_polys) return false;
+  // ★ I4': 出力の境界が入力由来の平面だけで構成されている
+  //   （A5 が補助領域へ積む平面は prefix 以降なので、前置の内に収まることで漏れを弾く）
+  for (int i = 0; i < out.bound_count; ++i) {
+    if (out.bound_kind[i] == BoundKind::support) {
+      if (out.bound_index[i] < 0 || out.bound_index[i] >= pools.support_count) return false;
+    } else {
+      if (out.bound_index[i] < 0 || out.bound_index[i] >= pools.edge_count) return false;
+    }
+  }
+  for (int i = 0; i < out.poly_count; ++i)
+    if (out.polys[i].support_index < 0 || out.polys[i].support_index >= pools.support_count)
+      return false;
+  if (out.poly_count == 0) return regions.empty();
+  return a6_judge(out, pools, regions, &e->jwork);
+}
+
+static void a6_boolean() {
+  // 原型（★ 既定構築できない型の器を埋めるため）
+  std::vector<SupportPlane> protos;
+  bool okp = g_push_axis(&protos, 0, 0, 1);
+  const P3 pa = {0, 0, 0}, pb = {8, 0, 0}, pc = {0, 8, 0};
+  auto tpr = triangle_planes_from_points(qp(pa), qp(pb), qp(pc));
+  CHECK(okp && tpr.ok());
+  if (!okp || !tpr.ok()) return;
+  A6Env env;
+  a6_setup(&env, protos[0], tpr.value().edge(0));
+
+  // ---- 空入力（F = 0 なら三演算とも成功の空出力）------------------------------
+  {
+    std::vector<A6Tri> ea, eb;
+    std::vector<A6Region> none;
+    ember::BooleanDiagnostics d;
+    const ember::BoolOp ops[3] = {ember::BoolOp::unite, ember::BoolOp::intersect,
+                                  ember::BoolOp::subtract};
+    int ok = 0;
+    for (int i = 0; i < 3; ++i)
+      if (a6_case(&env, ea, eb, ops[i], none, 0, &d)) ++ok;
+    CHECK(ok == 3);
+    if (ok == 3) bump("a6_empty_input");
+  }
+
+  // ---- B1: 互いに素な 2 立方体 -------------------------------------------------
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(0, 0, 0, 2, 2, 2, &A);
+    a6_box(4, 4, 4, 6, 6, 6, &B);
+    std::vector<A6Region> ru;
+    a6_box_regions(0, 0, 0, 2, 2, 2, 0, false, &ru);
+    a6_box_regions(4, 4, 4, 6, 6, 6, 6, false, &ru);
+    ember::BooleanDiagnostics d;
+    const bool u = a6_case(&env, A, B, ember::BoolOp::unite, ru, 24, &d);
+    CHECK(u);
+    if (u) bump("a6_disjoint_union");
+    CHECK(d.leaf_splits == 0);  // ★ 切断は 1 度も起きない
+    if (u && d.leaf_splits == 0) bump("a6_no_split_when_disjoint");
+
+    std::vector<A6Region> none;
+    ember::BooleanDiagnostics di;
+    const bool it = a6_case(&env, A, B, ember::BoolOp::intersect, none, 0, &di);
+    CHECK(it);
+    if (it) bump("a6_empty_intersection");
+
+    std::vector<A6Region> rs;
+    a6_box_regions(0, 0, 0, 2, 2, 2, 0, false, &rs);
+    ember::BooleanDiagnostics ds;
+    const bool sb = a6_case(&env, A, B, ember::BoolOp::subtract, rs, 12, &ds);
+    CHECK(sb);
+    if (sb) bump("a6_difference_only_a");
+  }
+
+  // ---- B2: 面で接する（界面は (in,in) で除外される）---------------------------
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(0, 0, 0, 2, 2, 2, &A);
+    a6_box(2, 0, 0, 4, 2, 2, &B);
+    std::vector<A6Region> r;
+    a6_box_regions(0, 0, 0, 4, 2, 2, 0, false, &r);
+    ember::BooleanDiagnostics d;
+    const bool u = a6_case(&env, A, B, ember::BoolOp::unite, r, -1, &d);
+    CHECK(u);
+    CHECK(d.dropped >= 2);  // 界面の 2 枚以上が捨てられている
+    if (u && d.dropped >= 2) bump("a6_face_contact_dropped");
+    CHECK(d.coplanar_area >= 1);
+    if (d.coplanar_area >= 1) bump("a6_coplanar_area");
+  }
+
+  // ---- B3: 頂点で接する（C2 一点接触）-----------------------------------------
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(0, 0, 0, 2, 2, 2, &A);
+    a6_box(2, 2, 2, 4, 4, 4, &B);
+    std::vector<A6Region> r;
+    a6_box_regions(0, 0, 0, 2, 2, 2, 0, false, &r);
+    a6_box_regions(2, 2, 2, 4, 4, 4, 6, false, &r);
+    ember::BooleanDiagnostics d;
+    const bool u = a6_case(&env, A, B, ember::BoolOp::unite, r, 24, &d);
+    CHECK(u);
+    if (u) bump("a6_vertex_contact");
+    CHECK(d.contact_point >= 1);  // ★ C2（一点接触）の枝を通っている
+    if (d.contact_point >= 1) bump("a6_contact_point");
+  }
+
+  // ---- B4: 辺で接する -----------------------------------------------------------
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(0, 0, 0, 2, 2, 2, &A);
+    a6_box(2, 2, 0, 4, 4, 2, &B);
+    std::vector<A6Region> r;
+    a6_box_regions(0, 0, 0, 2, 2, 2, 0, false, &r);
+    a6_box_regions(2, 2, 0, 4, 4, 2, 6, false, &r);
+    ember::BooleanDiagnostics d;
+    const bool u = a6_case(&env, A, B, ember::BoolOp::unite, r, 24, &d);
+    CHECK(u);
+    if (u) bump("a6_edge_contact");
+  }
+
+  // ---- B5: 半分重なる（★ 本体。分割・向き反転を通す）--------------------------
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(0, 0, 0, 4, 4, 4, &A);
+    a6_box(2, 0, 0, 6, 4, 4, &B);
+
+    std::vector<A6Region> ru;
+    a6_box_regions(0, 0, 0, 6, 4, 4, 0, false, &ru);
+    ember::BooleanDiagnostics du;
+    const bool u = a6_case(&env, A, B, ember::BoolOp::unite, ru, -1, &du);
+    CHECK(u);
+    CHECK(du.leaf_splits >= 1);  // ★ 切断が実際に起きている
+    if (u && du.leaf_splits >= 1) bump("a6_half_overlap_union");
+
+    std::vector<A6Region> ri;
+    a6_box_regions(2, 0, 0, 4, 4, 4, 0, false, &ri);
+    ember::BooleanDiagnostics di;
+    const bool it = a6_case(&env, A, B, ember::BoolOp::intersect, ri, -1, &di);
+    CHECK(it);
+    if (it) bump("a6_half_overlap_intersect");
+
+    std::vector<A6Region> rs;
+    a6_box_regions(0, 0, 0, 2, 4, 4, 0, false, &rs);
+    ember::BooleanDiagnostics ds;
+    const bool sb = a6_case(&env, A, B, ember::BoolOp::subtract, rs, -1, &ds);
+    CHECK(sb);
+    CHECK(ds.flipped >= 1);  // ★ x=2 の面は +x 向きへ反転して出る
+    if (sb && ds.flipped >= 1) bump("a6_orientation_flipped");
+  }
+
+  // ---- B6a: A ⊂ B ---------------------------------------------------------------
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(1, 1, 1, 2, 2, 2, &A);
+    a6_box(0, 0, 0, 4, 4, 4, &B);
+    std::vector<A6Region> ru, ri, none;
+    a6_box_regions(0, 0, 0, 4, 4, 4, 0, false, &ru);
+    a6_box_regions(1, 1, 1, 2, 2, 2, 0, false, &ri);
+    ember::BooleanDiagnostics d;
+    const bool u = a6_case(&env, A, B, ember::BoolOp::unite, ru, 12, &d);
+    const bool it = a6_case(&env, A, B, ember::BoolOp::intersect, ri, 12, &d);
+    const bool sb = a6_case(&env, A, B, ember::BoolOp::subtract, none, 0, &d);
+    CHECK(u && it && sb);
+    if (u && it && sb) bump("a6_contained_a_in_b");
+  }
+
+  // ---- B6b: B ⊂ A（★ 差は空ではなく中空の殻）----------------------------------
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(0, 0, 0, 4, 4, 4, &A);
+    a6_box(1, 1, 1, 2, 2, 2, &B);
+    std::vector<A6Region> ru, ri, rs;
+    a6_box_regions(0, 0, 0, 4, 4, 4, 0, false, &ru);
+    a6_box_regions(1, 1, 1, 2, 2, 2, 0, false, &ri);
+    a6_box_regions(0, 0, 0, 4, 4, 4, 0, false, &rs);
+    a6_box_regions(1, 1, 1, 2, 2, 2, 6, true, &rs);  // ★ 内側は反転した向きで残る
+    ember::BooleanDiagnostics du, di, ds;
+    const bool u = a6_case(&env, A, B, ember::BoolOp::unite, ru, 12, &du);
+    const bool it = a6_case(&env, A, B, ember::BoolOp::intersect, ri, 12, &di);
+    const bool sb = a6_case(&env, A, B, ember::BoolOp::subtract, rs, 24, &ds);
+    CHECK(u && it && sb);
+    CHECK(ds.flipped == 12);  // 内側の 12 枚が反転して出る
+    if (u && it && sb && ds.flipped == 12) bump("a6_contained_b_in_a_shell");
+  }
+
+  // ---- B7: 葉の (wF, wB) を直値で確かめる（V5-D の指定）------------------------
+  //
+  // B5 の A の左面の三角形 ((0,0,0), (0,0,4), (0,4,4))。期待 (wF,wB) = ((0,0), (1,0))。
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(0, 0, 0, 4, 4, 4, &A);
+    a6_box(2, 0, 0, 6, 4, 4, &B);
+    ember::MeshInput MA, MB;
+    MA.tris = A.data(); MA.count = static_cast<int>(A.size());
+    MB.tris = B.data(); MB.count = static_cast<int>(B.size());
+    ember::PlanePools pools;
+    ember::OutputSoup out;
+    ember::BooleanWork w;
+    a6_bind(&env, &pools, &w, &out);
+    Box box;
+    DefinedPoint ref;
+    Fallible<int, ember::BooleanError> built = ember::boolean_build(MA, MB, &pools, &w, &box, &ref);
+    CHECK(built.ok());
+    if (built.ok()) {
+      // 面 0 は A の -x 面の 1 枚目 ((0,0,0),(0,0,4),(0,4,4))
+      w.ws.store.planes = pools.supports;
+      w.ws.store.prefix_count = pools.support_count;
+      w.ws.store.used = pools.support_count;
+      w.ws.store.capacity = pools.support_capacity;
+      PlaneArrays pl;
+      pl.edges = pools.edges;
+      pl.supports = pools.supports;
+      Soup soup;
+      soup.faces = w.soup_faces;
+      soup.count = built.value();
+      soup.dim = kBoolDim;
+      std::int64_t wref[kBoolDim] = {0, 0};
+      LocalContext ctx;
+      ctx.soup = soup; ctx.pl = pl; ctx.box = box; ctx.reference = ref;
+      ctx.w_ref = wref; ctx.dim = kBoolDim;
+      LeafOutcome o;
+      GenerationDiagnostics gd;
+      std::int64_t wf[kBoolDim] = {9, 9}, wb[kBoolDim] = {9, 9};
+      Fallible<Completion, GenerationError> r =
+          classify_leaf(ctx, a6_budget(), 0, w.face_bounds[0], true, &w.ws, &o, wf, wb, nullptr,
+                        nullptr, &gd);
+      CHECK(r.ok());
+      const bool pub = r.ok() && r.value() == Completion::classified && o.published;
+      CHECK(pub);  // ★ published を見てから WNV を読む
+      if (pub) {
+        CHECK(wf[0] == 0 && wf[1] == 0);
+        CHECK(wb[0] == 1 && wb[1] == 0);
+        if (wf[0] == 0 && wf[1] == 0 && wb[0] == 1 && wb[1] == 0) bump("a6_leaf_wnv_expected");
+      }
+    }
+  }
+
+  // ---- I1 / I5': A と A の複製（冪等・どの ID が生き残ったか）---------------------
+  //
+  // ★ A ∪ A = A は【重複解消の唯一の検出器】である（面で接する対照では、解消しなくても
+  //   選別で消えるので検出にならない）。
+  // ★ 生き残った面の ID を直接見る（ID 順を逆にするだけでは最小・最大の取り違えを検出できない）。
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(0, 0, 0, 2, 2, 2, &A);
+    a6_box(0, 0, 0, 2, 2, 2, &B);
+    std::vector<A6Region> r, none;
+    a6_box_regions(0, 0, 0, 2, 2, 2, 0, false, &r);
+    ember::BooleanDiagnostics du, di, ds;
+    const bool u = a6_case(&env, A, B, ember::BoolOp::unite, r, 12, &du);
+    const bool it = a6_case(&env, A, B, ember::BoolOp::intersect, r, 12, &di);
+    const bool sb = a6_case(&env, A, B, ember::BoolOp::subtract, none, 0, &ds);
+    CHECK(u && it && sb);
+    if (u && it && sb) bump("a6_idempotent");
+    CHECK(du.invalid_excluded >= 12);  // ★ 重複した 12 枚が無効葉として除外されている
+    if (du.invalid_excluded >= 12) bump("a6_invalid_excluded");
+    CHECK(du.published >= 12);
+    if (du.published >= 12) bump("a6_published");
+    // ★ 生き残ったのは【小さい ID の側】（A の面 0..11、支持索引 0..23）
+    {
+      ember::MeshInput MA, MB;
+      MA.tris = A.data(); MA.count = static_cast<int>(A.size());
+      MB.tris = B.data(); MB.count = static_cast<int>(B.size());
+      ember::PlanePools pools;
+      ember::OutputSoup out;
+      ember::BooleanDiagnostics d;
+      int c1 = -1;
+      const bool ran = a6_run(&env, MA, MB, ember::BoolOp::unite, &pools, &out, &d, &c1);
+      CHECK(ran);
+      bool min_id = ran && out.poly_count == 12;
+      for (int i = 0; i < out.poly_count && min_id; ++i)
+        if (out.polys[i].support_index >= 2 * 12) min_id = false;
+      CHECK(min_id);
+      if (min_id) bump("a6_min_id_survives");
+    }
+  }
+
+  // ---- I2 / I3: 走査順への非依存と、決定的な直列化 -------------------------------
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(0, 0, 0, 4, 4, 4, &A);
+    a6_box(2, 0, 0, 6, 4, 4, &B);
+    std::vector<A6Region> r;
+    a6_box_regions(0, 0, 0, 6, 4, 4, 0, false, &r);
+    ember::BooleanDiagnostics d1, d2;
+    const bool ab = a6_case(&env, A, B, ember::BoolOp::unite, r, -1, &d1);
+    const bool ba = a6_case(&env, B, A, ember::BoolOp::unite, r, -1, &d2);
+    // ★ バイト一致にはならない（索引も生き残る側も変わる）。幾何の一致で見る。
+    CHECK(ab && ba);
+    if (ab && ba) bump("a6_order_independent");
+
+    // ★ 決定性は【有効な論理出力の直列化】で比べる（ポインタや padding は比べない）
+    ember::MeshInput MA, MB;
+    MA.tris = A.data(); MA.count = static_cast<int>(A.size());
+    MB.tris = B.data(); MB.count = static_cast<int>(B.size());
+    std::vector<int> ser[2];
+    bool ran2 = true;
+    for (int pass = 0; pass < 2; ++pass) {
+      ember::PlanePools pools;
+      ember::OutputSoup out;
+      ember::BooleanDiagnostics d;
+      int c1 = -1;
+      if (!a6_run(&env, MA, MB, ember::BoolOp::unite, &pools, &out, &d, &c1)) { ran2 = false; break; }
+      ser[pass].push_back(out.poly_count);
+      ser[pass].push_back(out.bound_count);
+      for (int i = 0; i < out.poly_count; ++i) {
+        ser[pass].push_back(out.polys[i].support_index);
+        ser[pass].push_back(out.polys[i].bounds_count);
+        for (int k = 0; k < out.polys[i].bounds_count; ++k) {
+          const int at = out.polys[i].bounds_begin + k;
+          ser[pass].push_back(out.bound_kind[at] == BoundKind::edge ? 0 : 1);
+          ser[pass].push_back(out.bound_index[at]);
+        }
+      }
+    }
+    CHECK(ran2);
+    const bool same = ran2 && ser[0] == ser[1];
+    CHECK(same);
+    if (same) bump("a6_deterministic");
+  }
+
+  // ---- I6': 参照点が入力面の上に無いことを、別実装で確かめる ---------------------
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(0, 0, 0, 4, 4, 4, &A);
+    a6_box(2, 0, 0, 6, 4, 4, &B);
+    ember::MeshInput MA, MB;
+    MA.tris = A.data(); MA.count = static_cast<int>(A.size());
+    MB.tris = B.data(); MB.count = static_cast<int>(B.size());
+    ember::PlanePools pools;
+    ember::OutputSoup out;
+    ember::BooleanWork w;
+    a6_bind(&env, &pools, &w, &out);
+    Box box;
+    DefinedPoint ref;
+    Fallible<int, ember::BooleanError> built = ember::boolean_build(MA, MB, &pools, &w, &box, &ref);
+    CHECK(built.ok());
+    if (built.ok()) {
+      // ★ 全入力面の支持平面に対して、参照点は厳密にどちらかの側にある（零にならない）
+      bool off = ref.slot.written();
+      for (int f = 0; f < built.value() && off; ++f)
+        if (classify(ref.slot.point(), pools.supports[2 * f]) == 0) off = false;
+      CHECK(off);
+      if (off) bump("a6_reference_off_surface");
+    }
+  }
+
+  // ---- ★ 負の WNV の選別対照（indicator が非零判定であることを縛る）--------------
+  //
+  // 巻き方向を反転した箱は、内部の巻き数が -1 になる。非零判定なら内部は in なので
+  // 12 枚が【反転して】出る。> 0 で判定していると 1 枚も出ない。
+  {
+    std::vector<A6Tri> A, B;
+    a6_box_inward(0, 0, 0, 2, 2, 2, &A);
+    std::vector<A6Region> r;
+    a6_box_regions(0, 0, 0, 2, 2, 2, 0, false, &r);
+    ember::BooleanDiagnostics d;
+    const bool u = a6_case(&env, A, B, ember::BoolOp::unite, r, 12, &d);
+    CHECK(u);
+    CHECK(d.flipped == 12);  // ★ すべて (in,out) で反転して出る
+    if (u && d.flipped == 12) bump("a6_negative_winding");
+  }
+
+  // ---- 負の対照 1: 出力の容量が足りなければ未公開のまま失敗する ----------------
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(0, 0, 0, 2, 2, 2, &A);
+    a6_box(4, 4, 4, 6, 6, 6, &B);
+    ember::MeshInput MA, MB;
+    MA.tris = A.data(); MA.count = static_cast<int>(A.size());
+    MB.tris = B.data(); MB.count = static_cast<int>(B.size());
+    ember::PlanePools pools;
+    ember::OutputSoup out;
+    ember::BooleanWork w;
+    a6_bind(&env, &pools, &w, &out);
+    out.poly_capacity = 1;  // ★ 足りない
+    ember::BooleanDiagnostics d;
+    Fallible<int, ember::BooleanError> r = ember::boolean_execute(
+        MA, MB, ember::BoolOp::unite, ember::BooleanPass::fill, a6_budget(), &pools, &w, &out, &d);
+    CHECK(!r.ok());
+    if (!r.ok()) {
+      CHECK(r.has_error(ember::BooleanError::insufficient_capacity));
+      if (r.has_error(ember::BooleanError::insufficient_capacity)) bump("a6_fail_capacity");
+    }
+  }
+
+  // ---- 負の対照 2: 予算を絞ると exhausted になり、全体が失敗する ---------------
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(0, 0, 0, 4, 4, 4, &A);
+    a6_box(2, 0, 0, 6, 4, 4, &B);
+    ember::MeshInput MA, MB;
+    MA.tris = A.data(); MA.count = static_cast<int>(A.size());
+    MB.tris = B.data(); MB.count = static_cast<int>(B.size());
+    ember::PlanePools pools;
+    ember::OutputSoup out;
+    ember::BooleanWork w;
+    a6_bind(&env, &pools, &w, &out);
+    CandidateBudget tight = a6_budget();
+    tight.interior_candidates = 1;
+    tight.attempts_per_vertex = 1;
+    tight.path_candidates = 1;
+    ember::BooleanDiagnostics d;
+    Fallible<int, ember::BooleanError> r = ember::boolean_execute(
+        MA, MB, ember::BoolOp::unite, ember::BooleanPass::fill, tight, &pools, &w, &out, &d);
+    // ★ 予算 1 では段 1 の内点が 1 個・経路 1 本しか試せず、軸経路は分母が大きすぎて
+    //   not_representable になる。したがって exhausted で全体が失敗する（導出）。
+    //   ★ 別の失敗（classification_failed など）に落ちたら、それは発見として落とす。
+    CHECK(!r.ok());
+    const bool ex = !r.ok() && r.has_error(ember::BooleanError::exhausted_leaf);
+    CHECK(ex);
+    if (ex) bump("a6_fail_exhausted");
+  }
+}
+
 static void a5_generate() {
   namespace dg = detail_a5g;
 
@@ -6599,6 +7473,7 @@ int main(int argc, char** argv) {
   a5_trace();
   a5_generate();
   a5g_fp_anomaly_checks(argv[0]);
+  a6_boolean();
   ea12_result_type_checks();
   ea12_process_checks(argv[0]);
 
@@ -6705,6 +7580,16 @@ int main(int argc, char** argv) {
       "a5g_err_internal_inconsistency", "a5g_edge_bound_promoted",
       // ★ D1: 同頂点の第 2 試行への到達と、その予算消費（予算 2／3 の 3 通りをまとめて見る）
       "a5g_interior_second_attempt",
+      // ★ A6: 最小 Boolean 統合（SPEC 版0.13 / 作業案版6）
+      "a6_empty_input", "a6_disjoint_union", "a6_no_split_when_disjoint",
+      "a6_empty_intersection", "a6_difference_only_a", "a6_face_contact_dropped",
+      "a6_coplanar_area", "a6_vertex_contact", "a6_edge_contact",
+      "a6_half_overlap_union", "a6_half_overlap_intersect", "a6_orientation_flipped",
+      "a6_contained_a_in_b", "a6_contained_b_in_a_shell", "a6_leaf_wnv_expected",
+      "a6_fail_capacity", "a6_fail_exhausted", "a6_contact_point",
+      "a6_idempotent", "a6_invalid_excluded", "a6_published", "a6_min_id_survives",
+      "a6_order_independent", "a6_deterministic", "a6_reference_off_surface",
+      "a6_negative_winding",
   };
   std::printf("---- 経路の発火件数（*_case は固定ケースの実行回数）と到達幅 ----\n");
   for (const auto& kv : g_count) std::printf("%-32s %ld\n", kv.first.c_str(), kv.second);
