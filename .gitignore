@@ -55,6 +55,9 @@ codex_sandbox.bat
 
 # 現在の形では内部保全（必要な技術的結論は公開用文書へ別途整理する）
 /docs/NOTE_C4.md
+/docs/NOTE_C5_MANUAL.md
+/docs/LAUNCH_REAP_DESIGN.md
+/docs/C5_SUPERVISOR_PLAN.md
 /docs/BENCH_C5_PLAN.md
 
 # --- 公開用の整理が済むまで登録しない ---------------------------------------
@@ -66,3 +69,45 @@ codex_sandbox.bat
 /docs/SPEC.md
 /docs/ARITHMETIC_BOUNDS.md
 /docs/BENCH_SPEC.md
+docs/C5_SUPERVISOR_REVIEW_REQUEST.md
+docs/C5_CONTRACT_TRACE.md
+
+# Frozen internal experiments and retrospective records (not release assets).
+/archive/internal/
+/docs/A1_REVIEW.md
+docs/A1_DRAFT.md
+docs/A1_IMPL_TRACE.md
+docs/A2_DRAFT.md
+docs/A2_IMPL_TRACE.md
+docs/A3_DRAFT.md
+docs/A3_IMPL_TRACE.md
+docs/A4_DRAFT.md
+docs/A4_IMPL_TRACE.md
+
+# --- A1〜A5 の担当間文書（承認履歴・レビューのやり取りを含む）-----------------
+#
+# ★ 原本は残す。追跡しないだけである。
+# 技術仕様・根拠・再現手順・未完了範囲を保ったまま、内部のやり取りを分離した
+# 別成果物を作ってから登録する（上の SPEC.md と同じ扱い）。
+/docs/A1_ADOPTION.md
+/docs/A2_REVIEW.md
+/docs/A3_REVIEW.md
+/docs/A4_B_REVIEW.md
+/docs/A4_B_TESTPLAN.md
+/docs/A4_FOLLOWUP_REPORT.md
+/docs/A4_REVIEW.md
+/docs/A5_DRAFT.md
+/docs/A5_FEASIBILITY.md
+/docs/A5_REVIEW.md
+/docs/A5_RUN_REQUEST.md
+/docs/A5_REMAINDER_DRAFT.md
+/docs/A5_REMAINDER_IMPL.md
+/docs/A5_REMAINDER_IMPL_CHECK.md
+/docs/A5_REMAINDER_PLAN.md
+/docs/A5_REMAINDER_REVIEW.md
+/docs/A5G_N16_IMPL.md
+/docs/A5G_REMAINDER_PLAN.md
+/docs/A5G_RUN_REQUEST.md
+/docs/A5G_RUN_RESULT.md
+/docs/A5G_RUN2_REQUEST.md
+/docs/A5G_RUN2_RESULT.md

@@ -182,6 +182,63 @@ inline int classify_ref(const std::array<Q, 3>& pos, const PlaneRef& s) {
   return mpq_sgn(acc.v);
 }
 
+// O-1: 重心座標（A1 の独立正解器。SPEC 版0.6 §A1の幅と受入範囲）。
+//   q = l0*p0 + l1*p1 + l2*p2、l0+l1+l2 = 1 の 4x3 系を mpq のガウス消去（部分ピボット選択）
+//   で解く。被検体は整数の外積・内積で符号を出すので、経路が異なる。
+//   q が支持平面上に無ければ系が両立しないので nullopt を返す（これも独立な検査になる）。
+inline std::optional<std::array<Q, 3>> solve_barycentric(const std::array<std::int64_t, 3>& p0,
+                                                         const std::array<std::int64_t, 3>& p1,
+                                                         const std::array<std::int64_t, 3>& p2,
+                                                         const std::array<Q, 3>& q) {
+  // 行 0: 和の制約、行 1..3: 各座標
+  Q m[4][4];
+  for (int j = 0; j < 3; ++j) mpq_set_si(m[0][j].v, 1, 1);
+  mpq_set_si(m[0][3].v, 1, 1);
+  const std::array<std::int64_t, 3>* ps[3] = {&p0, &p1, &p2};
+  for (int r = 0; r < 3; ++r) {
+    for (int j = 0; j < 3; ++j) {
+      Z c = z_from_i64((*ps[j])[static_cast<size_t>(r)]);  // long 幅に依存しない
+      mpq_set_z(m[r + 1][j].v, c.v);
+      mpq_canonicalize(m[r + 1][j].v);
+    }
+    mpq_set(m[r + 1][3].v, q[static_cast<size_t>(r)].v);
+  }
+  Q f, t;
+  int row = 0;
+  int pivot_row[3] = {-1, -1, -1};
+  for (int col = 0; col < 3 && row < 4; ++col) {
+    int piv = -1;
+    for (int i = row; i < 4; ++i)
+      if (mpq_sgn(m[i][col].v) != 0) {
+        piv = i;
+        break;
+      }
+    if (piv < 0) return std::nullopt;  // 退化（共線など）
+    if (piv != row)
+      for (int j = 0; j < 4; ++j) mpq_swap(m[row][j].v, m[piv][j].v);
+    for (int i = 0; i < 4; ++i) {
+      if (i == row || mpq_sgn(m[i][col].v) == 0) continue;
+      mpq_div(f.v, m[i][col].v, m[row][col].v);
+      for (int j = 0; j < 4; ++j) {
+        mpq_mul(t.v, f.v, m[row][j].v);
+        mpq_sub(m[i][j].v, m[i][j].v, t.v);
+      }
+    }
+    pivot_row[col] = row;
+    ++row;
+  }
+  // 残りの行がすべて 0 = 0 でなければ両立しない（q が支持平面上に無い）
+  for (int i = row; i < 4; ++i)
+    if (mpq_sgn(m[i][3].v) != 0) return std::nullopt;
+  std::array<Q, 3> sol;
+  for (int c = 0; c < 3; ++c) {
+    const int r = pivot_row[c];
+    if (r < 0 || mpq_sgn(m[r][c].v) == 0) return std::nullopt;
+    mpq_div(sol[static_cast<size_t>(c)].v, m[r][3].v, m[r][c].v);
+  }
+  return sol;
+}
+
 // 平面方程式への同次点の残差 a*x1+b*x2+c*x3+d*x4（== 0 なら平面上）
 inline Z residual(const PlaneRef& s, const Z& x1, const Z& x2, const Z& x3, const Z& x4) {
   Z acc, t;

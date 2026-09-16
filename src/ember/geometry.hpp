@@ -23,6 +23,16 @@ using EvalValue = BoundedInt<84>;      // 行 3.4
 using HomoCoord = BoundedInt<196>;     // 行 4.8
 using HomoDenom = BoundedInt<168>;     // 行 4.5
 
+// A1（SPEC 版0.6 §A1・§A1の幅と受入範囲）。V=2^26-1。
+// ne は高々 2 成分が非零で各成分 |ne| <= 2V、de の部分積 <= 2V^2、和 <= 4V^2、
+// 範囲内整数点での辺評価 <= 8V^2。A0 の型は拡大しない。
+using EdgeNormalComp = BoundedInt<27>;  // |ne_i| <= 2V
+using EdgeOffset = BoundedInt<54>;      // |de|   <= 4V^2
+using EdgeEvalValue = BoundedInt<55>;   // |ne・q + de| <= 8V^2
+// E1（SPEC 版0.9 §A4の型と幅）: EdgePlane による同次点の分類。
+// B196×B27 の積 B223 を零軸以外の 2 成分で計算し、和 B224 に B168×B54 の積 B222 を足して B225。
+using EdgeClassifyValue = BoundedInt<225>;
+
 // ---- 失敗理由（失敗だけを列挙。SPEC §2.3〜2.4、CR-1） -------------------------
 
 enum class PointEntryError : unsigned char { out_of_range };
@@ -60,7 +70,26 @@ class SupportPlane {
   friend Fallible<SupportPlane, PlaneFromPointsError> plane_from_points(const QuantizedPoint&,
                                                                         const QuantizedPoint&,
                                                                         const QuantizedPoint&);
+  // A3（SPEC 版0.8 §A3）: 検査済み平面の全係数を反転する。任意係数の無検査入口にはしない。
+  friend SupportPlane negate_plane(const SupportPlane&);
 };
+
+// A3: 符号反転。束縛が対称なので法線 B55 / 定数 B83 を維持する（幅は変わらない）。
+inline SupportPlane negate_plane(const SupportPlane& s) {
+  return SupportPlane(neg(s.a()), neg(s.b()), neg(s.c()), neg(s.d()));
+}
+
+class TrianglePlanes;
+class EdgePlane;
+class HomogeneousPoint;
+Fallible<TrianglePlanes, PlaneFromPointsError> triangle_planes_from_points(const QuantizedPoint&,
+                                                                          const QuantizedPoint&,
+                                                                          const QuantizedPoint&);
+// A2（SPEC 版0.7 §A2）: 支持平面 ＋ 境界平面 2 枚の交点。定義は polygon.hpp。
+// 境界の種別で中間幅が変わるので、境界の型で実体化する。
+template <class B2, class B3>
+Fallible<HomogeneousPoint, IntersectError> intersect_support_bounds(const SupportPlane& s,
+                                                                    const B2& q2, const B3& q3);
 
 class HomogeneousPoint {
  public:
@@ -77,7 +106,64 @@ class HomogeneousPoint {
   friend Fallible<HomogeneousPoint, IntersectError> intersect_3_planes(const SupportPlane&,
                                                                        const SupportPlane&,
                                                                        const SupportPlane&);
+  // A2: 境界平面を混ぜた交点も検査済み型を作れるようにする（生成経路は限定したまま）
+  template <class B2, class B3>
+  friend Fallible<HomogeneousPoint, IntersectError> intersect_support_bounds(const SupportPlane&,
+                                                                             const B2&, const B3&);
 };
+
+// A1: 整数三角形の辺平面。生成は triangle_planes_from_points だけが行う。
+// 不変条件: axis() の成分は零。内部は非正（SPEC 版0.6 §A1）。
+class EdgePlane {
+ public:
+  const EdgeNormalComp& a() const { return a_; }
+  const EdgeNormalComp& b() const { return b_; }
+  const EdgeNormalComp& c() const { return c_; }
+  const EdgeOffset& d() const { return d_; }
+  int axis() const { return axis_; }  // 0,1,2。この成分だけが必ず零
+
+ private:
+  EdgePlane(const EdgeNormalComp& a, const EdgeNormalComp& b, const EdgeNormalComp& c,
+            const EdgeOffset& d, int axis)
+      : a_(a), b_(b), c_(c), d_(d), axis_(axis) {}
+  EdgeNormalComp a_, b_, c_;
+  EdgeOffset d_;
+  int axis_;
+  friend class TrianglePlanes;
+  // E2: 検査済みの辺平面の全係数を反転する（同幅・零軸を保つ）
+  friend EdgePlane negate_plane(const EdgePlane&);
+  friend Fallible<TrianglePlanes, PlaneFromPointsError> triangle_planes_from_points(
+      const QuantizedPoint&, const QuantizedPoint&, const QuantizedPoint&);
+};
+
+// A1: 支持平面 1 枚と、巡回辺 (0,1),(1,2),(2,0) の辺平面 3 枚。
+class TrianglePlanes {
+ public:
+  const SupportPlane& support() const { return support_; }
+  // i は 0,1,2。辺 (i, (i+1)%3) に対応する
+  const EdgePlane& edge(int i) const { return edges_[i]; }
+
+ private:
+  TrianglePlanes(const SupportPlane& s, const EdgePlane& e0, const EdgePlane& e1,
+                 const EdgePlane& e2)
+      : support_(s), edges_{e0, e1, e2} {}
+  SupportPlane support_;
+  EdgePlane edges_[3];
+  friend Fallible<TrianglePlanes, PlaneFromPointsError> triangle_planes_from_points(
+      const QuantizedPoint&, const QuantizedPoint&, const QuantizedPoint&);
+};
+
+// ---- 検査つき縮小（A5-R1）------------------------------------------------------
+//
+// 広い型の値を狭い型へ【検査付きで】移す。縮小の暗黙変換はコンパイル時に禁止されているので、
+// 生の肢を読んで try_from_limbs に渡す（超過肢の符号拡張の整合も向こうが見る）。
+// ★ 値が収まらなければ false。呼出側が範囲を先に検査していても、ここは省かない。
+template <int A, int B>
+inline bool try_narrow(const BoundedInt<A>& src, BoundedInt<B>* out) {
+  std::uint64_t raw[BoundedInt<A>::limb_count];
+  for (int i = 0; i < BoundedInt<A>::limb_count; ++i) raw[i] = src.raw_limb(i);
+  return BoundedInt<B>::try_from_limbs(raw, BoundedInt<A>::limb_count, *out);
+}
 
 // ---- H-7a / H-7b: 検査つき入口（ARITHMETIC_BOUNDS §6） -----------------------
 
@@ -124,6 +210,47 @@ struct Entry {
     return F::success(SupportPlane(NormalComp::from_i64_trusted(nx), NormalComp::from_i64_trusted(ny),
                                    NormalComp::from_i64_trusted(nz), d));
   }
+
+  // N = 8 * V^2 を厳密に構成（幅: 26 ->(mul) 52 ->(mul 4bit) 56）。
+  // ★ 型上の幅は 56 だが値は 55 ビット（N = 2^55 - 2^30 + 8）。比較は異幅どうしで取れる。
+  static BoundedInt<56> normal_limit_n() {
+    Coord v = Coord::from_i64_trusted(kCoordLimitV);
+    BoundedInt<52> v2 = mul(v, v);
+    BoundedInt<4> c8 = BoundedInt<4>::from_i64_trusted(8);
+    return mul(v2, c8);
+  }
+
+  // A5-R1（SPEC 版0.12）: 補助平面の製品入口。広い型の係数を【広いまま】検査してから縮める。
+  // 検査順は make_test_plane と同じ: 1. 範囲（|n_i| <= N かつ |d| <= D）→ 2. 零法線。
+  // ★ 幅の上限を型で縛る（BN <= 168 は同次点の分母、BD <= 196 は分子が要求する最大）。
+  //   任意の B512 を受ける入口にはしない（SPEC 版0.12・草案 §12.1）。
+  template <int BN, int BD>
+  static Fallible<SupportPlane, PlaneEntryError> make_plane(const BoundedInt<BN>& nx,
+                                                            const BoundedInt<BN>& ny,
+                                                            const BoundedInt<BN>& nz,
+                                                            const BoundedInt<BD>& d) {
+    static_assert(BN >= 1 && BN <= 168, "ember: make_plane の法線幅は 1..168");
+    static_assert(BD >= 1 && BD <= 196, "ember: make_plane の定数項幅は 1..196");
+    using F = Fallible<SupportPlane, PlaneEntryError>;
+    const BoundedInt<56> nmax = normal_limit_n();
+    const BoundedInt<56> nmin = neg(nmax);
+    const BoundedInt<83> dmax = plane_offset_limit_d();
+    const BoundedInt<83> dmin = neg(dmax);
+    // 1. 範囲（広いまま両側比較。縮めてから見ない）
+    if (compare(nx, nmax) > 0 || compare(nx, nmin) < 0) return F::failure(PlaneEntryError::out_of_range);
+    if (compare(ny, nmax) > 0 || compare(ny, nmin) < 0) return F::failure(PlaneEntryError::out_of_range);
+    if (compare(nz, nmax) > 0 || compare(nz, nmin) < 0) return F::failure(PlaneEntryError::out_of_range);
+    if (compare(d, dmax) > 0 || compare(d, dmin) < 0) return F::failure(PlaneEntryError::out_of_range);
+    // 2. 零法線（範囲違反ではない）
+    if (nx.is_zero() && ny.is_zero() && nz.is_zero())
+      return F::failure(PlaneEntryError::degenerate_plane);
+    // 3. 検査付きに縮める。★ 1 を通っていれば必ず成功するが、黙って信用しない。
+    NormalComp a, b, c;
+    PlaneOffset dd;
+    if (!try_narrow(nx, &a) || !try_narrow(ny, &b) || !try_narrow(nz, &c) || !try_narrow(d, &dd))
+      return F::failure(PlaneEntryError::out_of_range);
+    return F::success(SupportPlane(a, b, c, dd));
+  }
 };
 
 // ---- OP-1: 三点から平面（ARITHMETIC_BOUNDS §1） ------------------------------
@@ -154,6 +281,28 @@ inline bool are_planes_parallel(const SupportPlane& p, const SupportPlane& q) {
   BoundedInt<111> cx = sub(mul(p.b(), q.c()), mul(p.c(), q.b()));
   BoundedInt<111> cy = sub(mul(p.c(), q.a()), mul(p.a(), q.c()));
   BoundedInt<111> cz = sub(mul(p.a(), q.b()), mul(p.b(), q.a()));
+  return cx.is_zero() && cy.is_zero() && cz.is_zero();
+}
+
+// A5（SPEC 版0.10）: 混合型の平行判定。法線外積の 3 成分の零判定。
+// ★ 既存の support/support（積 B110・差 B111）と同じ形で、幅だけが型に従って決まる。
+//   SE: mul(B55,B27)=B82 → 差 B83 ／ EE: mul(B27,B27)=B54 → 差 B55。
+//   ★ 辺平面は axis() 成分が零だが、外積の式はその事実に依存しない（零を掛けるだけ）。
+inline bool are_planes_parallel(const SupportPlane& p, const EdgePlane& q) {
+  BoundedInt<83> cx = sub(mul(p.b(), q.c()), mul(p.c(), q.b()));
+  BoundedInt<83> cy = sub(mul(p.c(), q.a()), mul(p.a(), q.c()));
+  BoundedInt<83> cz = sub(mul(p.a(), q.b()), mul(p.b(), q.a()));
+  return cx.is_zero() && cy.is_zero() && cz.is_zero();
+}
+
+inline bool are_planes_parallel(const EdgePlane& p, const SupportPlane& q) {
+  return are_planes_parallel(q, p);  // 外積の反転は零性を変えない
+}
+
+inline bool are_planes_parallel(const EdgePlane& p, const EdgePlane& q) {
+  BoundedInt<55> cx = sub(mul(p.b(), q.c()), mul(p.c(), q.b()));
+  BoundedInt<55> cy = sub(mul(p.c(), q.a()), mul(p.a(), q.c()));
+  BoundedInt<55> cz = sub(mul(p.a(), q.b()), mul(p.b(), q.a()));
   return cx.is_zero() && cy.is_zero() && cz.is_zero();
 }
 
@@ -191,6 +340,100 @@ inline Fallible<HomogeneousPoint, IntersectError> intersect_3_planes(const Suppo
   return F::success(HomogeneousPoint(x, y, z, w));
 }
 
+// ---- A1: 整数三角形から辺平面（SPEC 版0.6 §A1） ------------------------------
+
+namespace detail_a1 {
+
+// 添字で座標を選ぶ。A0 の型に新しい公開メンバを足さないため、ここで解決する。
+inline const Coord& coord_at(const QuantizedPoint& p, int i) {
+  return i == 0 ? p.x() : (i == 1 ? p.y() : p.z());
+}
+
+// axis() の成分は零なので、非零になりうる 2 つの添字を返す。
+inline void other_axes(int k, int& i1, int& i2) {
+  i1 = (k == 0) ? 1 : 0;
+  i2 = (k == 2) ? 1 : 2;
+}
+
+}  // namespace detail_a1
+
+// 整数三角形 (p0,p1,p2) から支持平面と 3 枚の辺平面を作る。
+// 共線・重複は plane_from_points と同じ失敗を返し、有効な辺を部分的に返さない。
+inline Fallible<TrianglePlanes, PlaneFromPointsError> triangle_planes_from_points(
+    const QuantizedPoint& p0, const QuantizedPoint& p1, const QuantizedPoint& p2) {
+  using F = Fallible<TrianglePlanes, PlaneFromPointsError>;
+  Fallible<SupportPlane, PlaneFromPointsError> sp = plane_from_points(p0, p1, p2);
+  if (!sp.ok()) return F::failure(PlaneFromPointsError::degenerate_points);
+  const SupportPlane& s = sp.value();
+
+  // 軸 k: 支持法線の絶対値最大成分。同点は小さい添字（x,y,z の順）。
+  const NormalComp n[3] = {s.a(), s.b(), s.c()};
+  NormalComp an[3];
+  for (int i = 0; i < 3; ++i) an[i] = (n[i].sign() < 0) ? neg(n[i]) : n[i];
+  int k = 0;
+  for (int i = 1; i < 3; ++i)
+    if (compare(an[i], an[k]) > 0) k = i;  // 真に大きいときだけ更新 = 同点は小さい添字
+
+  // ne = -sign(n[k]) * (axis[k] x e)。sign(n[k]) > 0 のとき外積を反転する。
+  // n[k] は非零（零法線は plane_from_points が失敗させている）。
+  const bool negate_cross = (n[k].sign() > 0);
+
+  const QuantizedPoint* pts[3] = {&p0, &p1, &p2};
+  EdgeNormalComp ne[3][3];  // [辺][成分]
+  EdgeOffset de[3];
+  int i1 = 0, i2 = 0;
+  detail_a1::other_axes(k, i1, i2);
+
+  for (int t = 0; t < 3; ++t) {
+    const QuantizedPoint& pi = *pts[t];
+    const QuantizedPoint& pj = *pts[(t + 1) % 3];
+    // 辺の差（B=27）
+    const EdgeNormalComp ex = sub(pj.x(), pi.x());
+    const EdgeNormalComp ey = sub(pj.y(), pi.y());
+    const EdgeNormalComp ez = sub(pj.z(), pi.z());
+    // axis[k] x e。成分は ±e の成分、k 番目は必ず零（B=27 のまま）
+    EdgeNormalComp c0, c1, c2;  // 既定構築は零
+    if (k == 0) {        // (1,0,0) x e = (0, -ez, ey)
+      c1 = neg(ez);
+      c2 = ey;
+    } else if (k == 1) {  // (0,1,0) x e = (ez, 0, -ex)
+      c0 = ez;
+      c2 = neg(ex);
+    } else {              // (0,0,1) x e = (-ey, ex, 0)
+      c0 = neg(ey);
+      c1 = ex;
+    }
+    if (negate_cross) {
+      c0 = neg(c0);
+      c1 = neg(c1);
+      c2 = neg(c2);
+    }
+    ne[t][0] = c0;
+    ne[t][1] = c1;
+    ne[t][2] = c2;
+    // de = -(ne・pi)。零成分を掛けないので積は 2 項だけ（部分積 B=53、和 B=54）
+    const BoundedInt<53> u1 = mul(ne[t][i1], detail_a1::coord_at(pi, i1));
+    const BoundedInt<53> u2 = mul(ne[t][i2], detail_a1::coord_at(pi, i2));
+    de[t] = neg(add(u1, u2));
+  }
+
+  return F::success(TrianglePlanes(
+      s, EdgePlane(ne[0][0], ne[0][1], ne[0][2], de[0], k),
+      EdgePlane(ne[1][0], ne[1][1], ne[1][2], de[1], k),
+      EdgePlane(ne[2][0], ne[2][1], ne[2][2], de[2], k)));
+}
+
+// A1: 範囲内整数点での辺平面の評価。内部は非正、厳密な内点は負。
+// axis() の成分は零なので 2 項だけを積む（部分積 B=53、和 B=54、+de で B=55）。
+inline EdgeEvalValue evaluate_at_integer_point(const EdgePlane& e, const QuantizedPoint& p) {
+  int i1 = 0, i2 = 0;
+  detail_a1::other_axes(e.axis(), i1, i2);
+  const EdgeNormalComp* comp[3] = {&e.a(), &e.b(), &e.c()};
+  const BoundedInt<53> t1 = mul(*comp[i1], detail_a1::coord_at(p, i1));
+  const BoundedInt<53> t2 = mul(*comp[i2], detail_a1::coord_at(p, i2));
+  return add(add(t1, t2), e.d());  // B=54 -> B=55
+}
+
 // ---- OP-5: 同次点の平面分類（ARITHMETIC_BOUNDS §5） --------------------------
 
 inline int classify(const HomogeneousPoint& h, const SupportPlane& s) {
@@ -200,6 +443,28 @@ inline int classify(const HomogeneousPoint& h, const SupportPlane& s) {
   BoundedInt<251> t4 = mul(h.x4(), s.d());  // 5.2
   BoundedInt<254> total = add(add(add(t1, t2), t3), t4);  // 5.3: 252、5.4: 253、5.5: 254
   return total.sign() * h.x4().sign();  // 5.6
+}
+
+// ---- E1: EdgePlane による同次点の分類（SPEC 版0.9 §A4） ----------------------
+//
+// axis() の成分は零なので、非零 2 成分だけを積む（A1・A2 と同じ理由）。
+// 符号の規約は A0 の classify と同じ（残差の符号 × 分母の符号）。
+inline int classify(const HomogeneousPoint& h, const EdgePlane& e) {
+  int i1 = 0, i2 = 0;
+  detail_a1::other_axes(e.axis(), i1, i2);
+  const EdgeNormalComp* comp[3] = {&e.a(), &e.b(), &e.c()};
+  const HomoCoord* x[3] = {&h.x1(), &h.x2(), &h.x3()};
+  const BoundedInt<223> t1 = mul(*x[i1], *comp[i1]);
+  const BoundedInt<223> t2 = mul(*x[i2], *comp[i2]);
+  const BoundedInt<222> t4 = mul(h.x4(), e.d());
+  const EdgeClassifyValue total = add(add(t1, t2), t4);  // B224 -> B225
+  return total.sign() * h.x4().sign();
+}
+
+// ---- E2: EdgePlane の符号反転（同幅。零軸を保つ） -----------------------------
+inline EdgePlane negate_plane(const EdgePlane& e) {
+  // neg(0) == 0 なので axis() の成分は零のまま。幅も B27 / B54 のまま。
+  return EdgePlane(neg(e.a()), neg(e.b()), neg(e.c()), neg(e.d()), e.axis());
 }
 
 }  // namespace ember

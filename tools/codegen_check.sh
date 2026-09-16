@@ -6,9 +6,11 @@
 # ★ すべての外部コマンドの結果は【独立した代入】で受け、終了コードを【親シェルで】判定する（CG-3）。
 #    さらに §13-2 に従い、**開いた後の書込み失敗**も検出する:
 #      出力は変数に組み立て、1 回で書き、**書込み後のバイト数を期待値と照合**する。
-#      表示の打切りは外部コマンドを使わないが、**失敗経路が無いわけではない**
-#      （read/printf も失敗し得る。§14-2）。組み立てが欠けた後で期待長を決めると
-#      保存後のサイズ照合では検出できない。この限界は記録に明記する。
+#      表示の打切りも【失敗を検出する】（CG-3 の残件を版5で解消）:
+#      printf を使わず変数連結で組み立て（I/O の失敗経路を無くす）、
+#      **read ループが消費した行数**を、**パラメータ展開で独立に数えた行数**と突合する。
+#      組み立てが欠けたまま期待長を決めると保存後のサイズ照合では検出できないため、
+#      **組み立ての段で落とす**。
 # ★ 抽出（§13-1）: run_loop だけでなく、計時領域（bench::Counters::measure の実体）・
 #    run_throughput・t_op*/c_op*/c_min・main を対象にする。
 #    抽出が空なら、そこから数えた値は 0 ではなく **「未評価(N/A)」** と表示する。
@@ -18,7 +20,8 @@
 #   tools/codegen_check.sh <ベンチのバイナリ> <出力ディレクトリー（新規）> [構成ログ]
 #                          [--disasm=<保存済み逆アセンブル>] [--inject=K]
 #     --disasm を渡すと **再逆アセンブルを省き**、その保存物を入力にする（§13-1）。
-#     --inject=grep_error|stat_error|write_error|short_write は収集器自身の負の対照用。
+#     --inject=grep_error|stat_error|write_error|short_write|render_short
+#       は収集器自身の負の対照用（render_short は組み立ての行数突合を発火させる）。
 #
 # 終了コード: 0=材料をすべて集めた / 90=前提の問題 / 91=収集の失敗
 set -u
@@ -50,16 +53,61 @@ search()  { capture grep "$@"
             if [ "$RC_LAST" -ge 2 ]; then fail "検索に失敗しました（grep rc=$RC_LAST）: $*"; fi
             return 0; }
 
-# 表示の打切りは bash だけで行う（外部プロセスは使わない）。
-# ★ ただし read/printf も失敗し得るため「失敗経路が無い」とは言えない（§14-2）。
-first_lines() {
-  local s="$1" n="$2" i=0 line
-  [ -z "$s" ] && return 0
+# ---- 表示の組み立て（CG-3 の残件を版5で解消）--------------------------------
+#
+# 版4までの first_lines は、$( ) の中で printf していた。
+#   (a) read/printf の失敗を見ていない
+#   (b) $( ) を文字列代入の中で使うと、終了コードが【完全に捨てられる】
+# ため、組み立てが途中で欠けても気づけなかった。
+#
+# 版5の方針:
+#   1. printf をやめ、**変数連結**で組み立てる（I/O の失敗経路そのものを無くす）。
+#   2. read ループが消費した行数を、**パラメータ展開で独立に数えた行数**と突合する。
+#      read が途中で止まれば seen < cnt になり、**その場で収集を失敗させる**。
+#   3. 結果は変数 REND に置き、呼び出し側は $( ) を使わない（終了コードを捨てない）。
+#
+# ★ 2 は「同じ read ループで数える」のでは検査にならない。**別の経路で数える**。
+
+# 入力の正規化。**計数側と読取り側で同じ文字列を使う**ために、1 か所で行う。
+#   版5の初版は「計数側だけ末尾改行を除き、読取り側は元文字列を読む」形だった。
+#   $( ) 由来の入力（末尾改行なし）では整合するが、**一般の文字列では不一致になる**。
+#   版5.1 で正規化を共有し、入力契約を「任意の文字列」に広げた。
+NORM=""
+normalize_lines() {
+  local s="$1"
+  while [ -n "$s" ] && [ "${s: -1}" = $'\n' ]; do s="${s%$'\n'}"; done
+  NORM="$s"
+  return 0
+}
+
+CNT=0
+count_lines_indep() {          # read ループとは独立に行数を数える（bash の展開のみ）
+  local s="$1" nl
+  if [ -z "$s" ]; then CNT=0; return 0; fi
+  nl="${s//[!$'\n']/}"        # 改行だけを残す
+  CNT=$(( ${#nl} + 1 ))
+  return 0
+}
+
+REND=""
+render_lines() {
+  local n="$2" i=0 seen=0 line out=""
+  normalize_lines "$1"         # ★ 計数と読取りで同じ文字列を使う（版5.1）
+  local s="$NORM"
+  count_lines_indep "$s"
+  local cnt=$CNT
+  if [ "$cnt" -eq 0 ]; then REND=""; return 0; fi
   while IFS= read -r line; do
-    if [ "$i" -ge "$n" ]; then printf '…（以下省略）\n'; return 0; fi
-    printf '%s\n' "$line"
-    i=$((i + 1))
+    seen=$((seen + 1))
+    if   [ "$i" -lt "$n" ]; then out+="$line"$'\n'; i=$((i + 1))
+    elif [ "$i" -eq "$n" ]; then out+='…（以下省略）'$'\n'; i=$((i + 1)); fi
   done <<< "$s"
+  # 負の対照: 組み立てが欠けた状況を作る
+  if [ "$INJECT" = "render_short" ]; then seen=$((seen - 1)); fi
+  if [ "$seen" -ne "$cnt" ]; then
+    fail "表示の組み立てが不完全です（消費 $seen 行 / 独立に数えた $cnt 行）"
+  fi
+  REND="${out%$'\n'}"
   return 0
 }
 
@@ -208,30 +256,36 @@ SYMS="$CAP"; SYMS_RC="$RC_LAST"
 search -nE "call[[:space:]]+\*" "$OUT/20-regions.txt"; INDIRECT="$CAP"; INDIRECT_RC="$RC_LAST"
 search -nE "g_sink" "$DISASM"; SINK="$CAP"; SINK_RC="$RC_LAST"
 
+# 組み立ては $( ) を使わず、終了コードが捨てられない形で行う（CG-3）
+render_lines "$REGION_NAMES" 40; EV_REGIONS="$REND"
+render_lines "$SYMS"         40; EV_SYMS="$REND"
+render_lines "$INDIRECT"     20; EV_INDIRECT="$REND"
+render_lines "$SINK"         10; EV_SINK="$REND"
+
 EV="== 以下は【証拠の候補】であり、これ自体は確認の結論ではない
 == 抜粋が空でも「無い」とは限らない（インライン化・記号の消失・命名の違い）
 == 未一致（検索 rc=1）とエラー（rc>=2）は区別している。エラーなら収集自体が失敗する。
 == ★ 命令の出現数は【抽出領域全体の合計】であり、演算ごとの命令数でも実行回数でもない。
-== ★ 書込みはサイズ照合まで行うが、文字列組み立て（read/printf）の失敗は検出できない。
+== ★ 書込みはサイズ照合まで、文字列組み立ては行数突合まで検査している（版5）。
 == 追うべき経路（§13-1）:
      計時領域（Counters::measure の実体） → 反復ループ（run_throughput/run_loop）
      → t_op*<false> → API 本体／インライン算術 → 全成分の畳込み → sink
    ★ main の事前検証や非計時経路を、計時中の API 評価の証拠にしない。
 
 -- 抽出した領域（$N_REGIONS 件、検索 rc=$REGION_RC）
-$(first_lines "$REGION_NAMES" 40)
+$EV_REGIONS
 
 -- 対象 API のシンボル（インライン化されていれば出ない。検索 rc=$SYMS_RC）
-$(first_lines "$SYMS" 40)
+$EV_SYMS
 
 -- 間接呼出し（抽出領域内。検索 rc=$INDIRECT_RC）
-$(first_lines "$INDIRECT" 20)
+$EV_INDIRECT
 
 -- 命令の出現数（抽出領域内。抽出が空なら未評価）
   imul: $N_IMUL / mulx: $N_MULX / adc: $N_ADC
 
 -- sink（g_sink）への参照（検索 rc=$SINK_RC）
-$(first_lines "$SINK" 10)
+$EV_SINK
 "
 write_checked "$OUT/30-evidence.txt" "$EV"
 

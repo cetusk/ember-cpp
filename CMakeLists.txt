@@ -19,8 +19,11 @@ if(EMBER_BUILD_TESTS)
   # ★ このスモークの成功を GMP 差分試験全体の成功に読み替えないこと。
   add_executable(ember_a0_smoke tests/msvc_smoke.cpp)
   target_link_libraries(ember_a0_smoke PRIVATE ember_core)
+  # ★ -ffp-contract=off は採用済みの「縮約禁止」を実装する指定（SPEC 版0.12 の浮動小数点の契約）。
+  #   この機械の g++ 15.2.0 は -Q --help=common で既定 -ffp-contract=fast（実測）。
+  #   Clang の既定 on は処理系の文書に基づく伝聞。いずれにせよ【付けなければ縮約され得る】。
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(ember_a0_smoke PRIVATE -Wall -Wextra)
+    target_compile_options(ember_a0_smoke PRIVATE -Wall -Wextra -ffp-contract=off)
   elseif(MSVC)
     target_compile_options(ember_a0_smoke PRIVATE /W4 /permissive-)
   endif()
@@ -38,7 +41,7 @@ if(EMBER_BUILD_TESTS)
     add_executable(ember_a0_tests tests/test_main.cpp)
     target_link_libraries(ember_a0_tests PRIVATE ember_core ${GMP_LIB})
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-      target_compile_options(ember_a0_tests PRIVATE -Wall -Wextra)
+      target_compile_options(ember_a0_tests PRIVATE -Wall -Wextra -ffp-contract=off)
     endif()
     add_test(NAME a0_gmp_differential COMMAND ember_a0_tests)
 

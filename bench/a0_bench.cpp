@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -333,6 +334,35 @@ double median(std::vector<double> v) {
   return (n % 2) ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2.0;
 }
 
+// ---- 判定器（BENCH_C5_PLAN §2.1）-------------------------------------------
+//
+// ★ 本番の判定経路と自己診断は【同じ関数】を使う。
+//    判定を本番側に書き写すと、自己診断は「写した側」しか検査しない。
+// ★ 純関数にする（I/O も PMU も計時も持たない）ので、自己診断は計測なしで回せる。
+
+constexpr double kSpreadLimit = 0.10;  // 再現性の幅の上限
+constexpr double kRelLimit = 0.10;     // 反復数感度の相対差の上限
+
+struct Verdict {
+  bool ok;        // 合格か
+  double metric;  // 判定に使った量（再現性=幅、反復数感度=相対差）
+};
+
+// 再現性: 幅 = (最大 - 最小) / 中央値。3 値未満は判定不能として不合格。
+Verdict judge_reproducibility(std::vector<double> reps) {
+  if (reps.size() < 3) return {false, 1.0};
+  std::sort(reps.begin(), reps.end());
+  const double med = median(reps);
+  const double spread = (med > 0) ? (reps.back() - reps.front()) / med : 1.0;
+  return {spread <= kSpreadLimit, spread};
+}
+
+// 反復数感度: 相対差 = (pb - pa) / pa。非正の値は判定不能として不合格。
+Verdict judge_iteration_sensitivity(double pa, double pb) {
+  const double rel = (pa > 0) ? (pb - pa) / pa : 1.0;
+  return {(pa > 0 && pb > 0 && rel <= kRelLimit && rel >= -kRelLimit), rel};
+}
+
 // ---- CLI の厳密な解釈（BENCH_REVIEW §8.4: 全桁を消費したか確かめる） --------
 bool parse_u64(const char* s, std::uint64_t* out) {
   if (!s || !*s) return false;
@@ -354,12 +384,106 @@ bool parse_int(const char* s, int* out) {
 #define EMBER_BENCH_FINGERPRINT "unknown"
 #endif
 
+// ---- 判定器の自己診断（BENCH_C5_PLAN §2.1、C5 の M-9 の前提）----------------
+//
+// ★ 本番と【同じ判定関数】に【固定の診断入力】を通す。
+// ★ 計測も PMU も時計も使わない。純関数だけを呼ぶ。
+// ★ 「判定器を常に合格にする」変異を入れると、期待が【不合格】の行が合格になり落ちる。
+//    逆に「常に不合格」にすると、期待が【合格】の行が落ちる。どちらの向きも拾う。
+
+struct JudgeCase {
+  const char* name;
+  bool want_ok;     // 正しい判定器が返すべき答え
+  double want_pct;  // 判定に使う量（%）。表示と突合に使う
+};
+
+int run_self_check_judges() {
+  std::printf("\n== 判定器の自己診断（本番と同じ関数・固定入力・計測なし）\n");
+  std::printf("   再現性の幅 = (最大 - 最小) / 中央値、上限 %.0f%%\n", kSpreadLimit * 100.0);
+  std::printf("   反復数感度の相対差 = (x10 - x1) / x1、上限 ±%.0f%%\n", kRelLimit * 100.0);
+
+  int ng = 0, n = 0;
+  auto chk = [&](const char* kind, const JudgeCase& c, const Verdict& got) {
+    ++n;
+    const double pct = got.metric * 100.0;
+    // 量の突合は表示桁（小数 3 桁）で行う。判定だけでなく【量そのもの】も検査する。
+    const bool ok_val = (std::fabs(pct - c.want_pct) < 5e-4);
+    const bool ok_ver = (got.ok == c.want_ok);
+    if (!ok_val || !ok_ver) ++ng;
+    std::printf("   [%s] %-30s 判定 %s（期待 %s）／ 量 %+.3f%%（期待 %+.3f%%）→ %s\n", kind,
+                c.name, got.ok ? "合格" : "不合格", c.want_ok ? "合格" : "不合格", pct,
+                c.want_pct, (ok_val && ok_ver) ? "一致" : "★ 不一致");
+  };
+
+  // --- 再現性 ---
+  {
+    const JudgeCase c{"幅 0.995%（合格側）", true, 0.995};
+    chk("再現性", c, judge_reproducibility({100.0, 100.5, 101.0}));
+  }
+  {
+    const JudgeCase c{"幅 46.154%（不合格側）", false, 46.154};
+    chk("再現性", c, judge_reproducibility({100.0, 130.0, 160.0}));
+  }
+  {  // 境界のすぐ内側: (110-100)/100.5 = 9.950%
+    const JudgeCase c{"境界の内側 9.950%", true, 9.950};
+    chk("再現性", c, judge_reproducibility({100.0, 100.5, 110.0}));
+  }
+  {  // 境界のすぐ外側: (111-100)/100.5 = 10.945%
+    const JudgeCase c{"境界の外側 10.945%", false, 10.945};
+    chk("再現性", c, judge_reproducibility({100.0, 100.5, 111.0}));
+  }
+  {  // 3 値未満は判定不能 → 不合格
+    const JudgeCase c{"2 値しかない（判定不能）", false, 100.000};
+    chk("再現性", c, judge_reproducibility({100.0, 101.0}));
+  }
+  {  // 中央値 0 → 判定不能
+    const JudgeCase c{"中央値 0（判定不能）", false, 100.000};
+    chk("再現性", c, judge_reproducibility({0.0, 0.0, 0.0}));
+  }
+
+  // --- 反復数感度 ---
+  {
+    const JudgeCase c{"+1%（合格側）", true, 1.000};
+    chk("反復数", c, judge_iteration_sensitivity(100.0, 101.0));
+  }
+  {
+    const JudgeCase c{"+100%（不合格側）", false, 100.000};
+    chk("反復数", c, judge_iteration_sensitivity(100.0, 200.0));
+  }
+  {
+    const JudgeCase c{"-1%（負側も合格）", true, -1.000};
+    chk("反復数", c, judge_iteration_sensitivity(100.0, 99.0));
+  }
+  {  // 負側の外側: (89-100)/100 = -11%
+    const JudgeCase c{"-11%（負側の外側）", false, -11.000};
+    chk("反復数", c, judge_iteration_sensitivity(100.0, 89.0));
+  }
+  {
+    const JudgeCase c{"x1 が 0（判定不能）", false, 100.000};
+    chk("反復数", c, judge_iteration_sensitivity(0.0, 100.0));
+  }
+  {
+    const JudgeCase c{"x10 が 0（判定不能）", false, -100.000};
+    chk("反復数", c, judge_iteration_sensitivity(100.0, 0.0));
+  }
+
+  std::printf("\n   %d 件中 %d 件が不一致\n", n, ng);
+  if (ng != 0) {
+    std::printf("   ★ 判定器が期待どおりに動いていません。変異検査へ進まないでください。\n");
+    return 3;
+  }
+  std::printf("   判定器は固定入力に対して期待どおり（★ これは判定器の検査であり、\n");
+  std::printf("     測定値が正しいことも、閾値が適切であることも示しません）。\n");
+  return 0;
+}
+
 }  // namespace
 
 // ---- 主処理 -----------------------------------------------------------------
 int main(int argc, char** argv) {
   Config cfg;
   bool count_calls = false;
+  bool self_check_judges = false;
   auto need = [&](int& i) -> const char* {
     if (i + 1 >= argc) {
       std::printf("引数 %s に値がありません\n", argv[i]);
@@ -378,6 +502,8 @@ int main(int argc, char** argv) {
       cfg.verify_only = true;
     } else if (!std::strcmp(argv[i], "--count-calls")) {
       count_calls = true;
+    } else if (!std::strcmp(argv[i], "--self-check-judges")) {
+      self_check_judges = true;
     } else if (!std::strcmp(argv[i], "--report-performance")) {
       cfg.verify_only = false;
     } else if (!std::strcmp(argv[i], "--codegen-note")) {
@@ -390,6 +516,9 @@ int main(int argc, char** argv) {
       return 90;
     }
   }
+
+  // ★ 判定器の自己診断は【計測も PMU も使わない】ので、環境検査より前に終える。
+  if (self_check_judges) return run_self_check_judges();
 
   const long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
   if (cfg.cpu < 0 || (ncpu > 0 && cfg.cpu >= ncpu)) {
@@ -578,10 +707,10 @@ int main(int argc, char** argv) {
     if (reps.size() < 3) continue;
     std::sort(reps.begin(), reps.end());
     const double med = median(reps);
-    const double spread = (med > 0) ? (reps.back() - reps.front()) / med : 1.0;
-    const bool ok_rep = (spread <= 0.10);
+    const Verdict v_rep = judge_reproducibility(reps);  // ★ 自己診断と同じ関数
+    const bool ok_rep = v_rep.ok;
     std::printf("    [主] 再現性 3 回: %.3f / %.3f / %.3f APERF/回（幅 %.2f%%）→ %s\n", reps[0],
-                reps[1], reps[2], spread * 100.0, ok_rep ? "合格" : "診断不一致（未確定）");
+                reps[1], reps[2], v_rep.metric * 100.0, ok_rep ? "合格" : "診断不一致（未確定）");
 
     // 反復数感度
     Config big = cfg;
@@ -594,10 +723,10 @@ int main(int argc, char** argv) {
       continue;
     }
     const double pa = per_op_aperf(a), pb = per_op_aperf(b);
-    const double rel = (pa > 0) ? (pb - pa) / pa : 1.0;
-    const bool ok_it = (pa > 0 && pb > 0 && rel <= 0.10 && rel >= -0.10);
-    std::printf("    [主] 反復数 x1 %.3f / x10 %.3f（相対差 %+.2f%%）→ %s\n", pa, pb, rel * 100.0,
-                ok_it ? "合格" : "診断不一致（未確定）");
+    const Verdict v_it = judge_iteration_sensitivity(pa, pb);  // ★ 自己診断と同じ関数
+    const bool ok_it = v_it.ok;
+    std::printf("    [主] 反復数 x1 %.3f / x10 %.3f（相対差 %+.2f%%）→ %s\n", pa, pb,
+                v_it.metric * 100.0, ok_it ? "合格" : "診断不一致（未確定）");
 
     // 補助: 対照 2 種
     LoopResult cin_{}, cmin{};
