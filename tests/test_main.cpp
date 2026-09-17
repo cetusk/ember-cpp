@@ -15,6 +15,8 @@
 #include <cfenv>
 #include <limits>
 #include <map>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -4415,11 +4417,55 @@ static bool a6_run(A6Env* e, const ember::MeshInput& A, const ember::MeshInput& 
       ember::boolean_count(A, B, op, b, pools, &w, &d1, &f1);
   if (!c.ok()) return false;
   *out_count1 = c.value().poly_count;
-  // ★ 計数した分だけを確保し直す（固定の大きな枠で済ませない）
-  e->opolys.assign(static_cast<std::size_t>(c.value().poly_count) + 1, ember::OutputPolygon());
-  e->obk.assign(static_cast<std::size_t>(c.value().bound_count) + 1, BoundKind::support);
-  // ★ 書かれなかったスロットが素通りしないよう、無効な索引で埋める
-  e->obi.assign(static_cast<std::size_t>(c.value().bound_count) + 1, -1);
+  // ★ 計数した分を確保し直す（固定の大きな枠で済ませない）。
+  //   ★ 器の論理サイズは【計数値 + 1】、製品へ渡す容量は【計数値そのもの】である。
+  //   +1 は、空出力でも data() が有効なポインタを返すようにするため。
+  //   ★ 型変換と加算の安全性を先に確かめる。上界は【導出値】である：
+  //     ★ 「他の 1 面あたり切断は最大 3 枚」は a6_bind の arena.max_depth = 3(F-1) および
+  //       a6_setup の leaf 器 3 + m と同じ根拠（1 面の境界が辺 3 枚だから）。
+  //     m = 3(F-1) = 93、葉 <= 1 + m(m+1)/2 = 4372、面は最大 F = 32 枚、
+  //     葉あたりの境界 <= 3 + m = 96。よって
+  //       多角形 <= 32 * 4372 = 139904、境界 <= 139904 * 96 = 13430784。
+  //   これを超える値が返ったら、製品か導出のどちらかが壊れている。
+  const int m_ub = 3 * (kBoolMaxFaces - 1);
+  const int leaves_ub = 1 + m_ub * (m_ub + 1) / 2;
+  const long long poly_ub = static_cast<long long>(kBoolMaxFaces) * leaves_ub;
+  const long long bound_ub = poly_ub * (3 + m_ub);
+  const int pc = c.value().poly_count;
+  const int bc = c.value().bound_count;
+  if (pc < 0 || bc < 0 || pc > poly_ub || bc > bound_ub) {
+    // ★ 確保失敗と同じ形で返す（器はまだ有効だが、両件数 0・充填なしをそろえる）
+    out->poly_count = 0;
+    out->bound_count = 0;
+    return false;
+  }
+  try {
+    e->opolys.assign(static_cast<std::size_t>(pc) + 1, ember::OutputPolygon());
+    e->obk.assign(static_cast<std::size_t>(bc) + 1, BoundKind::support);
+    // ★ 書かれなかったスロットが素通りしないよう、無効な索引で埋める
+    e->obi.assign(static_cast<std::size_t>(bc) + 1, -1);
+  } catch (const std::length_error&) {
+    // ★ 要求サイズが器の最大長を超えた場合（bad_alloc とは別の型で飛ぶ）
+    out->polys = nullptr;
+    out->bound_kind = nullptr;
+    out->bound_index = nullptr;
+    out->poly_capacity = 0;
+    out->bound_capacity = 0;
+    out->poly_count = 0;
+    out->bound_count = 0;
+    return false;
+  } catch (const std::bad_alloc&) {
+    // ★ 確保に失敗したら、充填を実施せずに失敗へ返す。
+    //   両件数 0 に加えて容量も 0 にして、無効になった器へ誰も書けないようにする。
+    out->polys = nullptr;
+    out->bound_kind = nullptr;
+    out->bound_index = nullptr;
+    out->poly_capacity = 0;
+    out->bound_capacity = 0;
+    out->poly_count = 0;
+    out->bound_count = 0;
+    return false;
+  }
   a6_bind(e, pools, &w, out);  // ★ 規定初期状態へ戻してから第 2 走査
   out->poly_capacity = c.value().poly_count;
   out->bound_capacity = c.value().bound_count;
@@ -4496,11 +4542,12 @@ static void a6_boolean() {
     CHECK(u);
     if (u) bump("a6_disjoint_union");
     CHECK(d.leaf_splits == 0);  // ★ 切断は 1 度も起きない
-    // ★ 互いに素なので、異なるメッシュの面対の接触も 0
-    //   （限定: この配置では同一メッシュ内の点接触も 0 なので、
-    //     「同一メッシュを除いている」ことまでは、これだけでは示せない）
+    // ★ F4: 同一メッシュ内にも一点接触はある（a6_box の三角形 0 と 4 は原点だけを共有する）。
+    //   互いに素な 2 箱なら【異メッシュの接触は 0】で、【総数は正】になる。
+    //   この組合せが「同一メッシュを除いている」ことの対照である。
+    CHECK(d.contact_point > 0);
     CHECK(d.contact_point_cross == 0);
-    if (u && d.leaf_splits == 0 && d.contact_point_cross == 0)
+    if (u && d.leaf_splits == 0 && d.contact_point > 0 && d.contact_point_cross == 0)
       bump("a6_no_split_when_disjoint");
 
     std::vector<A6Region> none;
@@ -4867,7 +4914,9 @@ static void a6_boolean() {
       std::vector<A6Region> good;
       a6_box_regions(0, 0, 0, 2, 2, 2, 0, false, &good);
       a6_box_regions(4, 4, 4, 6, 6, 6, 6, false, &good);
-      CHECK(a6_judge(out, pools, good, &env.jwork));  // 正の側
+      // ★ 正の基準判定。番人条件にも入れる（負の対照だけでは「常に拒否」を見逃す）
+      const bool accept_good = a6_judge(out, pools, good, &env.jwork);
+      CHECK(accept_good);
 
       // (a) 期待面域を 1 だけずらす → 拒否されること
       std::vector<A6Region> shifted;
@@ -4876,7 +4925,8 @@ static void a6_boolean() {
       const bool rej_shift = !a6_judge(out, pools, shifted, &env.jwork);
       CHECK(rej_shift);
 
-      // (b) 同じ多角形を 2 枚にする（包含も面積も壊さずに重複だけを作る）→ 拒否
+      // (b) 同じ多角形を 1 枚【足す】→ 拒否（★ 総面積が増えるので C2 が落とす。
+      //   C3 を単独で狙うのは、下の「置き換え」の対照の方である）
       std::vector<ember::OutputPolygon> dp(out.polys, out.polys + out.poly_count);
       std::vector<BoundKind> dk(out.bound_kind, out.bound_kind + out.bound_count);
       std::vector<int> di(out.bound_index, out.bound_index + out.bound_count);
@@ -4916,7 +4966,8 @@ static void a6_boolean() {
       const bool rej_flip = !a6_judge(flp, pools, good, &env.jwork);
       CHECK(rej_flip);
 
-      if (rej_shift && rej_dup && rej_flip) bump("a6_judge_negative_controls");
+      if (accept_good && rej_shift && rej_dup && rej_flip)
+        bump("a6_judge_negative_controls");
     }
   }
 
@@ -4950,10 +5001,36 @@ static void a6_boolean() {
 
       // (e) ★ 同じ面の 2 枚のうち 1 枚を、もう 1 枚の複製で置き換える
       //   面積の総和は変わらないので C2 は通る。重なるので C3 だけが拒否できる。
+      // ★ F1: 支持索引の等値では選べない（入力三角形ごとに別の S を置くため）。
+      //   判定器と同じ a6_same_plane で【同一の幾何平面】の 2 枚を選び、
+      //   面積が等しいことも確かめてから置き換える（C1/C2 を保ち、C3 だけが拒否できる）。
       int i0 = -1, i1 = -1;
-      for (int i = 0; i < out.poly_count && i1 < 0; ++i)
-        for (int j = i + 1; j < out.poly_count && i1 < 0; ++j)
-          if (out.polys[i].support_index == out.polys[j].support_index) { i0 = i; i1 = j; }
+      for (int i = 0; i < out.poly_count && i1 < 0; ++i) {
+        const oracle::PlaneRef pi = plane_ref_of(pools.supports[out.polys[i].support_index]);
+        // ★ 桁溢れで黙って別の法線にならないよう、i ごとに 1 度だけ範囲を確かめる
+        if (!mpz_fits_slong_p(pi.a.v) || !mpz_fits_slong_p(pi.b.v) || !mpz_fits_slong_p(pi.c.v))
+          continue;
+        std::int64_t nn[3] = {mpz_get_si(pi.a.v), mpz_get_si(pi.b.v), mpz_get_si(pi.c.v)};
+        // ★ i にしか依存しない量は、ここで 1 度だけ求める（j ごとに数え直さない）
+        std::vector<std::array<Q, 3>> qi;
+        if (!a6_poly_points(out, i, pools, &env.jwork, &qi)) continue;
+        Q mi;
+        a6_measure(qi, nn, &mi);
+        if (mpq_sgn(mi.v) <= 0) continue;  // ★ 正の基準を満たさない i は捨てる
+        for (int j = i + 1; j < out.poly_count && i1 < 0; ++j) {
+          const oracle::PlaneRef pj = plane_ref_of(pools.supports[out.polys[j].support_index]);
+          if (!a6_same_plane(pi, pj)) continue;
+          std::vector<std::array<Q, 3>> qj;
+          if (!a6_poly_points(out, j, pools, &env.jwork, &qj)) continue;
+          Q mj;
+          a6_measure(qj, nn, &mj);
+          // ★ 同一平面・等面積・どちらも正（正の基準）であることを確かめてから選ぶ
+          if (mpq_sgn(mj.v) <= 0) continue;
+          if (mpq_cmp(mi.v, mj.v) != 0) continue;
+          i0 = i;
+          i1 = j;
+        }
+      }
       CHECK(i0 >= 0 && i1 > i0);
       bool rej_overlap = false;
       if (i0 >= 0 && i1 > i0) {
@@ -4984,13 +5061,14 @@ static void a6_boolean() {
     ember::BooleanWork w;
     ember::BooleanDiagnostics d;
     ember::BooleanFailure f;
-    a6_bind(&env, &pools, &w, &out);
-    out.poly_capacity = 64;
-    out.bound_capacity = 256;
+    // ★ 器を先に作り直してから束ねる（束ねた後に assign するとポインタが無効になる）
     env.opolys.assign(64, ember::OutputPolygon());
     env.obk.assign(256, BoundKind::support);
     env.obi.assign(256, -1);
     a6_bind(&env, &pools, &w, &out);
+    // ★ 容量は器の大きさそのもの（64 / 256）。直前のケースの残りに依存させない
+    const bool cap_bound = (out.poly_capacity == 64 && out.bound_capacity == 256);
+    CHECK(cap_bound);
     // ★ わざと 1 件多い期待を渡す（容量は足りているので事前検査は通る）
     ember::BooleanCounts wrong;
     wrong.poly_count = 25;
@@ -5002,7 +5080,11 @@ static void a6_boolean() {
                       out.poly_count == 0 && out.bound_count == 0 && f.has_stage &&
                       f.stage == ember::BooleanStage::finalize;
     CHECK(mism);
-    if (mism) bump("a6_scan_mismatch");
+    if (cap_bound && mism) bump("a6_scan_mismatch");
+    // ★ 縮めた器はこのブロック内に閉じる（次の対照へ小さい容量を持ち越さない）
+    env.opolys.assign(4096, ember::OutputPolygon());
+    env.obk.assign(65536, BoundKind::support);
+    env.obi.assign(65536, -1);
   }
 
   // ---- R5: A5 側の失敗原因（GenerationError）が保たれる -------------------------
@@ -5080,7 +5162,11 @@ static void a6_boolean() {
     CHECK(ran);
     CHECK(d.flipped_split >= 1);  // ★ 分割された葉が反転して出ている
     // 反転した分割葉の巡回順が、その支持法線に対して正であること
+    // ★ F2: 診断だけが正で【検査 0 枚】を通さないよう、実際に検査し終えた枚数を数える。
+    //   公開出力で「支持索引が奇数（反転）」かつ「support 境界を持つ（分割）」枚数は、
+    //   製品側の flipped_split の加算条件そのものなので、一致しなければならない。
     bool ok_orient = ran;
+    std::int64_t n_flip_split = 0;
     for (int i = 0; i < out.poly_count && ok_orient; ++i) {
       if ((out.polys[i].support_index & 1) == 0) continue;  // 反転していない
       bool has_support = false;
@@ -5099,10 +5185,14 @@ static void a6_boolean() {
       std::int64_t n[3] = {mpz_get_si(pr.a.v), mpz_get_si(pr.b.v), mpz_get_si(pr.c.v)};
       Q m;
       a6_measure(pts, n, &m);
-      if (mpq_sgn(m.v) <= 0) ok_orient = false;
+      if (mpq_sgn(m.v) <= 0) { ok_orient = false; break; }
+      n_flip_split += 1;  // ★ ここまで通った枚数だけを数える
     }
     CHECK(ok_orient);
-    if (ran && d.flipped_split >= 1 && ok_orient) bump("a6_flipped_split");
+    const bool flip_split_ok = ran && ok_orient && n_flip_split > 0 &&
+                               n_flip_split == d.flipped_split;
+    CHECK(flip_split_ok);
+    if (flip_split_ok) bump("a6_flipped_split");
   }
 
   // ---- 負の対照 1: 出力の容量が足りなければ未公開のまま失敗する ----------------
@@ -5131,7 +5221,8 @@ static void a6_boolean() {
     CHECK(cap);
     // ★ 先行書込みの痕跡が残っていること（低水準の入口は巻き戻さない）
     CHECK(out.poly_count == 1);
-    CHECK(f.has_stage && f.stage == ember::BooleanStage::output);
+    const bool low_stage = f.has_stage && f.stage == ember::BooleanStage::output;
+    CHECK(low_stage);
     // ★ 公開手順を通すと、同じ入力で【未公開】で終わる（部分出力を読ませない）
     // ★ 事前検査を通る期待件数にして、【充填して 1 枚書いた後】に落ちる経路を通す
     //   （24/72 だと事前検査で止まり、巻き戻しの経路が 1 度も通らない）
@@ -5142,17 +5233,49 @@ static void a6_boolean() {
     ember::BooleanWork w2;
     ember::BooleanDiagnostics d2b;
     ember::BooleanFailure f2b;
+    ember::boolean_diag_reset(&d2b);
+    ember::boolean_failure_reset(&f2b);
+    // ★ F3: 器を作り直してから束ね、【この呼出しの前】に識別可能な印を置く。
+    //   前の走査が残した値を「この呼出しが書いた」と読み違えないため。
+    env.opolys.assign(4, ember::OutputPolygon());
+    env.obk.assign(16, BoundKind::support);
+    env.obi.assign(16, -1);
     a6_bind(&env, &pools, &w2, &out2);
     out2.poly_capacity = 1;
     out2.bound_capacity = 3;
+    env.opolys[static_cast<std::size_t>(0)].support_index = -999;
+    env.opolys[static_cast<std::size_t>(0)].bounds_begin = -999;
+    env.opolys[static_cast<std::size_t>(0)].bounds_count = -999;
+    for (int k = 0; k < 3; ++k) env.obi[static_cast<std::size_t>(k)] = -777;
     Fallible<ember::BooleanCounts, ember::BooleanError> rp = ember::boolean_publish(
         MA, MB, ember::BoolOp::unite, a6_budget(), want, &pools, &w2, &out2, &d2b, &f2b);
     CHECK(!rp.ok());
-    // ★ 充填で 1 枚書いた後に容量不足で落ち、最終化で件数が 0 へ戻る
+    // ★ 充填で 1 枚書いた後に容量不足で落ちる。段階は output で、
+    //   失敗分岐が両件数を 0 へ戻す（finalize ではない）
+    //   （★ 失敗理由・段階・両件数 0 を 1 つの真偽値にまとめ、CHECK と番人でそろえる）
     const bool unpub = !rp.ok() && rp.has_error(ember::BooleanError::insufficient_capacity) &&
+                       f2b.has_stage && f2b.stage == ember::BooleanStage::output &&
                        out2.poly_count == 0 && out2.bound_count == 0;
     CHECK(unpub);
-    if (cap && out.poly_count == 1 && unpub) bump("a6_fail_capacity");
+    // ★ この呼出し自身の【先行書込み】が残っていること（件数だけが 0 に戻る）
+    //   ★ 器への参照は内側スコープに閉じる（下の assign で無効になるため）
+    bool wrote_before_fail = false;
+    {
+      const ember::OutputPolygon& p0 = env.opolys[static_cast<std::size_t>(0)];
+      wrote_before_fail =
+          p0.support_index >= 0 && p0.bounds_begin == 0 && p0.bounds_count == 3 &&
+          env.obi[static_cast<std::size_t>(0)] != -777 &&
+          env.obi[static_cast<std::size_t>(1)] != -777 &&
+          env.obi[static_cast<std::size_t>(2)] != -777;
+    }
+    CHECK(wrote_before_fail);
+    if (cap && low_stage && out.poly_count == 1 && unpub && wrote_before_fail)
+      bump("a6_fail_capacity");
+    // ★ 縮めた器はこのブロック内に閉じる（次の対照へ小さい容量を持ち越さない）。
+    //   ★ 索引は -1（無効値）で埋める。0 は有効な索引なので番兵にならない。
+    env.opolys.assign(4096, ember::OutputPolygon());
+    env.obk.assign(65536, BoundKind::support);
+    env.obi.assign(65536, -1);
   }
 
   // ---- 負の対照 2: 予算を絞ると exhausted になり、全体が失敗する ---------------
@@ -5167,6 +5290,10 @@ static void a6_boolean() {
     ember::OutputSoup out;
     ember::BooleanWork w;
     a6_bind(&env, &pools, &w, &out);
+    // ★ 直前のケースの器の残りサイズに依存させない（両方の容量を明示で置く）。
+    //   ★ ここは exhausted で落ちる想定だが、容量不足に化けて別の失敗になるのを防ぐ。
+    out.poly_capacity = static_cast<int>(env.opolys.size());
+    out.bound_capacity = static_cast<int>(env.obk.size());
     CandidateBudget tight = a6_budget();
     tight.interior_candidates = 1;
     tight.attempts_per_vertex = 1;
@@ -5182,7 +5309,8 @@ static void a6_boolean() {
     CHECK(!r.ok());
     const bool ex = !r.ok() && r.has_error(ember::BooleanError::exhausted_leaf);
     CHECK(ex);
-    CHECK(f.has_stage && f.stage == ember::BooleanStage::classification);
+    const bool low_stage2 = f.has_stage && f.stage == ember::BooleanStage::classification;
+    CHECK(low_stage2);
     // ★ 公開手順でも【未公開】で終わる
     ember::BooleanCounts want2;
     want2.poly_count = 0;
@@ -5191,13 +5319,20 @@ static void a6_boolean() {
     ember::BooleanWork w3;
     ember::BooleanDiagnostics d3;
     ember::BooleanFailure f3;
+    ember::boolean_diag_reset(&d3);
+    ember::boolean_failure_reset(&f3);
     a6_bind(&env, &pools, &w3, &out3);
+    out3.poly_capacity = static_cast<int>(env.opolys.size());
+    out3.bound_capacity = static_cast<int>(env.obk.size());
     Fallible<ember::BooleanCounts, ember::BooleanError> rp2 = ember::boolean_publish(
         MA, MB, ember::BoolOp::unite, tight, want2, &pools, &w3, &out3, &d3, &f3);
     CHECK(!rp2.ok());
-    const bool unpub2 = !rp2.ok() && out3.poly_count == 0;
+    // ★ F3: 公開呼出し【自身】の失敗理由・段階・両件数 0 を 1 つにまとめる
+    const bool unpub2 = !rp2.ok() && rp2.has_error(ember::BooleanError::exhausted_leaf) &&
+                        f3.has_stage && f3.stage == ember::BooleanStage::classification &&
+                        out3.poly_count == 0 && out3.bound_count == 0;
     CHECK(unpub2);
-    if (ex && unpub2) bump("a6_fail_exhausted");
+    if (ex && low_stage2 && unpub2) bump("a6_fail_exhausted");
   }
 }
 

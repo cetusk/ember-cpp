@@ -140,7 +140,18 @@ inline void boolean_diag_reset(BooleanDiagnostics* d) {
 // ---- 公開配列の前提（★ 呼出側契約。任意の不正ポインタの救済はしない）------------
 //
 //   - すべての配列は【構築済みの実体】を指し、記載の容量ぶん有効であること。
-//   - 非 null であること。入力・作業域・出力・平面プールは【互いに重ならない】こと。
+//   - 非 null であること。ただし例外がある：
+//       * 計数走査（BooleanPass::count / boolean_count）は出力配列へ書かないので、
+//         OutputSoup の配列は null でよい。★ そのときは容量も 0 を置くこと
+//         （製品は容量を 0 へ読み替えない。boolean_count は自前の probe に 0 を置いている）。
+//       * MeshInput::tris は count == 0 のとき null でよい。
+//       * diag / fail は null でよい（記録しないだけ）。
+//   - 入力・作業域・出力・平面プールは【互いに重ならない】こと。ただし
+//     Workspace::store.planes は PlanePools::supports と【同一でなければならない】。
+//     これは重なりの例外であって、読み取り専用という意味ではない：
+//       * [0, prefix_count)  … soup の支持平面。A5 は読むだけ（変更禁止）。
+//       * [prefix_count, capacity) … ★ A5 の補助枠。store_push が【ここへ書く】。
+//         support_capacity は前置ぶんに加えてこの補助枠を含む大きさが要る。
 //   - 参照を取得した後に再配置しないこと（A4 の BspArena・A5 の Workspace と同じ）。
 //   - 列挙子は有効値のみ。無効な BoolOp / BooleanPass は入口で invalid_input にする。
 
