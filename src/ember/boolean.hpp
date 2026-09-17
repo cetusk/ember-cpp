@@ -45,7 +45,35 @@ enum class BooleanError : unsigned char {
   insufficient_capacity,  // 呼出側の領域が足りない
   arrangement_failed,     // A4 が失敗した
   classification_failed,  // A5 が失敗した
-  exhausted_leaf          // A5 が exhausted を返した（★ A5 の契約では通常完了。A6 の方針で失敗）
+  exhausted_leaf,         // A5 が exhausted を返した（★ A5 の契約では通常完了。A6 の方針で失敗）
+  scan_mismatch           // ★ 二走査の件数が一致しない（原因は未確定。非決定性の証拠とはしない）
+};
+
+// ★ 失敗の段階と、A0〜A5 の【元の原因】を保持する（R5）。
+//   既存の失敗型は拡張しない。A6 の出口で写さずに持ち帰るための入れ物である。
+enum class BooleanStage : unsigned char { build, arrangement, classification, output, finalize };
+struct BooleanFailure {
+  bool has_stage;
+  BooleanStage stage;
+  bool has_bsp;
+  BspError bsp;
+  bool has_gen;
+  GenerationError gen;
+};
+inline void boolean_failure_reset(BooleanFailure* f) {
+  if (f == nullptr) return;
+  f->has_stage = false;
+  f->stage = BooleanStage::build;
+  f->has_bsp = false;
+  f->bsp = BspError::invalid_input;
+  f->has_gen = false;
+  f->gen = GenerationError::invalid_input;
+}
+
+// 二走査の件数
+struct BooleanCounts {
+  int poly_count;
+  int bound_count;
 };
 
 // 入力（量子化済みの整数三角形）
@@ -95,7 +123,9 @@ struct BooleanDiagnostics {
   std::int64_t flipped;           // (in,out) で反転して出力
   std::int64_t dropped;           // 同値で捨てた
   std::int64_t coplanar_area;     // CutDim::area を返した回数（共平面の重なり）
-  std::int64_t contact_point;     // CutDim::point を返した回数（C2 一点接触）
+  std::int64_t contact_point;     // CutDim::point を返した回数（C2 一点接触。同一メッシュ内も含む）
+  std::int64_t contact_point_cross;  // ★ そのうち【異なるメッシュの面対】だけ（R6）
+  std::int64_t flipped_split;     // ★ 反転して出した葉のうち【分割された葉】（R6）
   std::int64_t leaf_splits;       // BspArena::branch_counts[4] の合計
   std::int64_t invalid_excluded;  // A5 診断 invalid_excluded の葉ごとの合計
 };
@@ -103,8 +133,16 @@ inline void boolean_diag_reset(BooleanDiagnostics* d) {
   if (d == nullptr) return;
   d->faces = 0; d->leaves = 0; d->leaves_valid = 0; d->published = 0;
   d->kept = 0; d->flipped = 0; d->dropped = 0;
-  d->coplanar_area = 0; d->contact_point = 0; d->leaf_splits = 0; d->invalid_excluded = 0;
+  d->coplanar_area = 0; d->contact_point = 0; d->contact_point_cross = 0;
+  d->flipped_split = 0; d->leaf_splits = 0; d->invalid_excluded = 0;
 }
+
+// ---- 公開配列の前提（★ 呼出側契約。任意の不正ポインタの救済はしない）------------
+//
+//   - すべての配列は【構築済みの実体】を指し、記載の容量ぶん有効であること。
+//   - 非 null であること。入力・作業域・出力・平面プールは【互いに重ならない】こと。
+//   - 参照を取得した後に再配置しないこと（A4 の BspArena・A5 の Workspace と同じ）。
+//   - 列挙子は有効値のみ。無効な BoolOp / BooleanPass は入口で invalid_input にする。
 
 // ---- 作業域（呼出側所有）------------------------------------------------------
 struct BooleanWork {
@@ -169,13 +207,33 @@ inline bool push_edge(PlanePools* p, const EdgePlane& e, int* out_index) {
 }
 
 // 失敗理由の写し（★ Fallible は error() を公開しないので、総当たりで対応付ける）
-inline BooleanError error_of_bool(const Fallible<int, BooleanError>& r) {
+inline BspError bsp_error_of_cut(const Fallible<CutDim, BspError>& r) {
+  if (r.has_error(BspError::invalid_input)) return BspError::invalid_input;
+  if (r.has_error(BspError::node_capacity)) return BspError::node_capacity;
+  if (r.has_error(BspError::bound_capacity)) return BspError::bound_capacity;
+  if (r.has_error(BspError::work_capacity)) return BspError::work_capacity;
+  if (r.has_error(BspError::depth_limit)) return BspError::depth_limit;
+  return BspError::no_unique_intersection;
+}
+inline GenerationError gen_error_of_completion(const Fallible<Completion, GenerationError>& r) {
+  if (r.has_error(GenerationError::invalid_input)) return GenerationError::invalid_input;
+  if (r.has_error(GenerationError::insufficient_capacity))
+    return GenerationError::insufficient_capacity;
+  if (r.has_error(GenerationError::winding_overflow)) return GenerationError::winding_overflow;
+  if (r.has_error(GenerationError::internal_inconsistency))
+    return GenerationError::internal_inconsistency;
+  return GenerationError::unsupported_fp_environment;
+}
+
+template <class T>
+inline BooleanError error_of_bool(const Fallible<T, BooleanError>& r) {
   if (r.has_error(BooleanError::invalid_input)) return BooleanError::invalid_input;
   if (r.has_error(BooleanError::insufficient_capacity)) return BooleanError::insufficient_capacity;
   if (r.has_error(BooleanError::arrangement_failed)) return BooleanError::arrangement_failed;
   if (r.has_error(BooleanError::classification_failed))
     return BooleanError::classification_failed;
-  return BooleanError::exhausted_leaf;
+  if (r.has_error(BooleanError::exhausted_leaf)) return BooleanError::exhausted_leaf;
+  return BooleanError::scan_mismatch;
 }
 
 }  // namespace detail_a6
@@ -311,10 +369,17 @@ inline Fallible<int, BooleanError> boolean_execute(const MeshInput& a, const Mes
                                                    BoolOp op, BooleanPass pass,
                                                    const CandidateBudget& budget,
                                                    PlanePools* pools, BooleanWork* work,
-                                                   OutputSoup* out, BooleanDiagnostics* diag) {
+                                                   OutputSoup* out, BooleanDiagnostics* diag,
+                                                   BooleanFailure* fail) {
   using F = Fallible<int, BooleanError>;
   namespace d6 = detail_a6;
   boolean_diag_reset(diag);
+  boolean_failure_reset(fail);
+  // ★ 有効な列挙子だけを受ける（既定の枝へ落として黙って別の演算にしない）
+  if (op != BoolOp::unite && op != BoolOp::intersect && op != BoolOp::subtract)
+    return F::failure(BooleanError::invalid_input);
+  if (pass != BooleanPass::count && pass != BooleanPass::fill)
+    return F::failure(BooleanError::invalid_input);
   if (out == nullptr) return F::failure(BooleanError::invalid_input);
   out->poly_count = 0;
   out->bound_count = 0;
@@ -322,7 +387,10 @@ inline Fallible<int, BooleanError> boolean_execute(const MeshInput& a, const Mes
   Box box;
   DefinedPoint ref;
   Fallible<int, BooleanError> built = boolean_build(a, b, pools, work, &box, &ref);
-  if (!built.ok()) return F::failure(d6::error_of_bool(built));
+  if (!built.ok()) {
+    if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::build; }
+    return F::failure(d6::error_of_bool(built));
+  }
   const int total = built.value();
   if (total == 0) return F::success(0);  // ★ 空入力は「成功の空出力」
 
@@ -353,7 +421,15 @@ inline Fallible<int, BooleanError> boolean_execute(const MeshInput& a, const Mes
     // ★ bsp_init は branch_counts を初期化しない（bsp.hpp:38）。面ごとに戻す。
     for (int i = 0; i < 5; ++i) work->arena.branch_counts[i] = 0;
     Fallible<int, BspError> bi = bsp_init(&work->arena, work->face_bounds[t]);
-    if (!bi.ok()) return F::failure(BooleanError::arrangement_failed);
+    if (!bi.ok()) {
+      if (fail != nullptr) {
+        fail->has_stage = true;
+        fail->stage = BooleanStage::arrangement;
+        fail->has_bsp = true;
+        fail->bsp = error_of(bi);
+      }
+      return F::failure(BooleanError::arrangement_failed);
+    }
 
     for (int o = 0; o < total; ++o) {
       if (o == t) continue;  // ★ 自己面は挿入対象から除く
@@ -365,10 +441,22 @@ inline Fallible<int, BooleanError> boolean_execute(const MeshInput& a, const Mes
           &work->arena, pools->supports[2 * t], pl, work->face_bounds[t], work->face_bounds[o],
           osup, &work->face_edge_ref[3 * o], static_cast<long long>(t),
           static_cast<long long>(o));
-      if (!ins.ok()) return F::failure(BooleanError::arrangement_failed);
+      if (!ins.ok()) {
+        if (fail != nullptr) {
+          fail->has_stage = true;
+          fail->stage = BooleanStage::arrangement;
+          fail->has_bsp = true;
+          fail->bsp = d6::bsp_error_of_cut(ins);  // ★ 元の原因を保持する
+        }
+        return F::failure(BooleanError::arrangement_failed);
+      }
       if (diag != nullptr) {
         if (ins.value() == CutDim::area) diag->coplanar_area += 1;
-        if (ins.value() == CutDim::point) diag->contact_point += 1;
+        if (ins.value() == CutDim::point) {
+          diag->contact_point += 1;
+          // ★ 異なるメッシュの面対だけを別に数える（同一メッシュ内の接触は証拠にならない）
+          if ((t < a.count) != (o < a.count)) diag->contact_point_cross += 1;
+        }
       }
     }
     if (diag != nullptr) {
@@ -381,8 +469,10 @@ inline Fallible<int, BooleanError> boolean_execute(const MeshInput& a, const Mes
       if (node.left >= 0) continue;  // 内側ノード
       if (node.bounds_count < 3) continue;
       if (diag != nullptr) diag->leaves += 1;
-      if (node.bounds_count > work->leaf_capacity)
+      if (node.bounds_count > work->leaf_capacity) {
+        if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::arrangement; }
         return F::failure(BooleanError::insufficient_capacity);
+      }
       // ★ アリーナと重ならない別実体へ複製する
       for (int i = 0; i < node.bounds_count; ++i) {
         work->leaf_kind[i] = work->arena.bound_kind[node.bounds_begin + i];
@@ -404,9 +494,19 @@ inline Fallible<int, BooleanError> boolean_execute(const MeshInput& a, const Mes
       Fallible<Completion, GenerationError> r =
           classify_leaf(ctx, budget, 2 * t, lb, node.valid, &work->ws, &outcome, wf, wb, nullptr,
                         nullptr, &gd);
-      if (!r.ok()) return F::failure(BooleanError::classification_failed);
-      if (r.value() == Completion::exhausted)
+      if (!r.ok()) {
+        if (fail != nullptr) {
+          fail->has_stage = true;
+          fail->stage = BooleanStage::classification;
+          fail->has_gen = true;
+          fail->gen = d6::gen_error_of_completion(r);  // ★ 元の原因を保持する
+        }
+        return F::failure(BooleanError::classification_failed);
+      }
+      if (r.value() == Completion::exhausted) {
+        if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::classification; }
         return F::failure(BooleanError::exhausted_leaf);  // ★ A6 の方針で失敗
+      }
       if (diag != nullptr) diag->invalid_excluded += gd.invalid_excluded;  // ★ 葉ごとに加算
       // ★ 完了状態だけで WNV を読まない（無効葉は classified・published=false で戻る）
       if (!outcome.published) continue;
@@ -419,14 +519,31 @@ inline Fallible<int, BooleanError> boolean_execute(const MeshInput& a, const Mes
         continue;
       }
       const bool flip = in_f;  // (in, out) なら反転して出す
-      if (diag != nullptr) { if (flip) diag->flipped += 1; else diag->kept += 1; }
+      if (diag != nullptr) {
+        if (flip) {
+          diag->flipped += 1;
+          // ★ 【support 平面で】切られた葉か。元の面の境界は edge だけなので、
+          //   support があれば非共平面の相手に切られている。
+          //   ★ 共平面の相手による切断は edge 平面で行われるので、ここには入らない。
+          bool split = false;
+          for (int i = 0; i < node.bounds_count; ++i)
+            if (work->leaf_kind[i] == BoundKind::support) split = true;
+          if (split) diag->flipped_split += 1;
+        } else {
+          diag->kept += 1;
+        }
+      }
 
       if (pass == BooleanPass::fill) {
         // ★ 書込みの前に残容量を検査する
-        if (out->poly_count >= out->poly_capacity)
+        if (out->poly_count >= out->poly_capacity) {
+          if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::output; }
           return F::failure(BooleanError::insufficient_capacity);
-        if (node.bounds_count > out->bound_capacity - out->bound_count)
+        }
+        if (node.bounds_count > out->bound_capacity - out->bound_count) {
+          if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::output; }
           return F::failure(BooleanError::insufficient_capacity);
+        }
         OutputPolygon& p = out->polys[out->poly_count];
         p.support_index = flip ? (2 * t + 1) : (2 * t);
         p.bounds_begin = out->bound_count;
@@ -446,6 +563,81 @@ inline Fallible<int, BooleanError> boolean_execute(const MeshInput& a, const Mes
     }
   }
   return F::success(out->poly_count);
+}
+
+// ---- ★ 二走査の公開手順（R1。公開の責任を API 側へ置く）----------------------
+//
+// 手順は 3 つに分かれる。呼出側の隠れた規約にしない。
+//   1. boolean_count      … 計数だけ。出力は 1 つも書かない。
+//   2. 呼出側が、数えた分を確保する。
+//   3. boolean_publish    … 期待件数を受け取り、確保量を検査してから充填し、
+//                           件数が一致し全工程が成功したときだけ【公開】する。
+//
+// ★ 公開できなかったときは out の件数を 0 に戻す（部分出力を正常な結果として読ませない）。
+//   作業バッファに書きかけが残ること自体は違反ではない。
+
+// 第 1 走査。成功したら必要量を返す。
+inline Fallible<BooleanCounts, BooleanError> boolean_count(const MeshInput& a, const MeshInput& b,
+                                                           BoolOp op,
+                                                           const CandidateBudget& budget,
+                                                           PlanePools* pools, BooleanWork* work,
+                                                           BooleanDiagnostics* diag,
+                                                           BooleanFailure* fail) {
+  using F = Fallible<BooleanCounts, BooleanError>;
+  OutputSoup probe;
+  probe.polys = nullptr;
+  probe.poly_capacity = 0;
+  probe.poly_count = 0;
+  probe.bound_kind = nullptr;
+  probe.bound_index = nullptr;
+  probe.bound_capacity = 0;
+  probe.bound_count = 0;
+  Fallible<int, BooleanError> r =
+      boolean_execute(a, b, op, BooleanPass::count, budget, pools, work, &probe, diag, fail);
+  if (!r.ok()) return F::failure(detail_a6::error_of_bool(r));
+  BooleanCounts c;
+  c.poly_count = probe.poly_count;
+  c.bound_count = probe.bound_count;
+  return F::success(c);
+}
+
+// 第 2 走査と最終化。★ 期待件数（第 1 走査の結果）を必ず受け取る。
+inline Fallible<BooleanCounts, BooleanError> boolean_publish(
+    const MeshInput& a, const MeshInput& b, BoolOp op, const CandidateBudget& budget,
+    const BooleanCounts& expected, PlanePools* pools, BooleanWork* work, OutputSoup* out,
+    BooleanDiagnostics* diag, BooleanFailure* fail) {
+  using F = Fallible<BooleanCounts, BooleanError>;
+  boolean_failure_reset(fail);
+  boolean_diag_reset(diag);  // ★ 事前検査で落ちても、呼出側に古い診断を読ませない
+  if (out == nullptr) return F::failure(BooleanError::invalid_input);
+  out->poly_count = 0;
+  out->bound_count = 0;
+  if (expected.poly_count < 0 || expected.bound_count < 0)
+    return F::failure(BooleanError::invalid_input);
+  // ★ 計数した分が確保されているかを、充填の前に検査する
+  if (out->poly_capacity < expected.poly_count || out->bound_capacity < expected.bound_count) {
+    if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::output; }
+    out->poly_count = 0;
+    out->bound_count = 0;
+    return F::failure(BooleanError::insufficient_capacity);
+  }
+  Fallible<int, BooleanError> r =
+      boolean_execute(a, b, op, BooleanPass::fill, budget, pools, work, out, diag, fail);
+  if (!r.ok()) {
+    out->poly_count = 0;  // ★ 未公開。部分出力を読ませない
+    out->bound_count = 0;
+    return F::failure(detail_a6::error_of_bool(r));
+  }
+  if (out->poly_count != expected.poly_count || out->bound_count != expected.bound_count) {
+    if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::finalize; }
+    out->poly_count = 0;
+    out->bound_count = 0;
+    return F::failure(BooleanError::scan_mismatch);
+  }
+  BooleanCounts c;
+  c.poly_count = out->poly_count;
+  c.bound_count = out->bound_count;
+  return F::success(c);  // ★ ここで初めて公開された
 }
 
 }  // namespace ember
