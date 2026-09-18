@@ -26,6 +26,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -223,6 +224,31 @@ inline oracle::PlaneRef ref_of(const PlaneCoef& p) {
 }
 
 }  // namespace detail
+
+// ---- 診断の印字（★ 落ちたときに【数と中身】が残るようにする）--------------------
+//
+// ★ 初回実行で「rep.checked_polys > 24 が偽」とだけ出て、【実際の値が証跡に残らなかった】。
+//   落ちたときに数が分からない検査は、原因の切り分けができない。
+inline void dump_soup(const Soup& s, const char* tag) {
+  std::printf("---- soup dump [%s] ----\n", tag);
+  std::printf("  ok=%d err=%s\n", s.ok ? 1 : 0, s.err.c_str());
+  std::printf("  scale=%lld origin=%a %a %a\n", static_cast<long long>(s.scale),
+              s.origin[0], s.origin[1], s.origin[2]);
+  std::printf("  meshes=%d %d supports=%zu edges=%zu polygons=%zu\n", s.faces_a, s.faces_b,
+              s.supports.size(), s.edges.size(), s.polys.size());
+  for (std::size_t i = 0; i < s.polys.size(); ++i) {
+    const Poly& p = s.polys[i];
+    // ★ 支持索引から出自の面を出す（support_index = flip ? 2t+1 : 2t）
+    const int t = p.support_index / 2;
+    const int flip = p.support_index % 2;
+    std::printf("  poly[%3zu] support=%d face=%d flip=%d bounds=%zu :", i, p.support_index, t,
+                flip, p.kind.size());
+    for (std::size_t k = 0; k < p.kind.size(); ++k)
+      std::printf(" %c%d", p.kind[k], p.index[k]);
+    std::printf("\n");
+  }
+  std::printf("---- end dump [%s] ----\n", tag);
+}
 
 struct JudgeReport {
   bool ok;

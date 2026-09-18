@@ -943,10 +943,18 @@ void t_judge_union() {
   for (int c = 0; c < 3; ++c) all = CHECK(soup.origin[c] == tr.origin[c]) && all;
   // ★ 互いに素な 2 箱では切断が 1 本も入らないので、辺の対合検査を掛けられる
   const tool_judge::JudgeReport rep = tool_judge::judge(soup, want, /*require_edge_pairing=*/true);
-  if (!rep.ok) std::printf("judge(union): %s\n", rep.err.c_str());
-  all = CHECK(rep.ok) && all;
-  all = CHECK(rep.checked_polys == 24) && all;
-  all = CHECK(rep.checked_vertices == 72) && all;
+  const bool ok1 = CHECK(rep.ok);
+  const bool ok2 = CHECK(rep.checked_polys == 24);
+  const bool ok3 = CHECK(rep.checked_vertices == 72);
+  all = ok1 && ok2 && ok3 && all;
+  // ★ 落ちたら【数と中身】を残す（値の分からない失敗は原因を切り分けられない）
+  if (!(ok1 && ok2 && ok3)) {
+    std::printf("judge(union): ok=%d err=%s checked_polys=%d checked_vertices=%d polys=%zu\n",
+                rep.ok ? 1 : 0, rep.err.c_str(), rep.checked_polys, rep.checked_vertices,
+                soup.polys.size());
+    tool_judge::dump_soup(soup, "judge_union");
+    std::printf("---- 読み戻した保存本文 [judge_union] ----\n%s---- end ----\n", text.c_str());
+  }
   if (all) bump("tool_judge_union");
 }
 
@@ -997,10 +1005,17 @@ void t_judge_slanted() {
   //   出力は箱 12 枚 ＋ 四面体 4 枚（反転）＝ 16 枚、頂点は 48 になるはずである。
   //   ★ これを「> 12」で緩めない。緩めると、分割が起きていないという事実が隠れる。
   const tool_judge::JudgeReport rep = tool_judge::judge(soup, want, /*require_edge_pairing=*/true);
-  if (!rep.ok) std::printf("judge(slanted): %s\n", rep.err.c_str());
-  all = CHECK(rep.ok) && all;
-  all = CHECK(rep.checked_polys == 16) && all;
-  all = CHECK(rep.checked_vertices == 48) && all;
+  const bool ok1 = CHECK(rep.ok);
+  const bool ok2 = CHECK(rep.checked_polys == 16);
+  const bool ok3 = CHECK(rep.checked_vertices == 48);
+  all = ok1 && ok2 && ok3 && all;
+  if (!(ok1 && ok2 && ok3)) {
+    std::printf("judge(slanted): ok=%d err=%s checked_polys=%d checked_vertices=%d polys=%zu\n",
+                rep.ok ? 1 : 0, rep.err.c_str(), rep.checked_polys, rep.checked_vertices,
+                soup.polys.size());
+    tool_judge::dump_soup(soup, "judge_slanted");
+    std::printf("---- 読み戻した保存本文 [judge_slanted] ----\n%s---- end ----\n", text.c_str());
+  }
   if (all) bump("tool_judge_slanted");
 }
 
@@ -1047,10 +1062,20 @@ void t_judge_split() {
 
   // ★ 切断が入るので T 頂点があり得る。辺の対合検査は掛けない（判定器の限界）。
   const tool_judge::JudgeReport rep = tool_judge::judge(soup, want, /*require_edge_pairing=*/false);
-  if (!rep.ok) std::printf("judge(split): %s\n", rep.err.c_str());
-  all = CHECK(rep.ok) && all;
-  // ★ 切断が起きた証拠: 箱 12 枚 ＋ 角柱 12 枚より多い（側面が 2 枚以上に割れる）
-  all = CHECK(rep.checked_polys > 24) && all;
+  const bool ok1 = CHECK(rep.ok);
+  // ★★ 枚数の閾値は【切断の証拠にならない】。仕様担当の指摘のとおり、
+  //   正しく切断された出力を 24 片で構成できる（A の外側面 8 ／ A の上下の穴 8 ／
+  //   切り詰めて反転した B の側面 8）。★ 逆に 20 以下なら切断なし、とも言えない。
+  //   ★ 枚数に代わる検査は docs/TOOL_SPLIT_CHECK_PROPOSAL.md で仕様担当の裁定を待つ。
+  //     ここでは【数を残すだけ】にして、合否の条件にはしない。
+  std::printf("judge(split): ok=%d err=%s checked_polys=%d checked_vertices=%d polys=%zu\n",
+              rep.ok ? 1 : 0, rep.err.c_str(), rep.checked_polys, rep.checked_vertices,
+              soup.polys.size());
+  all = ok1 && all;
+  if (!ok1) {
+    tool_judge::dump_soup(soup, "judge_split");
+    std::printf("---- 読み戻した保存本文 [judge_split] ----\n%s---- end ----\n", text.c_str());
+  }
   if (all) bump("tool_judge_split");
 }
 
