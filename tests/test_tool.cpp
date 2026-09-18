@@ -1115,14 +1115,19 @@ void t_judge_split() {
   good = CHECK(pre.ok) && good;
   good = CHECK(ev.counted) && good;
   good = CHECK(ev.bad_bound == 0) && good;
-  // ★★ 切断の証拠は【枚数ではない】。「自分の辺でない境界を持つ出力片」を数える。
+  // ★★ 切断の証拠に【枚数を使わない】。「自分の辺でない境界を持つ出力片」を数える。
+  //   ★ この配置で枚数閾値を使っていたのが誤りだったのは、それを【必要条件】として
+  //     置いていたからである。★ 十分条件としての枚数の使用まで否定するものではない
+  //     （t_regions_slanted の rr.checked > 24 は固定回帰条件として残してある）。
   //   ★ さらに【方向別】に見る。cross は片方向だけでも真になるので、
   //     「A は B に切られ、B は B 内の別面に切られた」でも通ってしまう。
   //     A 側・B 側の【両方】が正であることを要求する。
   good = CHECK(ev.cross_on_a > 0) && good;   // ★ A の面が B の平面で切られた
   good = CHECK(ev.cross_on_b > 0) && good;   // ★ B の面が A の平面で切られた
   all = good && all;
-  // ★ 枚数は【印字するだけ】。合否の条件にはしない（閾値は切断の証拠にならない）。
+  // ★ 枚数は【印字するだけ】。合否の条件にはしない。
+  //   ★ 理由は「枚数が証拠にならない」ではなく、【必要条件として使えない】から。
+  //     切断があっても 24 以下になり得るので、この配置では合否に使えない。
   std::printf("judge(split): checked_polys=%d checked_vertices=%d polygons=%zu\n",
               rep.checked_polys, rep.checked_vertices, soup.polys.size());
   if (!good) dump_judge("judge_split", ro, rep, soup, pre, ev, text);
