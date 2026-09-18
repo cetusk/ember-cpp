@@ -1,0 +1,140 @@
+#ifndef EMBER_TOOL_STATUS_HPP
+#define EMBER_TOOL_STATUS_HPP
+
+// ---- ツールの終了値と診断（TOOL_DESIGN_PLAN 版8 §5.1）--------------------------
+//
+// ★ 製品コア（src/ember/*.hpp）には手を入れない。ここは CLI 側だけの層である。
+// ★ 「結果が空」は成功である（Exit::ok）。空と失敗を同じ扱いにしない。
+// ★ BooleanError の 6 値すべてに行き先がある（5・6・7・8・9・10）。
+
+#include <cstdint>
+
+#include "ember_tool/core_types.hpp"
+#include "ember/boolean.hpp"
+#include "ember/bsp.hpp"
+#include "ember/generate.hpp"
+
+namespace ember_tool {
+
+// 終了値。★ 0 以外は「失敗」だが、原因の段はここでは潰さない（Diagnosis を併せて返す）。
+enum class Exit : int {
+  ok = 0,                  // 成功（★ 結果が空でも 0。--dry-run の成功も 0）
+  bad_args = 1,            // 引数が不正（§1.6 の 1〜3）
+  bad_input = 2,           // 読めない・サブセットの外・上限超過（§1.6 の 4〜5）
+  bad_quantize = 3,        // 実行環境と量子化の拒否（§1.6 の 6・8、§2.1、§6.3）
+  too_many_faces = 4,      // ★ 初版の制限（33 面目で止める。§1.6 の 7）
+  capacity = 5,            // BooleanError::insufficient_capacity
+  budget = 6,              // BooleanError::exhausted_leaf
+  arrangement = 7,         // BooleanError::arrangement_failed
+  classification = 8,      // BooleanError::classification_failed
+  scan_mismatch = 9,       // BooleanError::scan_mismatch
+  internal_contract = 10,  // ★ BooleanError::invalid_input（入口で弾けなかった＝実装か導出が壊れている）
+  alloc = 11,              // 確保に失敗（ArenaError）
+  save = 12                // 保存に失敗（★ 診断で 4 つに分ける）
+};
+
+// 保存とパス照会の診断（★ 終了値だけでは足りないもの）
+enum class Diagnosis : unsigned char {
+  none = 0,
+  not_published,                     // 公開前の失敗。★ 旧出力は無傷
+  published_but_unsynced,            // rename の後で同期に失敗。★ 旧出力は戻せない
+  published_but_side_output_failed,  // 主出力は公開・同期済み。副次出力で失敗
+  dry_run_report_failed,             // --dry-run の報告に失敗。★ 主出力は未公開
+  path_probe_failed                  // ★ 照会そのものの失敗（ENOENT と混ぜない）
+};
+
+// 失敗の段（★ 原因を潰さないために BooleanFailure の内容をそのまま持ち上げる）
+struct Failure {
+  Exit code;
+  Diagnosis diag;
+  bool has_stage;
+  ember::BooleanStage stage;
+  bool has_bsp;
+  BspError bsp;
+  bool has_gen;
+  GenerationError gen;
+};
+
+inline void failure_reset(Failure* f) {
+  if (f == nullptr) return;
+  f->code = Exit::ok;
+  f->diag = Diagnosis::none;
+  f->has_stage = false;
+  f->stage = ember::BooleanStage::build;
+  f->has_bsp = false;
+  f->bsp = BspError::invalid_input;
+  f->has_gen = false;
+  f->gen = GenerationError::invalid_input;
+}
+
+// BooleanError → 終了値。★ 6 値を網羅する（既定節を置かず、増えたらコンパイルで気づく形にする）。
+inline Exit exit_of(ember::BooleanError e) {
+  switch (e) {
+    case ember::BooleanError::invalid_input: return Exit::internal_contract;
+    case ember::BooleanError::insufficient_capacity: return Exit::capacity;
+    case ember::BooleanError::arrangement_failed: return Exit::arrangement;
+    case ember::BooleanError::classification_failed: return Exit::classification;
+    case ember::BooleanError::exhausted_leaf: return Exit::budget;
+    case ember::BooleanError::scan_mismatch: return Exit::scan_mismatch;
+  }
+  return Exit::internal_contract;  // ★ 到達しない（列挙を網羅している）
+}
+
+// ★ Fallible は error() を公開しないので、has_error の網羅で写す。
+template <class T>
+inline Exit exit_of_result(const Fallible<T, ember::BooleanError>& r) {
+  if (r.ok()) return Exit::ok;
+  if (r.has_error(ember::BooleanError::invalid_input)) return Exit::internal_contract;
+  if (r.has_error(ember::BooleanError::insufficient_capacity)) return Exit::capacity;
+  if (r.has_error(ember::BooleanError::arrangement_failed)) return Exit::arrangement;
+  if (r.has_error(ember::BooleanError::classification_failed)) return Exit::classification;
+  if (r.has_error(ember::BooleanError::exhausted_leaf)) return Exit::budget;
+  if (r.has_error(ember::BooleanError::scan_mismatch)) return Exit::scan_mismatch;
+  return Exit::internal_contract;  // ★ ここに来たら列挙が増えている
+}
+
+// BooleanFailure の中身を Failure へ写す（★ 段と元の原因を落とさない）
+inline void adopt(Failure* f, const ember::BooleanFailure& bf) {
+  if (f == nullptr) return;
+  f->has_stage = bf.has_stage;
+  f->stage = bf.stage;
+  f->has_bsp = bf.has_bsp;
+  f->bsp = bf.bsp;
+  f->has_gen = bf.has_gen;
+  f->gen = bf.gen;
+}
+
+inline const char* name_of(Exit e) {
+  switch (e) {
+    case Exit::ok: return "ok";
+    case Exit::bad_args: return "bad_args";
+    case Exit::bad_input: return "bad_input";
+    case Exit::bad_quantize: return "bad_quantize";
+    case Exit::too_many_faces: return "too_many_faces";
+    case Exit::capacity: return "capacity";
+    case Exit::budget: return "budget";
+    case Exit::arrangement: return "arrangement";
+    case Exit::classification: return "classification";
+    case Exit::scan_mismatch: return "scan_mismatch";
+    case Exit::internal_contract: return "internal_contract";
+    case Exit::alloc: return "alloc";
+    case Exit::save: return "save";
+  }
+  return "unknown";
+}
+
+inline const char* name_of(Diagnosis d) {
+  switch (d) {
+    case Diagnosis::none: return "none";
+    case Diagnosis::not_published: return "not_published";
+    case Diagnosis::published_but_unsynced: return "published_but_unsynced";
+    case Diagnosis::published_but_side_output_failed: return "published_but_side_output_failed";
+    case Diagnosis::dry_run_report_failed: return "dry_run_report_failed";
+    case Diagnosis::path_probe_failed: return "path_probe_failed";
+  }
+  return "unknown";
+}
+
+}  // namespace ember_tool
+
+#endif  // EMBER_TOOL_STATUS_HPP

@@ -11,6 +11,8 @@ target_compile_features(ember_core INTERFACE cxx_std_17)
 option(EMBER_BUILD_TESTS "A0 の試験をビルドする（スモークは常時、GMP 差分試験は非 MSVC のみ）" ON)
 # ベンチは計測専用。算術コアには計装を入れない（docs/BENCH_SPEC.md §7）。既定 OFF。
 option(EMBER_BUILD_BENCH "A0 ベンチをビルドする（Linux + msr PMU + CAP_PERFMON が要る）" OFF)
+# ツール（CLI）。★ Linux 先行・総面数 32 以下の限定版（docs/TOOL_DESIGN_PLAN.md 版8）。既定 OFF。
+option(EMBER_BUILD_TOOL "ember-bool（CLI）と単体・端から端までの試験をビルドする" OFF)
 
 if(EMBER_BUILD_TESTS)
   enable_testing()
@@ -52,6 +54,42 @@ if(EMBER_BUILD_TESTS)
                        ${CMAKE_CXX_COMPILER} ${CMAKE_CURRENT_SOURCE_DIR})
     else()
       message(NOTICE "ember: compile-fail 試験は bash + GCC/Clang 前提のため登録しない（未実行として記録）。")
+    endif()
+  endif()
+endif()
+
+if(EMBER_BUILD_TOOL)
+  enable_testing()
+  if(MSVC)
+    message(NOTICE "ember: ツールは Linux 先行（POSIX の rename/fsync/lstat を使う）。"
+                   " MSVC では構成しない。未検証を対応済みとしないこと。")
+  else()
+    # ★ CLI の本体。★ コアと同じ FP のビルド条件を必ず付ける（TOOL_DESIGN_PLAN 版8 §6.1）。
+    add_executable(ember_bool tools/ember_bool_main.cpp)
+    target_include_directories(ember_bool PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(ember_bool PRIVATE ember_core)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(ember_bool PRIVATE -Wall -Wextra -ffp-contract=off)
+    endif()
+
+    # ★ 単体試験。名簿はこのソースが持ち、自分で照合して 0 なら自分を失敗させる。
+    add_executable(ember_tool_tests tests/test_tool.cpp)
+    target_include_directories(ember_tool_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(ember_tool_tests PRIVATE ember_core)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(ember_tool_tests PRIVATE -Wall -Wextra -ffp-contract=off)
+    endif()
+    add_test(NAME tool_unit COMMAND ember_tool_tests)
+
+    # ★ 端から端まで。実行ファイルを起動するので bash が要る（a0_compile_fail と同型）。
+    find_program(BASH_PROGRAM bash)
+    if(BASH_PROGRAM)
+      add_test(NAME tool_end_to_end
+               COMMAND ${BASH_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_tool_cli.sh
+                       $<TARGET_FILE:ember_bool>
+                       ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/tool)
+    else()
+      message(NOTICE "ember: tool_end_to_end は bash 前提のため登録しない（未実行として記録）。")
     endif()
   endif()
 endif()
