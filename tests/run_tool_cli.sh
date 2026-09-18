@@ -6,6 +6,7 @@
 # ★ 名前は既存と衝突しないよう cli_ を前置する（連結後に g07 が重複を見る）。
 # ★ 使用: run_tool_cli.sh <ember_bool のパス> <fixtures のディレクトリー>
 set -uo pipefail
+export LC_ALL=C   # ★ 外部コマンドの文言に依存する判定を作らないが、念のため固定する
 
 BIN=${1:?usage: run_tool_cli.sh <ember_bool> <fixtures-dir>}
 FIX=${2:?usage: run_tool_cli.sh <ember_bool> <fixtures-dir>}
@@ -109,21 +110,61 @@ check "退化" "$rc" "3" && bump "cli_reject_degenerate"
 
 # ★ TN13: 照会そのものの失敗（ELOOP）。★ 未存在（ENOENT）と分けて拒否する。
 #   ★ chmod に頼らないので root でも同じ結果になる。
-ln -s "$WORK/loop_b" "$WORK/loop_a"
-ln -s "$WORK/loop_a" "$WORK/loop_b"
-rc=$(run --op unite --a "$A" --b "$B" --out "$WORK/loop_a")
-if check "ELOOP の終了値" "$rc" "1"; then
-  if grep -q 'path_probe_failed' "$WORK/stderr.txt"; then bump "cli_path_probe_failed"; else
-    failures=$(( failures + 1 )); echo "CHECK FAIL: path_probe_failed の診断が無い"
-  fi
+#   ★ 前提の判定は【言語に依存させない】。strerror(ELOOP) は "Too many levels of symbolic links" で
+#     部分文字列 "loop" を含まないので、メッセージ照合は使わない。
+#   ★ 輪のリンクは -L が真・-e が偽になる（-e はリンクを辿って ELOOP で失敗する）。
+prep_ok=1
+ln -s "$WORK/loop_b" "$WORK/loop_a" || prep_ok=0
+ln -s "$WORK/loop_a" "$WORK/loop_b" || prep_ok=0
+if [ "$prep_ok" = "1" ]; then
+  [ -L "$WORK/loop_a" ] || prep_ok=0
+  [ -L "$WORK/loop_b" ] || prep_ok=0
+  [ -e "$WORK/loop_a" ] && prep_ok=0
+  # ★ 実際に読めないこと（読めてしまったら前提不成立）
+  if cat "$WORK/loop_a" > /dev/null 2>&1; then prep_ok=0; fi
 fi
-# ★ 保存の前に拒否していること: --out に与えた loop_a は【リンクのまま】で、
-#   通常ファイルになっておらず、一時ファイルも残っていない。
-if [ ! -f "$WORK/loop_a" ] && [ -L "$WORK/loop_a" ] \
-   && [ -z "$(find "$WORK" -maxdepth 1 -name '.ember-bool.tmp.*' -print -quit)" ]; then
-  bump "cli_probe_failed_before_save"
+
+# ★ 旧出力の保持を【意味のある形】で見る:
+#   --out には【既存の通常ファイル】を、--report に輪のリンクを与える。
+#   照会が失敗するので、製品は何も書かずに拒否しなければならない。
+#   ★ 基準の中身は【製品が絶対に出さない文字列】にする。製品自身の出力を基準にすると、
+#     「書かなかった」と「同じ内容で上書きした」を区別できない（同じ引数なら出力は同一）。
+#   ★ --out は製品が読まないので、正しい soup である必要はない。
+printf 'SENTINEL-OLD-DO-NOT-OVERWRITE\n' > "$WORK/keepme.soup" || prep_ok=0
+[ -f "$WORK/keepme.soup" ] || prep_ok=0
+old_keep=$(cat "$WORK/keepme.soup" 2>/dev/null; echo X)
+
+if [ "$prep_ok" != "1" ]; then
+  failures=$(( failures + 1 )); echo "CHECK FAIL: ELOOP の前提を用意できない（前提不成立）"
 else
-  failures=$(( failures + 1 )); echo "CHECK FAIL: 照会失敗なのに出力または一時ファイルができた"
+  # ★ ELOOP は --report で代表させる。照会は --out / --export-obj / --report を
+  #   同じ writes ループで回すので（tools/ember_bool_main.cpp）、経路は共通である。
+  #   ★ 「--out 側も見ている」とは主張しない。
+  rc=$(run --op unite --a "$A" --b "$B" --out "$WORK/keepme.soup" --report "$WORK/loop_a")
+  if check "ELOOP の終了値" "$rc" "1"; then
+    # ★ dangling（ENOENT）ではなく【照会そのものの失敗】であること
+    if grep -q 'path_probe_failed' "$WORK/stderr.txt"; then bump "cli_path_probe_failed"; else
+      failures=$(( failures + 1 )); echo "CHECK FAIL: path_probe_failed の診断が無い"
+    fi
+  fi
+  # ★ 保存の前に拒否していること:
+  #   (1) 旧出力（keepme.soup）が全文で無傷
+  #   (2) リンクとその行き先がリンクのまま（通常ファイルになっていない）
+  #   (3) 一時ファイルが残っていない（find の終了値も見る）
+  # ★ find_rc は【前提の確認】であって検出器ではない。$WORK は必ず存在するので
+  #   通常は 0 になる。find 自体が壊れていれば tmp_left の空を信用できない、という意味。
+  tmp_left=$(find "$WORK" -maxdepth 1 -name '.ember-bool.tmp.*' -print 2>/dev/null)
+  find_rc=$?
+  now_keep=$(cat "$WORK/keepme.soup" 2>/dev/null; echo X)
+  if [ "$old_keep" = "$now_keep" ] \
+     && [ ! -f "$WORK/loop_a" ] && [ -L "$WORK/loop_a" ] \
+     && [ ! -f "$WORK/loop_b" ] && [ -L "$WORK/loop_b" ] \
+     && [ "$find_rc" = "0" ] && [ -z "$tmp_left" ]; then
+    bump "cli_probe_failed_before_save"
+  else
+    failures=$(( failures + 1 ))
+    echo "CHECK FAIL: 照会失敗なのに旧出力・リンク・一時ファイルのいずれかが変わった"
+  fi
 fi
 
 # ★ R5: 読取りエラー（ディレクトリーを --a に与えると fgetc が EOF＋ferror になる）
@@ -152,13 +193,20 @@ check "A ∪ A は拒否しない" "$rc" "0" && bump "cli_same_input_allowed"
 # ---- 保存の失敗: rename が失敗する形（★ 故障注入の旗を使わない）-----------------
 #   --out に「既存の空でないディレクトリー」を与えると、一時ファイルは作れて
 #   rename が EISDIR / ENOTEMPTY で失敗する。★ 旧出力は無傷。
-mkdir -p "$WORK/asdir" && echo x > "$WORK/asdir/keep"
+mkdir -p "$WORK/asdir" && printf 'keep-body\n' > "$WORK/asdir/keep"
 rc=$(run --op unite --a "$A" --b "$B" --out "$WORK/asdir")
 if check "rename 失敗の終了値" "$rc" "12"; then
-  if grep -q 'not_published' "$WORK/stderr.txt" && [ -s "$WORK/asdir/keep" ]; then
+  # ★ 段が rename（=4）であること。一時作成の失敗（=0）で代替合格しない。
+  #   ★ 4 は src/ember_tool/soup_io.hpp の enum SaveStage の並び
+  #     （create_temp=0, write=1, fsync_file=2, close_file=3, rename=4, fsync_dir=5）による。
+  #   ★ 旧内容は全文で一致していること。
+  keep_now=$(cat "$WORK/asdir/keep" 2>/dev/null; echo X)
+  if grep -q 'not_published' "$WORK/stderr.txt" && grep -q 'stage=4' "$WORK/stderr.txt" \
+     && [ "$keep_now" = "$(printf 'keep-body\nX')" ]; then
     bump "cli_rename_failure_not_published"
   else
-    failures=$(( failures + 1 )); echo "CHECK FAIL: rename 失敗の診断か旧実体が壊れている"
+    failures=$(( failures + 1 ))
+    echo "CHECK FAIL: rename 失敗の段・診断・旧内容のいずれかが合わない"
   fi
 fi
 
@@ -228,7 +276,15 @@ required=(
   cli_rename_failure_not_published cli_side_output_failed_after_publish
   cli_dry_run_report_failed
 )
-for k in "${!count[@]}"; do printf '%-32s %d\n' "$k" "${count[$k]}"; done
+# ★ 空の連想配列 + set -u は、古い bash（4.4 未満）で unbound variable になる。
+if [ "${#count[@]}" -gt 0 ]; then
+  for k in "${!count[@]}"; do printf '%-32s %d\n' "$k" "${count[$k]}"; done
+fi
+# ★ 名簿そのものが縮んでいないこと（名簿を空にすれば無検査で緑になる）
+if [ "${#required[@]}" -lt 27 ]; then
+  failures=$(( failures + 1 ))
+  echo "ROSTER FAIL: required の件数 ${#required[@]} < 27"
+fi
 for name in "${required[@]}"; do
   if [ "${count[$name]:-0}" -le 0 ]; then
     failures=$(( failures + 1 ))

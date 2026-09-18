@@ -194,6 +194,7 @@ struct RegionReport {
   bool ok;
   std::string err;
   int checked;
+  int rational_vertices;  // ★ 既約分母が 1 より大きい頂点の数（有理切断が起きた証拠）
 };
 
 // ★ 出力（保存済みファイルを読み戻したもの）と、期待する有理面領域を突き合わせる。
@@ -201,6 +202,7 @@ inline RegionReport judge_regions(const tool_judge::Soup& s, const std::vector<R
   RegionReport r;
   r.ok = false;
   r.checked = 0;
+  r.rational_vertices = 0;
   if (!s.ok) { r.err = "soup not parsed"; return r; }
   if (s.polys.empty() && regions.empty()) { r.ok = true; return r; }
 
@@ -269,6 +271,13 @@ inline RegionReport judge_regions(const tool_judge::Soup& s, const std::vector<R
         if (sign == 0) sign = sg;
         else if (sign != sg) { r.err = "output polygon not convex"; return r; }
       }
+    }
+    // ★ 有理切断の証拠: 既約分母が 1 より大きい成分を持つ頂点を数える
+    for (std::size_t k = 0; k < vs.size(); ++k) {
+      bool frac = false;
+      for (int c = 0; c < 3 && !frac; ++c)
+        if (mpz_cmp_ui(mpq_denref(vs[k][static_cast<std::size_t>(c)].v), 1) != 0) frac = true;
+      if (frac) ++r.rational_vertices;
     }
     pts.push_back(vs);
     sref.push_back(sr);

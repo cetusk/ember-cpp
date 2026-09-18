@@ -4,21 +4,37 @@
 //   各実行主体が自分の照合成立を計数・印字し、0 なら自分を失敗させる。
 //   その失敗は ctest の非零になり、既存の出口門（g01〜g03）がそのまま拾う。
 // ★ 名前は既存の 265 件と衝突しないよう tool_ を前置する（連結後に g07 が重複を見る）。
-// ★ 検証済み（この実行主体）:
+// ★ この実行主体が【受け持つ範囲】（★ まだ 1 度も実行していない。合格実績ではない）:
 //   - 期待有理面領域との比較（C1 包含・C2 総量・C3 部分重複・C4 向き・C5 巡回順）を
 //     3 演算（和・積・差）と斜面（菱形角柱が箱を貫く配置）へ接続。
-//     負の対照はずれ・欠面・反転・はみ出し・部分重複の 5 本で、【どの検査で落ちたか】まで見る。
+//     ★ 判定は【実ファイルへ保存してから読み戻した中身】に対して行う（保存経路も検査に入る）。
+//     ★ 斜面では、既約分母が 1 より大きい頂点（有理切断の証拠）が正であることも見る。
+//     負の対照は 6 本で、【どの検査で落ちたか】まで見る:
+//     (a) ずれ C1 / (b) 期待片の欠落 C1 / (c)【出力側の支持平面と巡回順の同時反転】C4 /
+//     (d) 出力の欠落 C2 / (e) はみ出し C1 / (f) 部分重複 C3。
 //   - 測定器の較正（既知の体積）、体積と閉じ方による粗い判定、読み手の負の対照。
 //   - TP4（丸め境界）、TP5（決定性）、TP7（dry-run）、TP9（再 bind）、
-//     TN4（容量・予算・確保の失敗。★ 確保失敗は製品の経路で通す）、TN5 の (1)(3)、
+//     TN4（容量・予算・確保の失敗。★ 確保失敗は製品の経路で通す）、
+//     TN5 の (1)(2)(3)（(2) の rename 失敗は E2E とも二重に持つ）、
 //     TN11（範囲外・s<1）、十進字句と埋込み NUL、明示指定の値域・有限性・量子化結果・FP 環境。
-// ★ 未検証（この実行主体）: TN3 / TN5 の (2)(4)(5) / TN13 / R5 / R7 は run_tool_cli.sh 側。
-//   R3 の入口の例外捕捉（main の try/catch）は実装だけで、発火させる試験は無い。
+// ★ 未検証（この実行主体）: TN3 / TN5 の (4)(5) / TN13 / R5 / R7 は run_tool_cli.sh 側。
+// ★ 【両方が空の入力を compute へ通す対照は無い】（TP6 は量子化側だけ）。
+// ★ 終了値 5 / 7 / 8 / 9 / 10 に到達する試験は無い（踏むのは 6 と 11 だけ）。
+// ★ 実装だけで、発火させる試験が【無い】もの:
+//   - R3 の入口の例外捕捉（main の try/catch）。
+//   - CLI の引数解析・パスの照合・報告の組み立ての大半（E2E 側が終了値でだけ見る）。
+//   ★ 「実装した」と「検証した」を混ぜない。
 // ★ 辺の対合検査は【端点完全一致方式で T 頂点に未対応】なので、切断が入らない配置でだけ使う。
 
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <algorithm>
+// ★ この実行主体は【故障注入の継ぎ目を前提にする】。中途半端な #ifdef を各所に散らさない。
+#ifndef EMBER_TOOL_TEST_FAULTS
+#error "ember_tool_tests は EMBER_TOOL_TEST_FAULTS を定義してビルドすること（CMakeLists.txt を参照）"
+#endif
+
 #include <cerrno>
 #include <limits>
 #include <map>
@@ -377,20 +393,45 @@ void t_fp_guard() {
   if (all) bump("tool_fp_environment");
 }
 
+// ★ 一時ディレクトリーの置き場。★ /tmp を決め打ちしない（TMPDIR に従う）。
+//   ★ 3 か所（TU9・保存往復・TN5）を 1 本の道具へ寄せる。片方だけ TMPDIR 対応、を作らない。
+std::string temp_dir_base() {
+  const char* base = getenv("TMPDIR");
+  std::string d((base != nullptr && base[0] != '\0') ? base : "/tmp");
+  while (d.size() > 1 && d[d.size() - 1] == '/') d.erase(d.size() - 1);
+  return d;
+}
+
+// 専用の一時ディレクトリーを作る。失敗したら false（理由も出す）。
+bool make_temp_dir(const char* tag, std::string* out) {
+  if (out == nullptr) return false;
+  const std::string tmpl = temp_dir_base() + "/ember-tool-" + tag + "-XXXXXX";
+  std::vector<char> buf(tmpl.begin(), tmpl.end());
+  buf.push_back('\0');
+  const char* dir = ::mkdtemp(buf.data());
+  if (dir == nullptr) {
+    std::printf("make_temp_dir(%s): mkdtemp failed (errno=%d)\n", tag, errno);
+    return false;
+  }
+  out->assign(dir);
+  return true;
+}
+
 // ---- TU9: パスの同一性 ---------------------------------------------------------
 void t_path_identity() {
   bool all = true;  // ★ この試験の全 CHECK の連言。番人はこれを条件にする
-  const PathId a = probe_path("/tmp");
+  const std::string base = temp_dir_base();
+  const PathId a = probe_path(base);
   all = CHECK(a.probe == PathProbe::exists) && all;
-  const PathId b = probe_path("/tmp");
+  const PathId b = probe_path(base);
   all = CHECK(same_entity(a, b)) && all;
   // ★ 専用ディレクトリーを作ってから見る（前回の残骸や他の利用者に依存させない）
-  char tmpl[] = "/tmp/ember-tool-test-XXXXXX";
-  const char* dir = ::mkdtemp(tmpl);
-  all = CHECK(dir != nullptr) && all;
-  if (dir == nullptr) return;
-  const std::string p1 = std::string(dir) + "/no-such-1";
-  const std::string p2 = std::string(dir) + "/no-such-2";
+  std::string dirs;
+  all = CHECK(make_temp_dir("test", &dirs)) && all;
+  if (dirs.empty()) return;
+  const char* dir = dirs.c_str();
+  const std::string p1 = dirs + "/no-such-1";
+  const std::string p2 = dirs + "/no-such-2";
   const PathId m1 = probe_path(p1);
   const PathId m2 = probe_path(p1);
   const PathId m3 = probe_path(p2);
@@ -440,6 +481,56 @@ void t_volume_calibration() {
 }
 
 // ---- 期待領域を組む道具（★ 恒等変換で回すので、量子化座標＝元の整数座標）----------
+// ファイルの全文を読む（★ 部分比較にしない。★ 読取りエラーを「空」と混ぜない）
+bool read_all_checked(const std::string& path, std::string* out) {
+  if (out == nullptr) return false;
+  out->clear();
+  std::FILE* fp = std::fopen(path.c_str(), "rb");
+  if (fp == nullptr) return false;
+  char buf[4096];
+  for (;;) {
+    const std::size_t n = std::fread(buf, 1, sizeof(buf), fp);
+    out->append(buf, n);
+    if (n < sizeof(buf)) break;
+  }
+  const bool bad = (std::ferror(fp) != 0);   // ★ 短い読みが「終わり」とは限らない
+  std::fclose(fp);
+  return !bad;
+}
+
+std::string read_all(const std::string& path) {
+  std::string out;
+  if (!read_all_checked(path, &out)) return std::string("<read failed>");
+  return out;
+}
+
+// ★ 保存経路を通してから読み戻す。★ 製品の ro.exact_text を直に判定へ渡さない。
+//   ★ 一時ディレクトリーは TMPDIR に従う（/tmp を決め打ちしない）。
+bool save_round_trip(const std::string& text, std::string* out) {
+  if (out == nullptr) return false;
+  out->clear();
+  std::string dirs;
+  if (!make_temp_dir("soup", &dirs)) return false;
+  const char* dir = dirs.c_str();
+  const std::string path = dirs + "/out.soup";
+  const SaveOutcome so = publish_atomically(path, text);
+  bool ok = so.ok && so.published;                 // ★ 保存の成功を確かめる
+  if (!ok) std::printf("save_round_trip: save failed (stage=%d errno=%d)\n",
+                       static_cast<int>(so.stage), so.err);
+  if (ok) {
+    ok = read_all_checked(path, out);              // ★ 読込みの成功も確かめる
+    if (!ok) std::printf("save_round_trip: read failed\n");
+  }
+  if (ok) {
+    ok = (*out == text);                           // ★ 往復で全文一致
+    if (!ok) std::printf("save_round_trip: round-trip mismatch\n");
+  }
+  ::unlink(path.c_str());
+  // ★ 後始末が効いていること（一時ファイルが残れば ENOTEMPTY で失敗する）
+  if (::rmdir(dir) != 0) { std::printf("save_round_trip: rmdir failed\n"); ok = false; }
+  return ok;
+}
+
 namespace reg {
 using tool_regions::Region;
 using V = std::array<long, 3>;
@@ -468,22 +559,40 @@ void box_regions(long x0, long y0, long z0, long x1, long y1, long z1,
       {V{x0,y0,z1}, V{x1,y0,z1}, V{x1,y1,z1}, V{x0,y1,z1}}));
 }
 
-// 恒等変換で 2 メッシュを量子化して回し、保存テキストを読み戻す
+// ★ 恒等変換で回し、【実ファイルへ保存してから読み戻して】判定に渡す。
+//   ★ ro->exact_text を直に解析しない（保存経路まで含めて検査するため）。
 bool run_identity(const std::vector<RawTri>& ra, const std::vector<RawTri>& rb,
                   ember::BoolOp op, tool_judge::Soup* soup, RunOutput* ro) {
+  // ★ 失敗の理由を握り潰さない（どの段で落ちたかを出す）
   const Transform tr = identity();
   std::vector<ember::TriangleInput> qa, qb;
   int bad = -1;
-  if (quantize_mesh(tr, ra, &qa, &bad) != QuantizeError::ok) return false;
-  if (quantize_mesh(tr, rb, &qb, &bad) != QuantizeError::ok) return false;
+  if (quantize_mesh(tr, ra, &qa, &bad) != QuantizeError::ok) {
+    std::printf("run_identity: quantize(A) failed at tri %d\n", bad);
+    return false;
+  }
+  if (quantize_mesh(tr, rb, &qb, &bad) != QuantizeError::ok) {
+    std::printf("run_identity: quantize(B) failed at tri %d\n", bad);
+    return false;
+  }
   ArenaLimits lim;
   lim.max_faces = 32;
   BooleanArena arena;
   ArenaError ae = ArenaError::bad_limits;
-  if (!BooleanArena::create(lim, &arena, &ae)) return false;
+  if (!BooleanArena::create(lim, &arena, &ae)) {
+    std::printf("run_identity: arena create failed (ae=%d)\n", static_cast<int>(ae));
+    return false;
+  }
   Failure f;
-  if (compute(qa, qb, op, false, tr, &arena, &f, ro, false) != Exit::ok) return false;
-  *soup = tool_judge::read_soup(ro->exact_text);
+  const Exit ce = compute(qa, qb, op, false, tr, &arena, &f, ro, false);
+  if (ce != Exit::ok) {
+    std::printf("run_identity: compute failed (exit=%d)\n", static_cast<int>(ce));
+    return false;
+  }
+
+  std::string text;
+  if (!save_round_trip(ro->exact_text, &text)) return false;
+  *soup = tool_judge::read_soup(text);             // ★ 【ファイルの中身】を判定する
   return soup->ok;
 }
 
@@ -508,6 +617,8 @@ void t_regions_three_ops() {
     if (!rr.ok) std::printf("regions(unite): %s\n", rr.err.c_str());
     all = CHECK(rr.ok) && all;
     all = CHECK(rr.checked == 24) && all;
+    // ★ 計数器の較正: 整数座標の箱 2 個では切断が起きないので、有理頂点は 0 でなければならない。
+    all = CHECK(rr.rational_vertices == 0) && all;
   }
   // 積: 正常な空
   {
@@ -617,6 +728,9 @@ void t_regions_slanted() {
   if (!rr.ok) std::printf("regions(slanted): %s\n", rr.err.c_str());
   all = CHECK(rr.ok) && all;
   all = CHECK(rr.checked > 24) && all;   // ★ 切断が起きているので出力は期待片より多い
+  // ★ 有理切断が実際に起きていること（既約分母が 1 より大きい頂点がある）。
+  //   ★ 枚数だけでは「整数点でしか切れていない」配置と区別できない。
+  all = CHECK(rr.rational_vertices > 0) && all;
   if (all) bump("tool_regions_slanted");
 }
 
@@ -633,6 +747,11 @@ void t_regions_negative() {
   reg::box_regions(0, 0, 0, 2, 2, 2, &good);
   reg::box_regions(4, 4, 4, 6, 6, 6, &good);
   all = CHECK(tool_regions::judge_regions(soup, good).ok) && all;   // ★ 正の基準
+  // ★ 以降の対照は polys[0] などを添字する。正の基準が落ちた状態で添字しない。
+  if (!CHECK(!soup.polys.empty())) return;
+  if (!CHECK(soup.polys[0].support_index >= 0 &&
+             static_cast<std::size_t>(soup.polys[0].support_index) < soup.supports.size()))
+    return;
 
   const auto err_is = [](const tool_regions::RegionReport& rr, const char* pre) {
     return !rr.ok && rr.err.compare(0, std::strlen(pre), pre) == 0;
@@ -651,11 +770,21 @@ void t_regions_negative() {
     bad.erase(bad.begin());
     all = CHECK(err_is(tool_regions::judge_regions(soup, bad), "C1:")) && all;
   }
-  // (c) 反転: 期待法線の符号を 1 枚だけ逆にする → C4
+  // (c) ★ 反転: 【出力側】の支持平面の係数と巡回順を同時に反転する。
+  //   ★ 期待法線だけを裏返すのではなく、製品が出し得る「向きの誤り」に近い形にする。
+  //   巡回順も反転するので C5 は通り、C4（期待外向きとの正の比例）だけが落ちる。
   {
-    std::vector<tool_regions::Region> bad = good;
-    for (int c = 0; c < 3; ++c) mpq_neg(bad[0].n[c].v, bad[0].n[c].v);
-    all = CHECK(err_is(tool_regions::judge_regions(soup, bad), "C4:")) && all;
+    tool_judge::Soup s2 = soup;
+    tool_judge::PlaneCoef neg = s2.supports[static_cast<std::size_t>(s2.polys[0].support_index)];
+    mpz_neg(neg.a.v, neg.a.v);
+    mpz_neg(neg.b.v, neg.b.v);
+    mpz_neg(neg.c.v, neg.c.v);
+    mpz_neg(neg.d.v, neg.d.v);
+    s2.supports.push_back(neg);
+    s2.polys[0].support_index = static_cast<int>(s2.supports.size()) - 1;
+    std::reverse(s2.polys[0].kind.begin(), s2.polys[0].kind.end());
+    std::reverse(s2.polys[0].index.begin(), s2.polys[0].index.end());
+    all = CHECK(err_is(tool_regions::judge_regions(s2, good), "C4:")) && all;
   }
   // (d) 出力から 1 枚落とす → C2（期待片が覆われていない）
   {
@@ -724,8 +853,10 @@ void t_judge_union() {
   RunOutput ro;
   all = CHECK(compute(qa, qb, ember::BoolOp::unite, false, tr, &arena, &f, &ro, false) == Exit::ok) && all;
 
-  // ★ 保存形式を別実装で読み戻す
-  const tool_judge::Soup soup = tool_judge::read_soup(ro.exact_text);
+  // ★ 保存形式を【実ファイルへ書いてから】別実装で読み戻す
+  std::string text;
+  all = CHECK(save_round_trip(ro.exact_text, &text)) && all;
+  const tool_judge::Soup soup = tool_judge::read_soup(text);
   all = CHECK(soup.ok) && all;
   all = CHECK(soup.faces_a == 12 && soup.faces_b == 12) && all;
   if (!soup.ok) return;  // ★ 解析できなければ判定へ進まない（番人も立たない）
@@ -778,7 +909,9 @@ void t_judge_slanted() {
   RunOutput ro;
   all = CHECK(compute(qa, qb, ember::BoolOp::subtract, false, tr, &arena, &f, &ro, false) == Exit::ok) && all;
 
-  const tool_judge::Soup soup = tool_judge::read_soup(ro.exact_text);
+  std::string text;
+  all = CHECK(save_round_trip(ro.exact_text, &text)) && all;
+  const tool_judge::Soup soup = tool_judge::read_soup(text);
   all = CHECK(soup.ok) && all;
   if (!soup.ok) return;  // ★ 同上
 
@@ -824,7 +957,9 @@ void t_judge_split() {
   RunOutput ro;
   all = CHECK(compute(qa, qb, ember::BoolOp::subtract, false, tr, &arena, &f, &ro, false) == Exit::ok) && all;
 
-  const tool_judge::Soup soup = tool_judge::read_soup(ro.exact_text);
+  std::string text;
+  all = CHECK(save_round_trip(ro.exact_text, &text)) && all;
+  const tool_judge::Soup soup = tool_judge::read_soup(text);
   all = CHECK(soup.ok) && all;
   if (!soup.ok) return;
 
@@ -857,8 +992,13 @@ void t_reader_rejects() {
       "edges 0\n"
       "polygons 0\n";
   all = CHECK(tool_judge::read_soup(good).ok) && all;   // ★ 正の基準
-  // 版が違う
-  all = CHECK(!tool_judge::read_soup("ember-soup 2\n").ok) && all;
+  // 版が違う（★ 正常な全文の【版だけ】を変える。ほかの不備で落ちたのと混ぜない）
+  {
+    std::string bad = good;
+    const std::size_t p = bad.find("ember-soup 3");
+    bad.replace(p, 12, "ember-soup 2");
+    all = CHECK(!tool_judge::read_soup(bad).ok) && all;
+  }
   // transform の語数が足りない
   {
     std::string bad = good;
@@ -1093,17 +1233,31 @@ void t_failure_paths() {
   {
     Failure f;
     RunOutput ro;
-#ifdef EMBER_TOOL_TEST_FAULTS
+    // ★ 観測窓の初期値が期待値と同じだと、「窓へ書く」処理を消しても検出できない。
+    //   先に【毒】を入れ、呼出後にそれが消えていることまで見る。
+    ember::OutputSoup poison;
+    poison.polys = reinterpret_cast<ember::OutputPolygon*>(static_cast<std::uintptr_t>(1));
+    poison.poly_capacity = -1;
+    poison.poly_count = -1;
+    poison.bound_kind = reinterpret_cast<BoundKind*>(static_cast<std::uintptr_t>(1));
+    poison.bound_index = reinterpret_cast<int*>(static_cast<std::uintptr_t>(1));
+    poison.bound_capacity = -1;
+    poison.bound_count = -1;
+    observed_output() = poison;
     force_reserve_failure() = true;
-#endif
     const Exit e = compute(qa, qb, ember::BoolOp::unite, false, tr, &arena, &f, &ro, false);
-#ifdef EMBER_TOOL_TEST_FAULTS
     force_reserve_failure() = false;
-#endif
     all = CHECK(e == Exit::alloc) && all;
     all = CHECK(f.code == Exit::alloc) && all;
     all = CHECK(ro.exact_text.empty()) && all;   // ★ 公開へ進んでいない
     all = CHECK(ro.obj_text.empty()) && all;
+    // ★ 製品の失敗分岐が【実際に扱った借用出力】を見る。
+    //   ★ これが無いと、製品側の invalidate を消しても試験が通ってしまう。
+    const ember::OutputSoup& ov = observed_output();
+    all = CHECK(ov.polys == nullptr) && all;
+    all = CHECK(ov.bound_kind == nullptr && ov.bound_index == nullptr) && all;
+    all = CHECK(ov.poly_capacity == 0 && ov.bound_capacity == 0) && all;
+    all = CHECK(ov.poly_count == 0 && ov.bound_count == 0) && all;
   }
 
   // ★ 導出上界の超過は、確保へ進む前に拒否する
@@ -1127,33 +1281,19 @@ void t_failure_paths() {
 }
 
 // ---- TN5: 途中書込みの失敗と、公開後の同期の失敗 -------------------------------
-// ファイルの全文を読む（★ 部分比較にしない）
-std::string read_all(const std::string& path) {
-  std::string out;
-  std::FILE* fp = std::fopen(path.c_str(), "rb");
-  if (fp == nullptr) return out;
-  char buf[4096];
-  for (;;) {
-    const std::size_t n = std::fread(buf, 1, sizeof(buf), fp);
-    out.append(buf, n);
-    if (n < sizeof(buf)) break;
-  }
-  std::fclose(fp);
-  return out;
-}
-
 void t_save_failures() {
   bool all = true;
-  char tmpl[] = "/tmp/ember-tool-save-XXXXXX";
-  const char* dir = ::mkdtemp(tmpl);
-  all = CHECK(dir != nullptr) && all;
-  if (dir == nullptr) return;
-  const std::string out = std::string(dir) + "/out.soup";
+  std::string dirs;
+  all = CHECK(make_temp_dir("save", &dirs)) && all;
+  if (dirs.empty()) return;
+  const char* dir = dirs.c_str();
+  const std::string out = dirs + "/out.soup";
   const std::string body = "ember-soup 3\nbody\n";
 
   // (0) まず正常に公開して、旧出力を作る
   SaveOutcome ok0 = publish_atomically(out, "OLD\n");
   all = CHECK(ok0.ok && ok0.published) && all;
+  all = CHECK(diagnose_save(ok0.ok, ok0.published) == Diagnosis::none) && all;  // ★ 成功側の枝
 
   // ★ (1) 途中書込みの失敗 → 公開前。旧出力は無傷でなければならない。
   fault_hooks().fail_write_after = 4;
@@ -1166,6 +1306,8 @@ void t_save_failures() {
   // ★ 注入が効いた証跡: 4 バイトだけ書けていたこと、errno、段
   all = CHECK(s1.written == 4) && all;
   all = CHECK(s1.err == EIO) && all;
+  // ★ 製品の診断への写像（CLI と同じ関数）
+  all = CHECK(diagnose_save(s1.ok, s1.published) == Diagnosis::not_published) && all;
 
   // ★ (3) 公開後の同期の失敗 → 旧出力は戻せない。新しい出力が見えている。
   fault_hooks().fail_fsync_dir = true;
@@ -1177,6 +1319,7 @@ void t_save_failures() {
   all = CHECK(read_all(out) == body) && all;   // ★ 新しい方に【全文で】置き換わっている
   all = CHECK(s3.err == EIO) && all;
   all = CHECK(s3.written == body.size()) && all;   // ★ 本体は全部書けていた
+  all = CHECK(diagnose_save(s3.ok, s3.published) == Diagnosis::published_but_unsynced) && all;
 
   // ★ rename の失敗が【rename の段】で起きること（一時作成の失敗で代替合格しない）
   {
@@ -1190,6 +1333,7 @@ void t_save_failures() {
     all = CHECK(!sr.ok) && all;
     all = CHECK(!sr.published) && all;
     all = CHECK(sr.stage == SaveStage::rename) && all;   // ★ create_temp ではない
+    all = CHECK(diagnose_save(sr.ok, sr.published) == Diagnosis::not_published) && all;
     all = CHECK(sr.written == body.size()) && all;       // ★ 本体は全部書けていた
     all = CHECK(read_all(keep) == std::string("K\n")) && all;  // ★ 中身は無傷
     all = CHECK(::unlink(keep.c_str()) == 0) && all;
@@ -1251,6 +1395,14 @@ int main() {
   t_save_failures();
 
   for (const auto& kv : g_count) std::printf("%-32s %ld\n", kv.first.c_str(), kv.second);
+  // ★ 名簿そのものが縮んでいないこと（名簿を空にすれば無検査で緑になる）
+  {
+    const std::size_t required_n = sizeof(required) / sizeof(required[0]);
+    if (required_n < 32) {
+      ++g_failures;
+      std::printf("ROSTER FAIL: required の件数 %zu < 32\n", required_n);
+    }
+  }
   for (const char* name : required)
     if (g_count[name] <= 0) {
       ++g_failures;

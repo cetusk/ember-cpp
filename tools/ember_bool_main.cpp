@@ -300,7 +300,7 @@ int run_main(int argc, char** argv) {
   // ---- 保存（★ 順序: --out の公開 → --export-obj → --report）----
   const SaveOutcome so = publish_atomically(o.out, ro.exact_text);
   if (!so.ok) {
-    const Diagnosis d = so.published ? Diagnosis::published_but_unsynced : Diagnosis::not_published;
+    const Diagnosis d = diagnose_save(so.ok, so.published);   // ★ 試験と同じ写像を使う
     std::fprintf(stderr, "error: save %s: stage=%d errno=%d (exit=%s, diag=%s)\n", o.out.c_str(),
                  static_cast<int>(so.stage), so.err, name_of(Exit::save), name_of(d));
     return static_cast<int>(Exit::save);

@@ -42,6 +42,15 @@ inline CandidateBudget budget_fixed_v1() {
   return b;
 }
 
+#ifdef EMBER_TOOL_TEST_FAULTS
+// ★ 試験専用の観測窓。compute が【失敗分岐で扱った借用出力そのもの】をここへ写す。
+//   ★ これが無いと「製品側の invalidate を消しても試験が通る」状態になる。
+inline ember::OutputSoup& observed_output() {
+  static ember::OutputSoup v = {nullptr, 0, 0, nullptr, nullptr, 0, 0};
+  return v;
+}
+#endif
+
 struct RunOutput {
   ember::BooleanCounts counts;  // 公開された件数（--dry-run なら計数だけ）
   std::string exact_text;       // 厳密表現（--dry-run では空）
@@ -97,6 +106,9 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
   if (!arena->reserve_output(ro->counts, &ae)) {
     // ★ 借用出力を無効化してから失敗を返す（公開にも保存にも進まない）
     BooleanArena::invalidate(&out);
+#ifdef EMBER_TOOL_TEST_FAULTS
+    observed_output() = out;   // ★ 無効化の【結果】を試験から見られるようにする
+#endif
     if (fail != nullptr) fail->code = Exit::alloc;
     return Exit::alloc;
   }

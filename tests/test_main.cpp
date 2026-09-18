@@ -8148,6 +8148,15 @@ int main(int argc, char** argv) {
   };
   std::printf("---- 経路の発火件数（*_case は固定ケースの実行回数）と到達幅 ----\n");
   for (const auto& kv : g_count) std::printf("%-32s %ld\n", kv.first.c_str(), kv.second);
+  // ★ 名簿そのものが縮んでいないこと。★ 名簿を空にすればこのループは 0 周し、
+  //   「発火 0 なら落ちる」はずの門が【無検査のまま緑】になる。名簿の長さも門にする。
+  {
+    const std::size_t required_n = sizeof(required) / sizeof(required[0]);
+    if (required_n < 265) {
+      ++g_failures;
+      std::printf("ROSTER FAIL: required の件数 %zu < 265\n", required_n);
+    }
+  }
   for (const char* name : required)
     if (g_count[name] <= 0) {
       ++g_failures;

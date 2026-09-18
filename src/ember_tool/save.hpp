@@ -173,24 +173,28 @@ inline SaveOutcome publish_atomically(const std::string& path, const std::string
   std::size_t off = 0;
   while (off < text.size()) {
     std::size_t chunk = text.size() - off;
+    bool inject = false;  // ★ 注入も【実呼出しの失敗と同じ分岐】を通す
 #ifdef EMBER_TOOL_TEST_FAULTS
     // ★ 試験用の継ぎ目。指定の byte 数まで【実際に書いてから】失敗させる。
     //   通常ファイルの write は分割返却しないので、書込み長を切り詰めないと発火しない。
     const FaultHooks& hooks = fault_hooks();
     if (hooks.fail_write_after >= 0) {
       const std::size_t cap = static_cast<std::size_t>(hooks.fail_write_after);
-      if (off >= cap) {
-        errno = EIO;
-        return cleanup(SaveStage::write);
-      }
-      if (chunk > cap - off) chunk = cap - off;
+      if (off >= cap) inject = true;
+      else if (chunk > cap - off) chunk = cap - off;
     }
 #endif
     errno = 0;  // ★ 古い EINTR を引きずらない
-    const ssize_t w = ::write(fd, text.data() + off, chunk);
+    ssize_t w;
+    if (inject) {
+      w = -1;
+      errno = EIO;     // ★ 実呼出しが失敗したときと同じ形にしてから、下の共通分岐へ落とす
+    } else {
+      w = ::write(fd, text.data() + off, chunk);
+    }
     if (w < 0) {
       if (errno == EINTR) continue;
-      return cleanup(SaveStage::write);
+      return cleanup(SaveStage::write);   // ★ 実呼出しの失敗と共通
     }
     if (w == 0) {
       // ★ 直前に errno = 0 を置いているので、このままだと errno 0 が診断に残る。
@@ -212,14 +216,25 @@ inline SaveOutcome publish_atomically(const std::string& path, const std::string
   }
   r.published = true;  // ★ ここから先の失敗では旧出力を戻せない
 
+  // ★ ここから先の失敗は【公開後】である（旧出力は戻せない）。
+  bool sync_failed = false;
+  int sync_errno = 0;
 #ifdef EMBER_TOOL_TEST_FAULTS
-  // ★ 試験用の継ぎ目。ここから先の失敗は【公開後】である（旧出力は戻せない）。
-  if (fault_hooks().fail_fsync_dir) { r.stage = SaveStage::fsync_dir; r.err = EIO; return r; }
+  if (fault_hooks().fail_fsync_dir) { sync_failed = true; sync_errno = EIO; }
 #endif
-  const int dfd = ::open(dir.c_str(), O_RDONLY);
-  if (dfd < 0) { r.stage = SaveStage::fsync_dir; r.err = errno; return r; }
-  if (::fsync(dfd) != 0) { r.stage = SaveStage::fsync_dir; r.err = errno; ::close(dfd); return r; }
-  ::close(dfd);
+  if (!sync_failed) {
+    const int dfd = ::open(dir.c_str(), O_RDONLY);
+    if (dfd < 0) { sync_failed = true; sync_errno = errno; }
+    else {
+      if (::fsync(dfd) != 0) { sync_failed = true; sync_errno = errno; }
+      ::close(dfd);
+    }
+  }
+  if (sync_failed) {   // ★ 注入も実失敗も共通の分岐
+    r.stage = SaveStage::fsync_dir;
+    r.err = sync_errno;
+    return r;
+  }
   r.ok = true;
   return r;
 }

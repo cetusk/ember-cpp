@@ -104,6 +104,13 @@ inline void adopt(Failure* f, const ember::BooleanFailure& bf) {
   f->gen = bf.gen;
 }
 
+// 保存の結果 → 診断（★ CLI と試験が【同じ写像】を使う）
+//   published が偽なら公開前の失敗、真なら公開後の永続化未確認である。
+inline Diagnosis diagnose_save(bool ok, bool published) {
+  if (ok) return Diagnosis::none;
+  return published ? Diagnosis::published_but_unsynced : Diagnosis::not_published;
+}
+
 inline const char* name_of(Exit e) {
   switch (e) {
     case Exit::ok: return "ok";
