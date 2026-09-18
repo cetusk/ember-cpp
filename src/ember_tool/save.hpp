@@ -19,6 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -111,6 +112,25 @@ inline bool same_entity(const PathId& a, const PathId& b) {
   return false;
 }
 
+// ---- 試験用の故障注入 ----------------------------------------------------------
+//
+// ★ EMBER_TOOL_TEST_FAULTS を定義したビルドにだけ入る（ember_tool_tests だけが定義する）。
+//   製品の CLI には可変グローバルも分岐も入らない。
+// ★ 計画（版8 §9.2）が旗を認めているのは (3) 公開後の同期の失敗だけである。
+//   (1) 途中書込みの失敗にも旗を使うのは【実装担当の解釈】で、根拠は docs/IMPL.md に書いた。
+//   実ディスク満杯も巨大確保も起こさずに到達する手段が、ほかに見つからなかった。
+#ifdef EMBER_TOOL_TEST_FAULTS
+struct FaultHooks {
+  std::int64_t fail_write_after;  // >= 0 なら、その byte 数まで書いてから write を失敗させる
+  bool fail_fsync_dir;    // 真なら rename の後のディレクトリー同期を失敗させる
+};
+
+inline FaultHooks& fault_hooks() {
+  static FaultHooks h = {-1, false};
+  return h;
+}
+#endif
+
 // ★ 一時ファイル → fsync → rename → ディレクトリー fsync（§5.3 の手順）
 inline SaveOutcome publish_atomically(const std::string& path, const std::string& text) {
   SaveOutcome r;
@@ -152,8 +172,22 @@ inline SaveOutcome publish_atomically(const std::string& path, const std::string
 
   std::size_t off = 0;
   while (off < text.size()) {
+    std::size_t chunk = text.size() - off;
+#ifdef EMBER_TOOL_TEST_FAULTS
+    // ★ 試験用の継ぎ目。指定の byte 数まで【実際に書いてから】失敗させる。
+    //   通常ファイルの write は分割返却しないので、書込み長を切り詰めないと発火しない。
+    const FaultHooks& hooks = fault_hooks();
+    if (hooks.fail_write_after >= 0) {
+      const std::size_t cap = static_cast<std::size_t>(hooks.fail_write_after);
+      if (off >= cap) {
+        errno = EIO;
+        return cleanup(SaveStage::write);
+      }
+      if (chunk > cap - off) chunk = cap - off;
+    }
+#endif
     errno = 0;  // ★ 古い EINTR を引きずらない
-    const ssize_t w = ::write(fd, text.data() + off, text.size() - off);
+    const ssize_t w = ::write(fd, text.data() + off, chunk);
     if (w < 0) {
       if (errno == EINTR) continue;
       return cleanup(SaveStage::write);
@@ -172,6 +206,10 @@ inline SaveOutcome publish_atomically(const std::string& path, const std::string
   }
   r.published = true;  // ★ ここから先の失敗では旧出力を戻せない
 
+#ifdef EMBER_TOOL_TEST_FAULTS
+  // ★ 試験用の継ぎ目。ここから先の失敗は【公開後】である（旧出力は戻せない）。
+  if (fault_hooks().fail_fsync_dir) { r.stage = SaveStage::fsync_dir; r.err = EIO; return r; }
+#endif
   const int dfd = ::open(dir.c_str(), O_RDONLY);
   if (dfd < 0) { r.stage = SaveStage::fsync_dir; r.err = errno; return r; }
   if (::fsync(dfd) != 0) { r.stage = SaveStage::fsync_dir; r.err = errno; ::close(dfd); return r; }

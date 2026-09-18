@@ -4,12 +4,19 @@
 //   各実行主体が自分の照合成立を計数・印字し、0 なら自分を失敗させる。
 //   その失敗は ctest の非零になり、既存の出口門（g01〜g03）がそのまま拾う。
 // ★ 名前は既存の 265 件と衝突しないよう tool_ を前置する（連結後に g07 が重複を見る）。
-// ★ この版では GMP を使っていない。独立判定器（tests/tool_judge.hpp）は【未実装】で、
-//   TP1 / TP3 / TP4 / TP9 / TN3 / TN4 / TN5(1)(3) / TN11 / TN13 も未実装である。
+// ★ 検証済み: 測定器の較正（既知の体積）、TP1 / TP3（GMP の独立判定器で
+//   体積・向き・重複・境界索引・辺の対合）、切断が入る配置（対合検査は掛けない）、
+//   読み手の負の対照、TP4（丸め境界）、TP5（決定性）、TP7（dry-run）、TP9（再 bind）、
+//   TN4（容量・予算・確保の失敗）、TN5 の (1)(3)、TN11（範囲外・s<1）、
+//   明示指定の値域・有限性・量子化結果・FP 環境。
+// ★ 未検証: TN13（path_probe_failed）は未実装。TN3 / TN5 の (2)(4)(5) は run_tool_cli.sh 側。
+//   ★ 辺の対合検査は【切断が入らない配置でしか使えない】（T 頂点があると偽陽性になる）。
 //   何が検証済みで何が未検証かは docs/IMPL.md と報告に書き分ける。
 
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -20,6 +27,7 @@
 #include "ember_tool/fp_guard.hpp"
 #include "ember_tool/run.hpp"
 #include "ember_tool/soup_io.hpp"
+#include "tool_judge.hpp"
 
 namespace {
 
@@ -133,6 +141,25 @@ void t_explicit_transform() {
   all = CHECK(check_explicit(t) == QuantizeError::bad_explicit) && all;   // ★ 負も拒否
   t.scale = 3000000000LL;                                    // > 2^31-1
   all = CHECK(check_explicit(t) == QuantizeError::bad_explicit) && all;
+  // ★ 有限性
+  t.scale = 1;
+  t.origin[0] = std::numeric_limits<double>::infinity();     // +Inf
+  all = CHECK(check_explicit(t) == QuantizeError::bad_explicit) && all;
+  t.origin[0] = 0.0;
+  // ★ 明示指定でも【量子化の結果】に同じ検査が掛かる
+  t.scale = 1000000;
+  std::vector<RawTri> far(1);
+  for (int k = 0; k < 3; ++k)
+    for (int c = 0; c < 3; ++c) far[0].v[k][c] = 0.0;
+  far[0].v[1][0] = 1000.0;   // 1000 * 1e6 = 1e9 > V-1
+  far[0].v[2][1] = 1.0;
+  std::vector<ember::TriangleInput> dst;
+  int bad = -1;
+  all = CHECK(check_explicit(t) == QuantizeError::ok) && all;
+  all = CHECK(quantize_mesh(t, far, &dst, &bad) == QuantizeError::out_of_range) && all;
+  all = CHECK(bad == 0 && dst.empty()) && all;
+  // ★ FP 環境の確認は、明示指定でも自動導出でも同じ入口で掛かる
+  all = CHECK(check_fp_environment() == FpEnvError::ok) && all;
   if (all) bump("tool_explicit_range");
 }
 
@@ -317,7 +344,7 @@ void t_slanted() {
   //   面の被覆・向き・重複の独立判定は tool_judge（第 1 段の残り）で行う。
   all = CHECK(e == Exit::ok) && all;
   all = CHECK(ro.counts.poly_count > 0) && all;
-  if (e == Exit::ok && ro.counts.poly_count > 0) bump("tool_slanted_runs");
+  if (all) bump("tool_slanted_runs");
 }
 
 // ---- TU8: FP 実行環境の確認が入口で効く ----------------------------------------
@@ -351,8 +378,239 @@ void t_path_identity() {
   all = CHECK(same_entity(m1, m2)) && all;      // ★ 親 + ベース名で同じ
   all = CHECK(!same_entity(m1, m3)) && all;
   all = CHECK(!same_entity(a, m1)) && all;      // ★ 存在と未存在は同一とは言えない
-  ::rmdir(dir);
+  all = CHECK(::rmdir(dir) == 0) && all;
   if (all) bump("tool_path_identity");
+}
+
+// ---- TU13: ★ 測定器の較正（既知の答えが出るかを先に確かめる）------------------
+//
+// ★ judge の体積式と soup_volume6 は同じ定型を 2 度書いたものなので、
+//   【定型そのものの系統誤り（符号反転など）は両辺で相殺して見えない】。
+//   既知の値で soup_volume6 を先に較正する。
+void t_volume_calibration() {
+  bool all = true;
+  // 一辺 L の軸平行な箱（外向き）。6V = 6 L^3。
+  const long L = 3;
+  std::vector<RawTri> rb;
+  box_tris(0, 0, 0, static_cast<double>(L), static_cast<double>(L), static_cast<double>(L), &rb);
+  Transform id;
+  id.origin[0] = 0.0; id.origin[1] = 0.0; id.origin[2] = 0.0;
+  id.scale = 1;
+  std::vector<ember::TriangleInput> q;
+  int bad = -1;
+  all = CHECK(quantize_mesh(id, rb, &q, &bad) == QuantizeError::ok) && all;
+  all = CHECK(q.size() == 12) && all;
+  const oracle::Q v6 = tool_judge::soup_volume6(q);
+  oracle::Q want;
+  mpq_set_si(want.v, 6 * L * L * L, 1);
+  all = CHECK(mpq_cmp(v6.v, want.v) == 0) && all;   // ★ 6 * 27 = 162
+  // ★ 向きを反転した箱では符号が逆になること（符号の規約が効いている証拠）
+  std::vector<ember::TriangleInput> qflip = q;
+  for (std::size_t i = 0; i < qflip.size(); ++i)
+    for (int c = 0; c < 3; ++c) {
+      const std::int64_t t = qflip[i].v[1][c];
+      qflip[i].v[1][c] = qflip[i].v[2][c];
+      qflip[i].v[2][c] = t;
+    }
+  const oracle::Q vneg = tool_judge::soup_volume6(qflip);
+  oracle::Q negwant;
+  mpq_neg(negwant.v, want.v);
+  all = CHECK(mpq_cmp(vneg.v, negwant.v) == 0) && all;
+  if (all) bump("tool_volume_calibration");
+}
+
+// ---- TP1: ファイル出力を GMP で解き直して判定する -----------------------------
+//
+// ★ 製品の出力を写さない。保存されたテキストを【別実装の読み手】で読み戻し、
+//   頂点を GMP で解き直して、被覆（体積）・向き・重複・境界索引を見る。
+void t_judge_union() {
+  bool all = true;
+  std::vector<RawTri> ra, rb;
+  box_tris(0, 0, 0, 2, 2, 2, &ra);
+  box_tris(4, 4, 4, 6, 6, 6, &rb);
+  Transform tr;
+  all = CHECK(derive_transform(ra, rb, &tr) == QuantizeError::ok) && all;
+  std::vector<ember::TriangleInput> qa, qb;
+  int bad = -1;
+  all = CHECK(quantize_mesh(tr, ra, &qa, &bad) == QuantizeError::ok) && all;
+  all = CHECK(quantize_mesh(tr, rb, &qb, &bad) == QuantizeError::ok) && all;
+
+  ArenaLimits lim;
+  lim.max_faces = 32;
+  BooleanArena arena;
+  ArenaError ae = ArenaError::bad_limits;
+  all = CHECK(BooleanArena::create(lim, &arena, &ae)) && all;
+  Failure f;
+  RunOutput ro;
+  all = CHECK(compute(qa, qb, ember::BoolOp::unite, false, tr, &arena, &f, &ro, false) == Exit::ok) && all;
+
+  // ★ 保存形式を別実装で読み戻す
+  const tool_judge::Soup soup = tool_judge::read_soup(ro.exact_text);
+  all = CHECK(soup.ok) && all;
+  all = CHECK(soup.faces_a == 12 && soup.faces_b == 12) && all;
+  if (!soup.ok) return;  // ★ 解析できなければ判定へ進まない（番人も立たない）
+
+  // ★ 期待体積は【入力から独立に】求める。互いに素なので和は 2 つの体積の和。
+  oracle::Q want = tool_judge::soup_volume6(qa);
+  oracle::Q wb = tool_judge::soup_volume6(qb);
+  mpq_add(want.v, want.v, wb.v);
+  // ★ 変換情報が往復していること（%a は binary64 を厳密に往復する）
+  all = CHECK(soup.scale == tr.scale) && all;
+  for (int c = 0; c < 3; ++c) all = CHECK(soup.origin[c] == tr.origin[c]) && all;
+  // ★ 互いに素な 2 箱では切断が 1 本も入らないので、辺の対合検査を掛けられる
+  const tool_judge::JudgeReport rep = tool_judge::judge(soup, want, /*require_edge_pairing=*/true);
+  if (!rep.ok) std::printf("judge(union): %s\n", rep.err.c_str());
+  all = CHECK(rep.ok) && all;
+  all = CHECK(rep.checked_polys == 24) && all;
+  all = CHECK(rep.checked_vertices == 72) && all;
+  if (all) bump("tool_judge_union");
+}
+
+// ---- TP3: 斜面を含む入力を、同じ判定器で見る -----------------------------------
+//
+// ★ 「成功して多角形数が正」では代替しない。体積・向き・重複・境界索引まで見る。
+void t_judge_slanted() {
+  bool all = true;
+  std::vector<RawTri> ra, rb;
+  box_tris(0, 0, 0, 8, 8, 8, &ra);
+  // ★ 箱の内部に完全に入る四面体（斜面 1 枚を含む）。向きは外向き。
+  const double p[4][3] = {{2, 2, 2}, {6, 2, 2}, {2, 6, 2}, {2, 2, 6}};
+  const int fidx[4][3] = {{0, 2, 1}, {0, 1, 3}, {0, 3, 2}, {1, 2, 3}};
+  for (int i = 0; i < 4; ++i) {
+    RawTri t;
+    for (int k = 0; k < 3; ++k)
+      for (int c = 0; c < 3; ++c) t.v[k][c] = p[fidx[i][k]][c];
+    rb.push_back(t);
+  }
+  Transform tr;
+  all = CHECK(derive_transform(ra, rb, &tr) == QuantizeError::ok) && all;
+  std::vector<ember::TriangleInput> qa, qb;
+  int bad = -1;
+  all = CHECK(quantize_mesh(tr, ra, &qa, &bad) == QuantizeError::ok) && all;
+  all = CHECK(quantize_mesh(tr, rb, &qb, &bad) == QuantizeError::ok) && all;
+
+  ArenaLimits lim;
+  lim.max_faces = 32;
+  BooleanArena arena;
+  ArenaError ae = ArenaError::bad_limits;
+  all = CHECK(BooleanArena::create(lim, &arena, &ae)) && all;
+  Failure f;
+  RunOutput ro;
+  all = CHECK(compute(qa, qb, ember::BoolOp::subtract, false, tr, &arena, &f, &ro, false) == Exit::ok) && all;
+
+  const tool_judge::Soup soup = tool_judge::read_soup(ro.exact_text);
+  all = CHECK(soup.ok) && all;
+  if (!soup.ok) return;  // ★ 同上
+
+  // ★ 四面体は箱の内部に完全に入るので、A - B の体積は vol(A) - vol(B)。
+  oracle::Q want = tool_judge::soup_volume6(qa);
+  oracle::Q wb = tool_judge::soup_volume6(qb);
+  mpq_sub(want.v, want.v, wb.v);
+  all = CHECK(soup.scale == tr.scale) && all;
+  // ★ 四面体は箱の内部に完全に入るので、切断は 1 本も起きない（導出）。
+  //   出力は箱 12 枚 ＋ 四面体 4 枚（反転）＝ 16 枚、頂点は 48 になるはずである。
+  //   ★ これを「> 12」で緩めない。緩めると、分割が起きていないという事実が隠れる。
+  const tool_judge::JudgeReport rep = tool_judge::judge(soup, want, /*require_edge_pairing=*/true);
+  if (!rep.ok) std::printf("judge(slanted): %s\n", rep.err.c_str());
+  all = CHECK(rep.ok) && all;
+  all = CHECK(rep.checked_polys == 16) && all;
+  all = CHECK(rep.checked_vertices == 48) && all;
+  if (all) bump("tool_judge_slanted");
+}
+
+// ---- TP3b: ★ 切断が実際に起きる配置（T 頂点が出るので対合検査は掛けない）-------
+//
+// ★ 箱 [0,8]^3 を貫く角柱 [2,2,-2]..[6,6,10] を引く。角柱の側面が箱の z=0 / z=8 で切られる。
+//   ★ ここで初めて「分割された葉」「4 辺以上の多角形」「反転して出る面」を判定器が見る。
+//   ★ 期待体積は vol(A) - vol(A ∩ B)。A ∩ B は [2,2,0]..[6,6,8] の箱で、こちらも入力から作る。
+void t_judge_split() {
+  bool all = true;
+  std::vector<RawTri> ra, rb;
+  box_tris(0, 0, 0, 8, 8, 8, &ra);
+  box_tris(2, 2, -2, 6, 6, 10, &rb);
+  Transform tr;
+  all = CHECK(derive_transform(ra, rb, &tr) == QuantizeError::ok) && all;
+  std::vector<ember::TriangleInput> qa, qb;
+  int bad = -1;
+  all = CHECK(quantize_mesh(tr, ra, &qa, &bad) == QuantizeError::ok) && all;
+  all = CHECK(quantize_mesh(tr, rb, &qb, &bad) == QuantizeError::ok) && all;
+
+  ArenaLimits lim;
+  lim.max_faces = 32;
+  BooleanArena arena;
+  ArenaError ae = ArenaError::bad_limits;
+  all = CHECK(BooleanArena::create(lim, &arena, &ae)) && all;
+  Failure f;
+  RunOutput ro;
+  all = CHECK(compute(qa, qb, ember::BoolOp::subtract, false, tr, &arena, &f, &ro, false) == Exit::ok) && all;
+
+  const tool_judge::Soup soup = tool_judge::read_soup(ro.exact_text);
+  all = CHECK(soup.ok) && all;
+  if (!soup.ok) return;
+
+  // ★ 交わりの箱を【入力と同じ道具で】作って体積を出す（出力からは作らない）
+  std::vector<RawTri> rx;
+  box_tris(2, 2, 0, 6, 6, 8, &rx);
+  std::vector<ember::TriangleInput> qx;
+  all = CHECK(quantize_mesh(tr, rx, &qx, &bad) == QuantizeError::ok) && all;
+  oracle::Q want = tool_judge::soup_volume6(qa);
+  oracle::Q wx = tool_judge::soup_volume6(qx);
+  mpq_sub(want.v, want.v, wx.v);
+
+  // ★ 切断が入るので T 頂点があり得る。辺の対合検査は掛けない（判定器の限界）。
+  const tool_judge::JudgeReport rep = tool_judge::judge(soup, want, /*require_edge_pairing=*/false);
+  if (!rep.ok) std::printf("judge(split): %s\n", rep.err.c_str());
+  all = CHECK(rep.ok) && all;
+  // ★ 切断が起きた証拠: 箱 12 枚 ＋ 角柱 12 枚より多い（側面が 2 枚以上に割れる）
+  all = CHECK(rep.checked_polys > 24) && all;
+  if (all) bump("tool_judge_split");
+}
+
+// ---- TN: 読み手が壊れを検出できること（★ 判定器の半分にも番人を付ける）---------
+void t_reader_rejects() {
+  bool all = true;
+  const std::string good =
+      "ember-soup 3\n"
+      "transform scale 1 origin 0x0p+0 0x0p+0 0x0p+0 rounding half_even\n"
+      "meshes 0 0\n"
+      "supports 0\n"
+      "edges 0\n"
+      "polygons 0\n";
+  all = CHECK(tool_judge::read_soup(good).ok) && all;   // ★ 正の基準
+  // 版が違う
+  all = CHECK(!tool_judge::read_soup("ember-soup 2\n").ok) && all;
+  // transform の語数が足りない
+  {
+    std::string bad = good;
+    const std::size_t p = bad.find("rounding half_even");
+    bad.erase(p, std::strlen("rounding half_even"));
+    all = CHECK(!tool_judge::read_soup(bad).ok) && all;
+  }
+  // scale が 0（1 未満）
+  {
+    std::string bad = good;
+    const std::size_t p = bad.find("scale 1");
+    bad.replace(p, 7, "scale 0");
+    all = CHECK(!tool_judge::read_soup(bad).ok) && all;
+  }
+  // origin が非有限
+  {
+    std::string bad = good;
+    const std::size_t p = bad.find("0x0p+0");
+    bad.replace(p, 6, "nan   ");
+    all = CHECK(!tool_judge::read_soup(bad).ok) && all;
+  }
+  // 末尾に余分な行
+  all = CHECK(!tool_judge::read_soup(good + "extra\n").ok) && all;
+  // 多角形の語数が合わない
+  {
+    std::string bad = good;
+    const std::size_t p = bad.find("polygons 0");
+    bad.replace(p, 10, "polygons 1");
+    bad += "  0 3 s 0 s 0\n";   // ★ 3 対そろっていない（2 対しかない）
+    all = CHECK(!tool_judge::read_soup(bad).ok) && all;
+  }
+  if (all) bump("tool_reader_rejects");
 }
 
 // ---- TU10: 丸め境界（★ 最近接・偶数。丸めモードに依存しない自前実装）-----------
@@ -424,6 +682,207 @@ void t_limb_roundtrip() {
   if (all) bump("tool_limb_roundtrip");
 }
 
+// ---- TP9: 確保し直すとポインタが変わる。再 bind が要ることを検査する -----------
+void t_rebind_required() {
+  bool all = true;
+  ArenaLimits lim;
+  lim.max_faces = 32;
+  BooleanArena arena;
+  ArenaError ae = ArenaError::bad_limits;
+  all = CHECK(BooleanArena::create(lim, &arena, &ae)) && all;
+
+  ember::PlanePools pools;
+  ember::BooleanWork w;
+  ember::OutputSoup out;
+  arena.bind(&pools, &w, &out);
+  const std::uintptr_t before = reinterpret_cast<std::uintptr_t>(out.polys);
+  const int cap_before = out.poly_capacity;
+  all = CHECK(before != 0 && cap_before == 1) && all;  // ★ 初期の器は 1 要素
+
+  ember::BooleanCounts c;
+  c.poly_count = 1000;   // ★ 確保し直せばポインタも容量も変わる大きさ
+  c.bound_count = 3000;
+  all = CHECK(arena.reserve_output(c, &ae)) && all;
+  // ★ 再 bind しなければ、out は【古いポインタと古い容量】のままである
+  all = CHECK(reinterpret_cast<std::uintptr_t>(out.polys) == before) && all;
+  all = CHECK(out.poly_capacity == cap_before) && all;
+  arena.bind(&pools, &w, &out);
+  // ★ ここが肝心: 確保し直すと【ポインタそのものが変わる】。
+  //   容量だけを見る検査では、再 bind を落とす変異を取り逃がす。
+  all = CHECK(reinterpret_cast<std::uintptr_t>(out.polys) != before) && all;
+  all = CHECK(out.poly_capacity == 1001) && all;   // ★ 器は count+1
+  all = CHECK(out.bound_capacity == 3001) && all;
+  out.poly_capacity = c.poly_count;                // ★ 製品へ渡す容量は計数値そのもの
+  out.bound_capacity = c.bound_count;
+  all = CHECK(out.poly_capacity == 1000 && out.bound_capacity == 3000) && all;
+  if (all) bump("tool_rebind_required");
+}
+
+// ---- TN4: 容量・予算・確保の失敗と、失敗後の未公開 -----------------------------
+void t_failure_paths() {
+  bool all = true;
+  std::vector<RawTri> ra, rb;
+  box_tris(0, 0, 0, 2, 2, 2, &ra);
+  box_tris(4, 4, 4, 6, 6, 6, &rb);
+  Transform tr;
+  all = CHECK(derive_transform(ra, rb, &tr) == QuantizeError::ok) && all;
+  std::vector<ember::TriangleInput> qa, qb;
+  int bad = -1;
+  all = CHECK(quantize_mesh(tr, ra, &qa, &bad) == QuantizeError::ok) && all;
+  all = CHECK(quantize_mesh(tr, rb, &qb, &bad) == QuantizeError::ok) && all;
+
+  ArenaLimits lim;
+  lim.max_faces = 32;
+  BooleanArena arena;
+  ArenaError ae = ArenaError::bad_limits;
+  all = CHECK(BooleanArena::create(lim, &arena, &ae)) && all;
+
+  ember::MeshInput A, B;
+  A.tris = qa.data(); A.count = static_cast<int>(qa.size());
+  B.tris = qb.data(); B.count = static_cast<int>(qb.size());
+
+  // ★ 容量不足: 1 枚（境界 3 枚）は書けて 2 枚目で落ちる形に固定する
+  {
+    ember::PlanePools pools;
+    ember::BooleanWork w;
+    ember::OutputSoup out;
+    ember::BooleanDiagnostics d;
+    ember::BooleanFailure bf;
+    // ★ 先に【実体を確保し直して】から束ねる。容量だけを手で上げると器を溢れる。
+    ember::BooleanCounts want;
+    want.poly_count = 1;
+    want.bound_count = 3;
+    all = CHECK(arena.reserve_output(want, &ae)) && all;
+    arena.bind(&pools, &w, &out);
+    out.poly_capacity = want.poly_count;    // ★ 器は +1、製品へ渡す容量は計数値そのもの
+    out.bound_capacity = want.bound_count;
+    Fallible<ember::BooleanCounts, ember::BooleanError> r = ember::boolean_publish(
+        A, B, ember::BoolOp::unite, budget_fixed_v1(), want, &pools, &w, &out, &d, &bf);
+    all = CHECK(!r.ok()) && all;
+    all = CHECK(r.has_error(ember::BooleanError::insufficient_capacity)) && all;
+    all = CHECK(exit_of_result(r) == Exit::capacity) && all;
+    all = CHECK(bf.has_stage && bf.stage == ember::BooleanStage::output) && all;
+    // ★ 未公開（両件数が 0 へ戻る）
+    all = CHECK(out.poly_count == 0 && out.bound_count == 0) && all;
+  }
+
+  // ★ 予算切れ: 半分重なる 2 箱を、内点 1・経路 1・試行 1 で回す。
+  //   ★ 座標は tests/test_main.cpp:5281-5311 の同型の対照と【同じ生の整数 0..6】にする。
+  //   量子化して約 2.2e7 倍にすると、「軸経路の分母が大きすぎて not_representable になる」
+  //   という導出がそのまま成り立つ保証が無いためである。
+  {
+    std::vector<RawTri> oa, ob;
+    box_tris(0, 0, 0, 4, 4, 4, &oa);
+    box_tris(2, 0, 0, 6, 4, 4, &ob);
+    Transform t2;                      // ★ 恒等変換（scale = 1、原点 0）
+    t2.origin[0] = 0.0; t2.origin[1] = 0.0; t2.origin[2] = 0.0;
+    t2.scale = 1;
+    std::vector<ember::TriangleInput> ea, eb;
+    all = CHECK(quantize_mesh(t2, oa, &ea, &bad) == QuantizeError::ok) && all;
+    all = CHECK(quantize_mesh(t2, ob, &eb, &bad) == QuantizeError::ok) && all;
+    all = CHECK(ea[0].v[0][0] == 0 && ea[0].v[0][1] == 0) && all;  // ★ 生の座標のまま
+    ember::MeshInput MA, MB;
+    MA.tris = ea.data(); MA.count = static_cast<int>(ea.size());
+    MB.tris = eb.data(); MB.count = static_cast<int>(eb.size());
+    CandidateBudget tight = budget_fixed_v1();
+    tight.interior_candidates = 1;
+    tight.attempts_per_vertex = 1;
+    tight.path_candidates = 1;
+    ember::PlanePools pools;
+    ember::BooleanWork w;
+    ember::OutputSoup out;
+    ember::BooleanDiagnostics d;
+    ember::BooleanFailure bf;
+    // ★ 直前のケースの器の残りサイズに依存させない（両方の容量を明示で置く）。
+    //   ★ ここは exhausted で落ちる想定だが、容量不足に化けて別の失敗になるのを防ぐ。
+    ember::BooleanCounts room;
+    room.poly_count = 4096;
+    room.bound_count = 16384;
+    all = CHECK(arena.reserve_output(room, &ae)) && all;
+    arena.bind(&pools, &w, &out);
+    Fallible<int, ember::BooleanError> r =
+        ember::boolean_execute(MA, MB, ember::BoolOp::unite, ember::BooleanPass::fill, tight,
+                               &pools, &w, &out, &d, &bf);
+    all = CHECK(!r.ok()) && all;
+    all = CHECK(r.has_error(ember::BooleanError::exhausted_leaf)) && all;
+    all = CHECK(exit_of_result(r) == Exit::budget) && all;
+    all = CHECK(bf.has_stage && bf.stage == ember::BooleanStage::classification) && all;
+  }
+
+  // ★ 確保の失敗（導出上界の超過）と、失敗後の借用出力の無効化
+  {
+    ember::PlanePools pools;
+    ember::BooleanWork w;
+    ember::OutputSoup out;
+    arena.bind(&pools, &w, &out);
+    ember::BooleanCounts huge;
+    huge.poly_count = 139905;   // ★ 導出上界 139904 を 1 だけ超える
+    huge.bound_count = 3;
+    all = CHECK(!arena.reserve_output(huge, &ae)) && all;
+    all = CHECK(ae == ArenaError::too_large) && all;
+    BooleanArena::invalidate(&out);
+    all = CHECK(out.polys == nullptr && out.bound_kind == nullptr) && all;
+    all = CHECK(out.poly_capacity == 0 && out.bound_capacity == 0) && all;
+    all = CHECK(out.poly_count == 0 && out.bound_count == 0) && all;
+  }
+  if (all) bump("tool_failure_paths");
+}
+
+// ---- TN5: 途中書込みの失敗と、公開後の同期の失敗 -------------------------------
+void t_save_failures() {
+  bool all = true;
+  char tmpl[] = "/tmp/ember-tool-save-XXXXXX";
+  const char* dir = ::mkdtemp(tmpl);
+  all = CHECK(dir != nullptr) && all;
+  if (dir == nullptr) return;
+  const std::string out = std::string(dir) + "/out.soup";
+  const std::string body = "ember-soup 3\nbody\n";
+
+  // (0) まず正常に公開して、旧出力を作る
+  SaveOutcome ok0 = publish_atomically(out, "OLD\n");
+  all = CHECK(ok0.ok && ok0.published) && all;
+
+  // ★ (1) 途中書込みの失敗 → 公開前。旧出力は無傷でなければならない。
+  fault_hooks().fail_write_after = 4;
+  SaveOutcome s1 = publish_atomically(out, body);
+  fault_hooks().fail_write_after = -1;
+  all = CHECK(!s1.ok) && all;
+  all = CHECK(!s1.published) && all;                       // ★ 公開していない
+  all = CHECK(s1.stage == SaveStage::write) && all;
+  {
+    std::FILE* fp = std::fopen(out.c_str(), "rb");
+    all = CHECK(fp != nullptr) && all;
+    char buf[16] = {0};
+    std::size_t n0 = 0;
+    if (fp != nullptr) { n0 = std::fread(buf, 1, 8, fp); std::fclose(fp); }
+    all = CHECK(n0 >= 4) && all;
+    all = CHECK(std::strncmp(buf, "OLD", 3) == 0) && all;  // ★ 旧出力が無傷
+  }
+
+  // ★ (3) 公開後の同期の失敗 → 旧出力は戻せない。新しい出力が見えている。
+  fault_hooks().fail_fsync_dir = true;
+  SaveOutcome s3 = publish_atomically(out, body);
+  fault_hooks().fail_fsync_dir = false;
+  all = CHECK(!s3.ok) && all;
+  all = CHECK(s3.published) && all;                        // ★ 公開済み
+  all = CHECK(s3.stage == SaveStage::fsync_dir) && all;
+  {
+    std::FILE* fp = std::fopen(out.c_str(), "rb");
+    all = CHECK(fp != nullptr) && all;
+    char buf[16] = {0};
+    std::size_t n1 = 0;
+    if (fp != nullptr) { n1 = std::fread(buf, 1, 12, fp); std::fclose(fp); }
+    all = CHECK(n1 == 12) && all;
+    all = CHECK(std::strncmp(buf, "ember-soup 3", 12) == 0) && all;  // ★ 新しい方に置き換わっている
+  }
+
+  // ★ 一時ファイルが残っていないこと（(1) の後始末が効いた証拠）。
+  //   残っていれば rmdir が ENOTEMPTY で失敗する。
+  all = CHECK(::unlink(out.c_str()) == 0) && all;
+  all = CHECK(::rmdir(dir) == 0) && all;
+  if (all) bump("tool_save_failures");
+}
+
 // ---- 名簿（★ この実行主体が自分で照合する）-------------------------------------
 const char* const required[] = {
     "tool_parse_numbers",         "tool_quantize_empty",
@@ -436,7 +895,11 @@ const char* const required[] = {
     "tool_export_obj",            "tool_slanted_runs",
     "tool_fp_environment",        "tool_path_identity",
     "tool_round_half_even",       "tool_range_rejects",
-    "tool_limb_roundtrip",
+    "tool_limb_roundtrip",        "tool_judge_union",
+    "tool_judge_slanted",         "tool_rebind_required",
+    "tool_failure_paths",         "tool_save_failures",
+    "tool_volume_calibration",    "tool_judge_split",
+    "tool_reader_rejects",
 };
 
 }  // namespace
@@ -454,6 +917,14 @@ int main() {
   t_round_half_even();
   t_range_rejects();
   t_limb_roundtrip();
+  t_volume_calibration();   // ★ 較正を先に通してから判定器を使う
+  t_judge_union();
+  t_judge_slanted();
+  t_judge_split();
+  t_reader_rejects();
+  t_rebind_required();
+  t_failure_paths();
+  t_save_failures();
 
   for (const auto& kv : g_count) std::printf("%-32s %ld\n", kv.first.c_str(), kv.second);
   for (const char* name : required)

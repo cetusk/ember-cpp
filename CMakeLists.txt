@@ -73,9 +73,14 @@ if(EMBER_BUILD_TOOL)
     endif()
 
     # ★ 単体試験。名簿はこのソースが持ち、自分で照合して 0 なら自分を失敗させる。
+    #   ★ 独立判定器（tests/tool_judge.hpp）が GMP を使う。GMP は検証専用で、製品には入れない。
+    find_library(GMP_LIB gmp REQUIRED)
     add_executable(ember_tool_tests tests/test_tool.cpp)
-    target_include_directories(ember_tool_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(ember_tool_tests PRIVATE ember_core)
+    target_include_directories(ember_tool_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+                                                        ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(ember_tool_tests PRIVATE ember_core ${GMP_LIB})
+    # ★ 故障注入の継ぎ目は【試験だけ】に入れる（製品の CLI には入れない）。
+    target_compile_definitions(ember_tool_tests PRIVATE EMBER_TOOL_TEST_FAULTS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       target_compile_options(ember_tool_tests PRIVATE -Wall -Wextra -ffp-contract=off)
     endif()
