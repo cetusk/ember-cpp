@@ -116,9 +116,8 @@ inline bool same_entity(const PathId& a, const PathId& b) {
 //
 // ★ EMBER_TOOL_TEST_FAULTS を定義したビルドにだけ入る（ember_tool_tests だけが定義する）。
 //   製品の CLI には可変グローバルも分岐も入らない。
-// ★ 計画（版8 §9.2）が旗を認めているのは (3) 公開後の同期の失敗だけである。
-//   (1) 途中書込みの失敗にも旗を使うのは【実装担当の解釈】で、根拠は docs/IMPL.md に書いた。
-//   実ディスク満杯も巨大確保も起こさずに到達する手段が、ほかに見つからなかった。
+// ★ (1) 途中書込みの限定的な差替えと (3) 公開後の同期の失敗は、いずれも既存承認の範囲内である
+//   （仕様担当の裁定。2026-09-18）。製品の CLI には可変グローバルも分岐も入らない。
 #ifdef EMBER_TOOL_TEST_FAULTS
 struct FaultHooks {
   std::int64_t fail_write_after;  // >= 0 なら、その byte 数まで書いてから write を失敗させる
@@ -138,6 +137,7 @@ inline SaveOutcome publish_atomically(const std::string& path, const std::string
   r.published = false;
   r.stage = SaveStage::create_temp;
   r.err = 0;
+  r.written = 0;
 
   const std::string dir = detail::dir_of(path);
   // ★ 一意な名前 ＋ O_EXCL（名前の衝突・前回の残骸・並行実行のいずれでも既存を壊さない）
@@ -192,8 +192,14 @@ inline SaveOutcome publish_atomically(const std::string& path, const std::string
       if (errno == EINTR) continue;
       return cleanup(SaveStage::write);
     }
-    if (w == 0) return cleanup(SaveStage::write);  // ★ 進まないなら失敗にする
+    if (w == 0) {
+      // ★ 直前に errno = 0 を置いているので、このままだと errno 0 が診断に残る。
+      //   原因を潰さないよう EIO を立てる（「進まなかった」という人工の理由であることを明示）。
+      errno = EIO;
+      return cleanup(SaveStage::write);
+    }
     off += static_cast<std::size_t>(w);
+    r.written = off;   // ★ 実際に書けた量を残す
   }
   if (::fsync(fd) != 0) return cleanup(SaveStage::fsync_file);
   if (::close(fd) != 0) { r.stage = SaveStage::close_file; r.err = errno; ::unlink(tmp.c_str()); return r; }

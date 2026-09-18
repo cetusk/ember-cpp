@@ -107,6 +107,36 @@ check "vn の行" "$rc" "2" && bump "cli_reject_vn_line"
 rc=$(run --op unite --a "$FIX/degenerate.obj" --b "$B" --out "$WORK/e3.soup")
 check "退化" "$rc" "3" && bump "cli_reject_degenerate"
 
+# ★ TN13: 照会そのものの失敗（ELOOP）。★ 未存在（ENOENT）と分けて拒否する。
+#   ★ chmod に頼らないので root でも同じ結果になる。
+ln -s "$WORK/loop_b" "$WORK/loop_a"
+ln -s "$WORK/loop_a" "$WORK/loop_b"
+rc=$(run --op unite --a "$A" --b "$B" --out "$WORK/loop_a")
+if check "ELOOP の終了値" "$rc" "1"; then
+  if grep -q 'path_probe_failed' "$WORK/stderr.txt"; then bump "cli_path_probe_failed"; else
+    failures=$(( failures + 1 )); echo "CHECK FAIL: path_probe_failed の診断が無い"
+  fi
+fi
+# ★ 保存の前に拒否していること: --out に与えた loop_a は【リンクのまま】で、
+#   通常ファイルになっておらず、一時ファイルも残っていない。
+if [ ! -f "$WORK/loop_a" ] && [ -L "$WORK/loop_a" ] \
+   && [ -z "$(find "$WORK" -maxdepth 1 -name '.ember-bool.tmp.*' -print -quit)" ]; then
+  bump "cli_probe_failed_before_save"
+else
+  failures=$(( failures + 1 )); echo "CHECK FAIL: 照会失敗なのに出力または一時ファイルができた"
+fi
+
+# ★ R5: 読取りエラー（ディレクトリーを --a に与えると fgetc が EOF＋ferror になる）
+mkdir -p "$WORK/asinput"
+rc=$(run --op unite --a "$WORK/asinput" --b "$B" --out "$WORK/rd.soup")
+if check "読取りエラーの終了値" "$rc" "2"; then
+  if grep -q 'read_failed' "$WORK/stderr.txt" && [ ! -e "$WORK/rd.soup" ]; then
+    bump "cli_read_failed_unpublished"
+  else
+    failures=$(( failures + 1 )); echo "CHECK FAIL: read_failed の診断か未公開が合わない"
+  fi
+fi
+
 # ★ 総面数 33（初版の制限）。33 面目で止め、「33 or more」と表示する
 rc=$(run --op unite --a "$FIX/faces33.obj" --b "$B" --out "$WORK/e4.soup")
 if check "33 面" "$rc" "4"; then
@@ -156,6 +186,35 @@ if check "dry-run の報告失敗の終了値" "$rc" "12"; then
   fi
 fi
 
+# ---- R7: 標準出力への書込み／最終 flush の失敗 ---------------------------------
+#   ★ --report を省くと報告は標準出力へ出る。/dev/full へ向けると必ず失敗する。
+#   ★ root でも同じ結果になる（権限ではなくデバイスの性質）。
+if [ -w /dev/full ]; then
+  # 通常実行: 主出力は【公開済み】
+  "$BIN" --op unite --a "$A" --b "$B" --out "$WORK/so.soup" > /dev/full 2> "$WORK/stderr.txt"
+  rc=$?
+  if check "stdout 失敗の終了値（通常）" "$rc" "12"; then
+    if grep -q 'published_but_side_output_failed' "$WORK/stderr.txt" && [ -s "$WORK/so.soup" ]; then
+      bump "cli_stdout_failed_after_publish"
+    else
+      failures=$(( failures + 1 )); echo "CHECK FAIL: stdout 失敗の診断か主出力の公開が合わない"
+    fi
+  fi
+  # --dry-run: 主出力は【未公開】
+  "$BIN" --op unite --a "$A" --b "$B" --out "$WORK/sd.soup" --dry-run > /dev/full 2> "$WORK/stderr.txt"
+  rc=$?
+  if check "stdout 失敗の終了値（dry-run）" "$rc" "12"; then
+    if grep -q 'dry_run_report_failed' "$WORK/stderr.txt" && [ ! -e "$WORK/sd.soup" ]; then
+      bump "cli_stdout_failed_dry_run"
+    else
+      failures=$(( failures + 1 )); echo "CHECK FAIL: dry-run の stdout 失敗の診断か公開状態が合わない"
+    fi
+  fi
+else
+  failures=$(( failures + 1 ))
+  echo "CHECK FAIL: /dev/full が使えない（R7 の対照を実施できない。前提不成立）"
+fi
+
 # ---- 名簿（★ この実行主体が自分で照合する）-------------------------------------
 required=(
   cli_op_unite cli_op_intersect cli_op_subtract
@@ -164,6 +223,8 @@ required=(
   cli_dry_run_with_export cli_explicit_scale_zero cli_explicit_half
   cli_reject_attr_ref cli_reject_vn_line cli_reject_degenerate
   cli_too_many_faces cli_same_input_allowed
+  cli_path_probe_failed cli_probe_failed_before_save cli_read_failed_unpublished
+  cli_stdout_failed_after_publish cli_stdout_failed_dry_run
   cli_rename_failure_not_published cli_side_output_failed_after_publish
   cli_dry_run_report_failed
 )

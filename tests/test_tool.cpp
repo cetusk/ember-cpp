@@ -4,30 +4,37 @@
 //   各実行主体が自分の照合成立を計数・印字し、0 なら自分を失敗させる。
 //   その失敗は ctest の非零になり、既存の出口門（g01〜g03）がそのまま拾う。
 // ★ 名前は既存の 265 件と衝突しないよう tool_ を前置する（連結後に g07 が重複を見る）。
-// ★ 検証済み: 測定器の較正（既知の体積）、TP1 / TP3（GMP の独立判定器で
-//   体積・向き・重複・境界索引・辺の対合）、切断が入る配置（対合検査は掛けない）、
-//   読み手の負の対照、TP4（丸め境界）、TP5（決定性）、TP7（dry-run）、TP9（再 bind）、
-//   TN4（容量・予算・確保の失敗）、TN5 の (1)(3)、TN11（範囲外・s<1）、
-//   明示指定の値域・有限性・量子化結果・FP 環境。
-// ★ 未検証: TN13（path_probe_failed）は未実装。TN3 / TN5 の (2)(4)(5) は run_tool_cli.sh 側。
-//   ★ 辺の対合検査は【切断が入らない配置でしか使えない】（T 頂点があると偽陽性になる）。
-//   何が検証済みで何が未検証かは docs/IMPL.md と報告に書き分ける。
+// ★ 検証済み（この実行主体）:
+//   - 期待有理面領域との比較（C1 包含・C2 総量・C3 部分重複・C4 向き・C5 巡回順）を
+//     3 演算（和・積・差）と斜面（菱形角柱が箱を貫く配置）へ接続。
+//     負の対照はずれ・欠面・反転・はみ出し・部分重複の 5 本で、【どの検査で落ちたか】まで見る。
+//   - 測定器の較正（既知の体積）、体積と閉じ方による粗い判定、読み手の負の対照。
+//   - TP4（丸め境界）、TP5（決定性）、TP7（dry-run）、TP9（再 bind）、
+//     TN4（容量・予算・確保の失敗。★ 確保失敗は製品の経路で通す）、TN5 の (1)(3)、
+//     TN11（範囲外・s<1）、十進字句と埋込み NUL、明示指定の値域・有限性・量子化結果・FP 環境。
+// ★ 未検証（この実行主体）: TN3 / TN5 の (2)(4)(5) / TN13 / R5 / R7 は run_tool_cli.sh 側。
+//   R3 の入口の例外捕捉（main の try/catch）は実装だけで、発火させる試験は無い。
+// ★ 辺の対合検査は【端点完全一致方式で T 頂点に未対応】なので、切断が入らない配置でだけ使う。
 
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <cerrno>
 #include <limits>
 #include <map>
 #include <string>
 #include <vector>
 
 #include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include "ember_tool/fp_guard.hpp"
 #include "ember_tool/run.hpp"
 #include "ember_tool/soup_io.hpp"
 #include "tool_judge.hpp"
+#include "tool_regions.hpp"
 
 namespace {
 
@@ -76,6 +83,19 @@ void t_parse_numbers() {
   all = CHECK(parse_i64_strict("12", &v) && v == 12) && all;
   all = CHECK(!parse_i64_strict("12 ", &v)) && all;
   all = CHECK(!parse_i64_strict("99999999999999999999999", &v)) && all;  // ★ ERANGE
+  // ★ 十進限定（strtod は 16 進浮動小数点も受けるので、字句で先に縛る）
+  all = CHECK(!parse_double_strict("0x1p0", &d)) && all;
+  all = CHECK(!parse_double_strict("0X1P0", &d)) && all;
+  all = CHECK(!parse_i64_strict("0x10", &v)) && all;
+  all = CHECK(!parse_double_strict(".", &d)) && all;
+  all = CHECK(!parse_double_strict("1e", &d)) && all;
+  all = CHECK(parse_double_strict("-1.5e2", &d) && d == -150.0) && all;
+  // ★ 埋込み NUL の先も全消費の検査に入れる（元のトークン長で見る）
+  {
+    const char emb[] = {'1', '\0', '2', '\0'};
+    all = CHECK(!parse_double_len(emb, 3, &d)) && all;
+    all = CHECK(!parse_i64_len(emb, 3, &v)) && all;
+  }
   if (all) bump("tool_parse_numbers");
 }
 
@@ -419,7 +439,267 @@ void t_volume_calibration() {
   if (all) bump("tool_volume_calibration");
 }
 
-// ---- TP1: ファイル出力を GMP で解き直して判定する -----------------------------
+// ---- 期待領域を組む道具（★ 恒等変換で回すので、量子化座標＝元の整数座標）----------
+namespace reg {
+using tool_regions::Region;
+using V = std::array<long, 3>;
+
+Transform identity() {
+  Transform t;
+  t.origin[0] = 0.0; t.origin[1] = 0.0; t.origin[2] = 0.0;
+  t.scale = 1;
+  return t;
+}
+
+// 軸平行な箱の 6 面（外向き）
+void box_regions(long x0, long y0, long z0, long x1, long y1, long z1,
+                 std::vector<Region>* out) {
+  out->push_back(tool_regions::make_region(-1, 0, 0,
+      {V{x0,y0,z0}, V{x0,y0,z1}, V{x0,y1,z1}, V{x0,y1,z0}}));
+  out->push_back(tool_regions::make_region(1, 0, 0,
+      {V{x1,y0,z0}, V{x1,y1,z0}, V{x1,y1,z1}, V{x1,y0,z1}}));
+  out->push_back(tool_regions::make_region(0, -1, 0,
+      {V{x0,y0,z0}, V{x1,y0,z0}, V{x1,y0,z1}, V{x0,y0,z1}}));
+  out->push_back(tool_regions::make_region(0, 1, 0,
+      {V{x0,y1,z0}, V{x0,y1,z1}, V{x1,y1,z1}, V{x1,y1,z0}}));
+  out->push_back(tool_regions::make_region(0, 0, -1,
+      {V{x0,y0,z0}, V{x0,y1,z0}, V{x1,y1,z0}, V{x1,y0,z0}}));
+  out->push_back(tool_regions::make_region(0, 0, 1,
+      {V{x0,y0,z1}, V{x1,y0,z1}, V{x1,y1,z1}, V{x0,y1,z1}}));
+}
+
+// 恒等変換で 2 メッシュを量子化して回し、保存テキストを読み戻す
+bool run_identity(const std::vector<RawTri>& ra, const std::vector<RawTri>& rb,
+                  ember::BoolOp op, tool_judge::Soup* soup, RunOutput* ro) {
+  const Transform tr = identity();
+  std::vector<ember::TriangleInput> qa, qb;
+  int bad = -1;
+  if (quantize_mesh(tr, ra, &qa, &bad) != QuantizeError::ok) return false;
+  if (quantize_mesh(tr, rb, &qb, &bad) != QuantizeError::ok) return false;
+  ArenaLimits lim;
+  lim.max_faces = 32;
+  BooleanArena arena;
+  ArenaError ae = ArenaError::bad_limits;
+  if (!BooleanArena::create(lim, &arena, &ae)) return false;
+  Failure f;
+  if (compute(qa, qb, op, false, tr, &arena, &f, ro, false) != Exit::ok) return false;
+  *soup = tool_judge::read_soup(ro->exact_text);
+  return soup->ok;
+}
+
+}  // namespace reg
+
+// ---- TP1: 3 演算を、保存済みファイルと期待有理面領域で照合する -------------------
+void t_regions_three_ops() {
+  bool all = true;
+  std::vector<RawTri> ra, rb;
+  box_tris(0, 0, 0, 2, 2, 2, &ra);
+  box_tris(4, 4, 4, 6, 6, 6, &rb);
+
+  // 和: 2 箱の 12 面すべて
+  {
+    tool_judge::Soup soup;
+    RunOutput ro;
+    if (!CHECK(reg::run_identity(ra, rb, ember::BoolOp::unite, &soup, &ro))) return;
+    std::vector<tool_regions::Region> want;
+    reg::box_regions(0, 0, 0, 2, 2, 2, &want);
+    reg::box_regions(4, 4, 4, 6, 6, 6, &want);
+    const tool_regions::RegionReport rr = tool_regions::judge_regions(soup, want);
+    if (!rr.ok) std::printf("regions(unite): %s\n", rr.err.c_str());
+    all = CHECK(rr.ok) && all;
+    all = CHECK(rr.checked == 24) && all;
+  }
+  // 積: 正常な空
+  {
+    tool_judge::Soup soup;
+    RunOutput ro;
+    if (!CHECK(reg::run_identity(ra, rb, ember::BoolOp::intersect, &soup, &ro))) return;
+    all = CHECK(soup.polys.empty()) && all;
+    const std::vector<tool_regions::Region> none;
+    const tool_regions::RegionReport rr = tool_regions::judge_regions(soup, none);
+    all = CHECK(rr.ok) && all;
+  }
+  // 差: A の 6 面だけ
+  {
+    tool_judge::Soup soup;
+    RunOutput ro;
+    if (!CHECK(reg::run_identity(ra, rb, ember::BoolOp::subtract, &soup, &ro))) return;
+    std::vector<tool_regions::Region> want;
+    reg::box_regions(0, 0, 0, 2, 2, 2, &want);
+    const tool_regions::RegionReport rr = tool_regions::judge_regions(soup, want);
+    if (!rr.ok) std::printf("regions(subtract): %s\n", rr.err.c_str());
+    all = CHECK(rr.ok) && all;
+    all = CHECK(rr.checked == 12) && all;
+  }
+  if (all) bump("tool_regions_three_ops");
+}
+
+// ---- TP3: 斜面の有理切断を、期待有理面領域で照合する ---------------------------
+//
+// ★ A = 箱 [0,8]^3、B = 断面が菱形 (4,1),(7,4),(4,7),(1,4) の角柱（z は -2..10）。
+//   角柱の側面は斜面で、A の z=0 / z=8 に切られる。A の上下面には菱形の穴があく。
+void t_regions_slanted() {
+  bool all = true;
+  std::vector<RawTri> ra, rb;
+  box_tris(0, 0, 0, 8, 8, 8, &ra);
+  // 菱形の角柱（外向き）。底面 z=-2、上面 z=10。
+  {
+    const long d[4][2] = {{4,1},{7,4},{4,7},{1,4}};
+    const long zl = -2, zh = 10;
+    for (int i = 0; i < 4; ++i) {
+      const long* a = d[i];
+      const long* b = d[(i + 1) % 4];
+      // 側面（外向き）: a(zl) -> b(zl) -> b(zh) -> a(zh)
+      const double q[4][3] = {{(double)a[0],(double)a[1],(double)zl},
+                              {(double)b[0],(double)b[1],(double)zl},
+                              {(double)b[0],(double)b[1],(double)zh},
+                              {(double)a[0],(double)a[1],(double)zh}};
+      const int idx[2][3] = {{0,1,2},{0,2,3}};
+      for (int t = 0; t < 2; ++t) {
+        RawTri tri;
+        for (int k = 0; k < 3; ++k)
+          for (int c = 0; c < 3; ++c) tri.v[k][c] = q[idx[t][k]][c];
+        rb.push_back(tri);
+      }
+    }
+    // 底面（-z 向き）と上面（+z 向き）
+    const int bot[2][3] = {{0,3,2},{0,2,1}};
+    const int top[2][3] = {{0,1,2},{0,2,3}};
+    for (int t = 0; t < 2; ++t) {
+      RawTri tb, tt;
+      for (int k = 0; k < 3; ++k) {
+        tb.v[k][0] = (double)d[bot[t][k]][0]; tb.v[k][1] = (double)d[bot[t][k]][1]; tb.v[k][2] = (double)zl;
+        tt.v[k][0] = (double)d[top[t][k]][0]; tt.v[k][1] = (double)d[top[t][k]][1]; tt.v[k][2] = (double)zh;
+      }
+      rb.push_back(tb);
+      rb.push_back(tt);
+    }
+  }
+  all = CHECK(rb.size() == 12) && all;
+
+  tool_judge::Soup soup;
+  RunOutput ro;
+  if (!CHECK(reg::run_identity(ra, rb, ember::BoolOp::subtract, &soup, &ro))) return;
+
+  std::vector<tool_regions::Region> want;
+  using V = reg::V;
+  // A の 4 側面（菱形は x,y とも 1..7 なので触れない）
+  want.push_back(tool_regions::make_region(-1,0,0, {V{0,0,0},V{0,0,8},V{0,8,8},V{0,8,0}}));
+  want.push_back(tool_regions::make_region(1,0,0,  {V{8,0,0},V{8,8,0},V{8,8,8},V{8,0,8}}));
+  want.push_back(tool_regions::make_region(0,-1,0, {V{0,0,0},V{8,0,0},V{8,0,8},V{0,0,8}}));
+  want.push_back(tool_regions::make_region(0,1,0,  {V{0,8,0},V{0,8,8},V{8,8,8},V{8,8,0}}));
+  // A の z=0 / z=8 面: 正方形から菱形を抜いた輪を 8 枚の三角形に分ける
+  const long C[4][2] = {{0,0},{8,0},{8,8},{0,8}};
+  const long D[4][2] = {{4,1},{7,4},{4,7},{1,4}};
+  for (int i = 0; i < 4; ++i) {
+    const long* c0 = C[i];
+    const long* c1 = C[(i + 1) % 4];
+    const long* di = D[i];
+    const long* dn = D[(i + 3) % 4];
+    // z=8（外向き +z。+z から見て反時計回り）
+    want.push_back(tool_regions::make_region(0,0,1, {V{c0[0],c0[1],8}, V{c1[0],c1[1],8}, V{di[0],di[1],8}}));
+    want.push_back(tool_regions::make_region(0,0,1, {V{c0[0],c0[1],8}, V{di[0],di[1],8}, V{dn[0],dn[1],8}}));
+    // z=0（外向き -z。順序を逆にする）
+    want.push_back(tool_regions::make_region(0,0,-1, {V{di[0],di[1],0}, V{c1[0],c1[1],0}, V{c0[0],c0[1],0}}));
+    want.push_back(tool_regions::make_region(0,0,-1, {V{dn[0],dn[1],0}, V{di[0],di[1],0}, V{c0[0],c0[1],0}}));
+  }
+  // B の 4 側面（z を 0..8 に切った長方形）。差なので【反転】＝法線は菱形の内側を向く
+  for (int i = 0; i < 4; ++i) {
+    const long* a = D[i];
+    const long* b = D[(i + 1) % 4];
+    const long dx = b[0] - a[0], dy = b[1] - a[1];
+    want.push_back(tool_regions::make_region(-dy, dx, 0,
+        {V{a[0],a[1],0}, V{a[0],a[1],8}, V{b[0],b[1],8}, V{b[0],b[1],0}}));
+  }
+  all = CHECK(want.size() == 24) && all;
+
+  const tool_regions::RegionReport rr = tool_regions::judge_regions(soup, want);
+  if (!rr.ok) std::printf("regions(slanted): %s\n", rr.err.c_str());
+  all = CHECK(rr.ok) && all;
+  all = CHECK(rr.checked > 24) && all;   // ★ 切断が起きているので出力は期待片より多い
+  if (all) bump("tool_regions_slanted");
+}
+
+// ---- 判定器そのものの負の対照（ずれ・欠面・反転・部分重複）----------------------
+void t_regions_negative() {
+  bool all = true;
+  std::vector<RawTri> ra, rb;
+  box_tris(0, 0, 0, 2, 2, 2, &ra);
+  box_tris(4, 4, 4, 6, 6, 6, &rb);
+  tool_judge::Soup soup;
+  RunOutput ro;
+  if (!CHECK(reg::run_identity(ra, rb, ember::BoolOp::unite, &soup, &ro))) return;
+  std::vector<tool_regions::Region> good;
+  reg::box_regions(0, 0, 0, 2, 2, 2, &good);
+  reg::box_regions(4, 4, 4, 6, 6, 6, &good);
+  all = CHECK(tool_regions::judge_regions(soup, good).ok) && all;   // ★ 正の基準
+
+  const auto err_is = [](const tool_regions::RegionReport& rr, const char* pre) {
+    return !rr.ok && rr.err.compare(0, std::strlen(pre), pre) == 0;
+  };
+
+  // (a) ずれ: 期待域を 1 だけずらす → その平面に期待片が無くなる（C1）
+  {
+    std::vector<tool_regions::Region> bad;
+    reg::box_regions(1, 0, 0, 3, 2, 2, &bad);
+    reg::box_regions(4, 4, 4, 6, 6, 6, &bad);
+    all = CHECK(err_is(tool_regions::judge_regions(soup, bad), "C1:")) && all;
+  }
+  // (b) 欠面: 期待片を 1 枚落とす → C1
+  {
+    std::vector<tool_regions::Region> bad = good;
+    bad.erase(bad.begin());
+    all = CHECK(err_is(tool_regions::judge_regions(soup, bad), "C1:")) && all;
+  }
+  // (c) 反転: 期待法線の符号を 1 枚だけ逆にする → C4
+  {
+    std::vector<tool_regions::Region> bad = good;
+    for (int c = 0; c < 3; ++c) mpq_neg(bad[0].n[c].v, bad[0].n[c].v);
+    all = CHECK(err_is(tool_regions::judge_regions(soup, bad), "C4:")) && all;
+  }
+  // (d) 出力から 1 枚落とす → C2（期待片が覆われていない）
+  {
+    tool_judge::Soup s2 = soup;
+    s2.polys.erase(s2.polys.begin());
+    all = CHECK(err_is(tool_regions::judge_regions(s2, good), "C2:")) && all;
+  }
+  // (e) ★ はみ出し: 期待片を同じ平面のまま【小さく】する → C1 の被覆一致で落ちる
+  {
+    std::vector<tool_regions::Region> bad = good;
+    // 箱 A の x=0 面（法線 (-1,0,0)）を半分にする
+    bad[0] = tool_regions::make_region(-1, 0, 0,
+        {reg::V{0,0,0}, reg::V{0,0,1}, reg::V{0,2,1}, reg::V{0,2,0}});
+    all = CHECK(err_is(tool_regions::judge_regions(soup, bad), "C1:")) && all;
+  }
+  // (f) ★ 部分重複: 同じ面の 2 枚（三角形）に加えて、その【正方形全体】を 1 枚足す。
+  //   ★ 面積は増えるが、C3 が C2 より先に走るので「重なり」で落ちる。
+  //   ★ 正方形の 4 辺の辺平面は、2 つの三角形の辺としてプールに既にある。
+  {
+    tool_judge::Soup s2 = soup;
+    int ia = -1, ib = -1;
+    for (std::size_t i = 0; i < s2.polys.size(); ++i) {
+      if (s2.polys[i].support_index == 0) ia = static_cast<int>(i);
+      if (s2.polys[i].support_index == 2) ib = static_cast<int>(i);
+    }
+    all = CHECK(ia >= 0 && ib >= 0) && all;
+    if (ia >= 0 && ib >= 0) {
+      // 面 0 の辺 e0(v0v1)・e1(v1v2)、面 1 の辺 e1(v2v3)・e2(v3v0)
+      tool_judge::Poly sq;
+      sq.support_index = 0;
+      const int idx[4] = {6 * 0 + 0, 6 * 0 + 2, 6 * 1 + 2, 6 * 1 + 4};
+      for (int k = 0; k < 4; ++k) { sq.kind.push_back('e'); sq.index.push_back(idx[k]); }
+      s2.polys.push_back(sq);
+      const tool_regions::RegionReport rr = tool_regions::judge_regions(s2, good);
+      if (rr.ok) std::printf("regions(partial overlap): unexpectedly ok\n");
+      else if (rr.err.compare(0, 3, "C3:") != 0)
+        std::printf("regions(partial overlap): %s\n", rr.err.c_str());
+      all = CHECK(err_is(rr, "C3:")) && all;
+    }
+  }
+  if (all) bump("tool_regions_negative");
+}
+
+// ---- TP1（旧）: 体積と閉じ方による粗い判定（★ 面領域の比較を置き換えない）------
 //
 // ★ 製品の出力を写さない。保存されたテキストを【別実装の読み手】で読み戻し、
 //   頂点を GMP で解き直して、被覆（体積）・向き・重複・境界索引を見る。
@@ -809,7 +1089,24 @@ void t_failure_paths() {
     all = CHECK(bf.has_stage && bf.stage == ember::BooleanStage::classification) && all;
   }
 
-  // ★ 確保の失敗（導出上界の超過）と、失敗後の借用出力の無効化
+  // ★ 確保の失敗を【製品の経路（compute）】で通す。★ 試験自身が無効化しない。
+  {
+    Failure f;
+    RunOutput ro;
+#ifdef EMBER_TOOL_TEST_FAULTS
+    force_reserve_failure() = true;
+#endif
+    const Exit e = compute(qa, qb, ember::BoolOp::unite, false, tr, &arena, &f, &ro, false);
+#ifdef EMBER_TOOL_TEST_FAULTS
+    force_reserve_failure() = false;
+#endif
+    all = CHECK(e == Exit::alloc) && all;
+    all = CHECK(f.code == Exit::alloc) && all;
+    all = CHECK(ro.exact_text.empty()) && all;   // ★ 公開へ進んでいない
+    all = CHECK(ro.obj_text.empty()) && all;
+  }
+
+  // ★ 導出上界の超過は、確保へ進む前に拒否する
   {
     ember::PlanePools pools;
     ember::BooleanWork w;
@@ -820,6 +1117,7 @@ void t_failure_paths() {
     huge.bound_count = 3;
     all = CHECK(!arena.reserve_output(huge, &ae)) && all;
     all = CHECK(ae == ArenaError::too_large) && all;
+    // ★ 無効化そのものの検査（製品が呼ぶのと同じ関数）
     BooleanArena::invalidate(&out);
     all = CHECK(out.polys == nullptr && out.bound_kind == nullptr) && all;
     all = CHECK(out.poly_capacity == 0 && out.bound_capacity == 0) && all;
@@ -829,6 +1127,21 @@ void t_failure_paths() {
 }
 
 // ---- TN5: 途中書込みの失敗と、公開後の同期の失敗 -------------------------------
+// ファイルの全文を読む（★ 部分比較にしない）
+std::string read_all(const std::string& path) {
+  std::string out;
+  std::FILE* fp = std::fopen(path.c_str(), "rb");
+  if (fp == nullptr) return out;
+  char buf[4096];
+  for (;;) {
+    const std::size_t n = std::fread(buf, 1, sizeof(buf), fp);
+    out.append(buf, n);
+    if (n < sizeof(buf)) break;
+  }
+  std::fclose(fp);
+  return out;
+}
+
 void t_save_failures() {
   bool all = true;
   char tmpl[] = "/tmp/ember-tool-save-XXXXXX";
@@ -849,15 +1162,10 @@ void t_save_failures() {
   all = CHECK(!s1.ok) && all;
   all = CHECK(!s1.published) && all;                       // ★ 公開していない
   all = CHECK(s1.stage == SaveStage::write) && all;
-  {
-    std::FILE* fp = std::fopen(out.c_str(), "rb");
-    all = CHECK(fp != nullptr) && all;
-    char buf[16] = {0};
-    std::size_t n0 = 0;
-    if (fp != nullptr) { n0 = std::fread(buf, 1, 8, fp); std::fclose(fp); }
-    all = CHECK(n0 >= 4) && all;
-    all = CHECK(std::strncmp(buf, "OLD", 3) == 0) && all;  // ★ 旧出力が無傷
-  }
+  all = CHECK(read_all(out) == std::string("OLD\n")) && all;  // ★ 旧出力が全文で無傷
+  // ★ 注入が効いた証跡: 4 バイトだけ書けていたこと、errno、段
+  all = CHECK(s1.written == 4) && all;
+  all = CHECK(s1.err == EIO) && all;
 
   // ★ (3) 公開後の同期の失敗 → 旧出力は戻せない。新しい出力が見えている。
   fault_hooks().fail_fsync_dir = true;
@@ -866,14 +1174,26 @@ void t_save_failures() {
   all = CHECK(!s3.ok) && all;
   all = CHECK(s3.published) && all;                        // ★ 公開済み
   all = CHECK(s3.stage == SaveStage::fsync_dir) && all;
+  all = CHECK(read_all(out) == body) && all;   // ★ 新しい方に【全文で】置き換わっている
+  all = CHECK(s3.err == EIO) && all;
+  all = CHECK(s3.written == body.size()) && all;   // ★ 本体は全部書けていた
+
+  // ★ rename の失敗が【rename の段】で起きること（一時作成の失敗で代替合格しない）
   {
-    std::FILE* fp = std::fopen(out.c_str(), "rb");
-    all = CHECK(fp != nullptr) && all;
-    char buf[16] = {0};
-    std::size_t n1 = 0;
-    if (fp != nullptr) { n1 = std::fread(buf, 1, 12, fp); std::fclose(fp); }
-    all = CHECK(n1 == 12) && all;
-    all = CHECK(std::strncmp(buf, "ember-soup 3", 12) == 0) && all;  // ★ 新しい方に置き換わっている
+    const std::string asdir = std::string(dir) + "/asdir";
+    all = CHECK(::mkdir(asdir.c_str(), 0755) == 0) && all;
+    const std::string keep = asdir + "/keep";
+    std::FILE* kf = std::fopen(keep.c_str(), "wb");
+    all = CHECK(kf != nullptr) && all;
+    if (kf != nullptr) { std::fputs("K\n", kf); std::fclose(kf); }
+    const SaveOutcome sr = publish_atomically(asdir, body);
+    all = CHECK(!sr.ok) && all;
+    all = CHECK(!sr.published) && all;
+    all = CHECK(sr.stage == SaveStage::rename) && all;   // ★ create_temp ではない
+    all = CHECK(sr.written == body.size()) && all;       // ★ 本体は全部書けていた
+    all = CHECK(read_all(keep) == std::string("K\n")) && all;  // ★ 中身は無傷
+    all = CHECK(::unlink(keep.c_str()) == 0) && all;
+    all = CHECK(::rmdir(asdir.c_str()) == 0) && all;
   }
 
   // ★ 一時ファイルが残っていないこと（(1) の後始末が効いた証拠）。
@@ -899,7 +1219,8 @@ const char* const required[] = {
     "tool_judge_slanted",         "tool_rebind_required",
     "tool_failure_paths",         "tool_save_failures",
     "tool_volume_calibration",    "tool_judge_split",
-    "tool_reader_rejects",
+    "tool_reader_rejects",        "tool_regions_three_ops",
+    "tool_regions_slanted",       "tool_regions_negative",
 };
 
 }  // namespace
@@ -918,6 +1239,9 @@ int main() {
   t_range_rejects();
   t_limb_roundtrip();
   t_volume_calibration();   // ★ 較正を先に通してから判定器を使う
+  t_regions_three_ops();
+  t_regions_slanted();
+  t_regions_negative();
   t_judge_union();
   t_judge_slanted();
   t_judge_split();

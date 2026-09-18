@@ -7,6 +7,8 @@
 #include <clocale>
 #include <cstdio>
 #include <cstring>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -37,6 +39,12 @@ bool set_once(std::string* slot, bool* seen, const char* v, const char* name) {
   return true;
 }
 
+// ★ 標準出力への書込みと最終 flush も失敗し得る。成功で終わらせない。
+bool write_stdout(const std::string& text) {
+  if (std::fputs(text.c_str(), stdout) == EOF) return false;
+  return std::fflush(stdout) == 0;
+}
+
 int fail(Exit e, Diagnosis d, const char* msg) {
   std::fprintf(stderr, "error: %s (exit=%s", msg, name_of(e));
   if (d != Diagnosis::none) std::fprintf(stderr, ", diag=%s", name_of(d));
@@ -44,9 +52,28 @@ int fail(Exit e, Diagnosis d, const char* msg) {
   return static_cast<int>(e);
 }
 
+// ★ 実体は run_main。main は確保の例外を終了値へ写すだけにする（R3）。
+int run_main(int argc, char** argv);
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  try {
+    return run_main(argc, argv);
+  } catch (const std::bad_alloc&) {
+    std::fprintf(stderr, "error: out of memory (exit=%s)\n",
+                 ember_tool::name_of(ember_tool::Exit::alloc));
+    return static_cast<int>(ember_tool::Exit::alloc);
+  } catch (const std::length_error&) {
+    std::fprintf(stderr, "error: length_error (exit=%s)\n",
+                 ember_tool::name_of(ember_tool::Exit::alloc));
+    return static_cast<int>(ember_tool::Exit::alloc);
+  }
+}
+
+namespace {
+
+int run_main(int argc, char** argv) {
   // ★ C ロケールを明示する（%a / %.17g / strtod の小数点を環境に依存させない）。
   //   「呼んでいないから既定の C のまま」に頼らない。
   std::setlocale(LC_ALL, "C");
@@ -179,6 +206,7 @@ int main(int argc, char** argv) {
   ParseResult pa = read_obj_subset(o.a.c_str(), ember::kBoolMaxFaces, &ra);
   if (pa.err != ParseError::ok) {
     const Exit e = (pa.err == ParseError::too_many_faces) ? Exit::too_many_faces : Exit::bad_input;
+    // ★ read_failed も bad_input（入力を読めない）へ写す。未公開のまま終わる。
     std::fprintf(stderr, "error: %s:%lld: %s %s\n", o.a.c_str(), pa.line, name_of(pa.err),
                  pa.detail.c_str());
     if (e == Exit::too_many_faces)
@@ -262,8 +290,9 @@ int main(int argc, char** argv) {
       int err = 0;
       if (!write_plain(o.report, ro.report_text, &err))
         return fail(Exit::save, Diagnosis::dry_run_report_failed, o.report.c_str());
-    } else {
-      std::fputs(ro.report_text.c_str(), stdout);
+    } else if (!write_stdout(ro.report_text)) {
+      // ★ --dry-run なので主出力は【未公開】である
+      return fail(Exit::save, Diagnosis::dry_run_report_failed, "stdout");
     }
     return static_cast<int>(Exit::ok);
   }
@@ -285,8 +314,11 @@ int main(int argc, char** argv) {
     int err = 0;
     if (!write_plain(o.report, ro.report_text, &err))
       return fail(Exit::save, Diagnosis::published_but_side_output_failed, o.report.c_str());
-  } else {
-    std::fputs(ro.report_text.c_str(), stdout);
+  } else if (!write_stdout(ro.report_text)) {
+    // ★ 主出力は公開・同期済みである
+    return fail(Exit::save, Diagnosis::published_but_side_output_failed, "stdout");
   }
   return static_cast<int>(Exit::ok);
 }
+
+}  // namespace

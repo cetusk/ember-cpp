@@ -65,6 +65,15 @@ inline bool derive_sizes(int f, DerivedSizes* out) {
   return true;
 }
 
+#ifdef EMBER_TOOL_TEST_FAULTS
+// ★ 試験専用。次の reserve_output を必ず alloc_failed で落とす。
+//   ★ 製品のビルドには入らない（CMake が ember_tool_tests にだけ定義する）。
+inline bool& force_reserve_failure() {
+  static bool f = false;
+  return f;
+}
+#endif
+
 class BooleanArena {
  public:
   BooleanArena() = default;
@@ -286,6 +295,12 @@ inline bool BooleanArena::reserve_output(const ember::BooleanCounts& c, ArenaErr
   if (static_cast<long long>(c.poly_count) > sz_.poly_ub ||
       static_cast<long long>(c.bound_count) > sz_.bound_ub)
     return fail(ArenaError::too_large);
+#ifdef EMBER_TOOL_TEST_FAULTS
+  if (force_reserve_failure()) {
+    reserved_ = false;
+    return fail(ArenaError::alloc_failed);
+  }
+#endif
   try {
     // ★ 器の論理サイズは count + 1（空出力でも data() が非 null であること。boolean.hpp:142-147）
     opolys_.assign(static_cast<std::size_t>(c.poly_count) + 1, ember::OutputPolygon());

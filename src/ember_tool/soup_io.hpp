@@ -37,9 +37,10 @@ enum class SaveStage : unsigned char {
 
 struct SaveOutcome {
   bool ok;
-  bool published;   // rename を通ったか
-  SaveStage stage;  // 失敗した段
-  int err;          // errno
+  bool published;      // rename を通ったか
+  SaveStage stage;     // 失敗した段
+  int err;             // errno
+  std::size_t written; // ★ 一時ファイルへ実際に書けた byte 数（注入が効いた証跡）
 };
 
 namespace detail {
