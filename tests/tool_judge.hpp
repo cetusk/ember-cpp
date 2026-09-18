@@ -225,6 +225,128 @@ inline oracle::PlaneRef ref_of(const PlaneCoef& p) {
 
 }  // namespace detail
 
+// ---- 切断の構造回帰検査（★ 索引依存。独立した切断正解器ではない）------------------
+//
+// ★★ 何を言う検査か（限定を先に書く）:
+//   「**成功出力の各葉に foreign 境界がある iff その葉の生成経路に crossing がある**」。
+//   これは【いまの索引対応と生成経路】を前提にした導出であって、EMBER 論文一般の保証ではない。
+//   根拠（この実装の側）:
+//     - boolean.hpp:304/:311 面ごとの支持 2 枚・辺 6 枚の append（重複除去なし）
+//     - boolean.hpp:317      根の境界列は自分の面の辺で初期化される
+//     - boolean.hpp:445      切断平面の挿入は自己面を除く（o != t）
+//     - bsp.hpp:302          crossing でなければ子を 1 つも作らない
+//     - split.hpp:112/:125   crossing は厳密な正負が両方。そのとき両側へ切断平面を 1 枚ずつ足す
+//     - boolean.hpp:558      出力は葉の境界列の参照を保つ
+//   ★ 「新しい平面は split だけが足す」は【根の初期化より後】に限定される（根も境界列を書く）。
+// ★★ 検出しないもの:
+//   - 選別で【捨てられた】葉の切断。出力に残った葉しか見ない。
+//   - 切断イベントの総数。数えるのは【別メッシュ由来の境界を持つ出力片】であって、
+//     内部の切断回数ではない。
+// ★★ 2F+6 / 6F の照合は【個数の整合】だけで、並びや所有者対応の独立検証ではない。
+//   同じ長さの並べ替えや、同一幾何平面への参照の置き換えは見逃し得る。
+// ★ したがってこれは「既存の GMP 検査と併用する索引依存の構造回帰検査」である。
+
+struct CutPre {           // 計数の【前】に確かめる前提
+  bool ok = false;
+  std::string err;
+};
+
+// ★ 固定の面数と突き合わせてから初めて面数を足す（検査の前に加算・乗算をしない）。
+inline CutPre check_cut_pre(const Soup& s, int expect_a, int expect_b) {
+  CutPre r;
+  if (!s.ok) { r.err = "read_soup failed: " + s.err; return r; }
+  if (expect_a < 0 || expect_b < 0) { r.err = "bad expectation"; return r; }
+  if (s.faces_a != expect_a || s.faces_b != expect_b) { r.err = "meshes mismatch"; return r; }
+  const long long F = static_cast<long long>(expect_a) + static_cast<long long>(expect_b);
+  if (F <= 0 || F > 32) { r.err = "faces out of range"; return r; }   // ★ 第 1 段の上限
+  if (static_cast<long long>(s.supports.size()) != 2 * F + 6) { r.err = "supports count"; return r; }
+  if (static_cast<long long>(s.edges.size()) != 6 * F) { r.err = "edges count"; return r; }
+  for (std::size_t i = 0; i < s.polys.size(); ++i) {
+    const Poly& p = s.polys[i];
+    if (p.kind.size() != p.index.size() || p.kind.size() < 3) { r.err = "bounds shape"; return r; }
+    if (p.support_index < 0 || static_cast<long long>(p.support_index) >= 2 * F) {
+      r.err = "support_index range"; return r;
+    }
+    for (std::size_t k = 0; k < p.kind.size(); ++k) {
+      if (p.kind[k] == 's') {
+        if (p.index[k] < 0 ||
+            static_cast<std::size_t>(p.index[k]) >= s.supports.size()) { r.err = "s index"; return r; }
+      } else if (p.kind[k] == 'e') {
+        if (p.index[k] < 0 ||
+            static_cast<std::size_t>(p.index[k]) >= s.edges.size()) { r.err = "e index"; return r; }
+      } else {
+        r.err = "bound kind"; return r;
+      }
+    }
+  }
+  r.ok = true;
+  return r;
+}
+
+struct CutEvidence {
+  bool counted = false;      // ★ 計数を実施したか（未実施の値を読ませない）
+  int polys_with_foreign = 0;
+  int foreign_bounds = 0;
+  int on_a = 0;              // ★【切られた側】が A。foreign があるだけで増える
+  int on_b = 0;              // ★【切られた側】が B
+  int cross_on_a = 0;        // ★【別メッシュに】切られた A の片
+  int cross_on_b = 0;        // ★【別メッシュに】切られた B の片
+  int bad_bound = 0;         // 切断平面として在り得ない境界（箱の面など）
+};
+
+// ★ 契約: check_cut_pre が真を返した soup にだけ使う。正常に読み戻せた soup 専用。
+inline CutEvidence count_cuts(const Soup& s) {
+  CutEvidence e;
+  e.counted = true;
+  const int faces = s.faces_a + s.faces_b;   // ★ 前提が通ってからの加算
+  for (std::size_t i = 0; i < s.polys.size(); ++i) {
+    const Poly& p = s.polys[i];
+    const int t = p.support_index / 2;       // ★ support_index = flip ? 2t+1 : 2t
+    int foreign = 0;
+    bool cross = false;
+    bool bad = false;
+    for (std::size_t k = 0; k < p.kind.size(); ++k) {
+      int owner;
+      if (p.kind[k] == 's') {
+        // ★ 切断平面として挿入される支持は必ず 2o / 2o+1（o < faces）。
+        //   箱の 6 面（2F..2F+5）は挿入対象ではないので、境界に出たら異常。
+        if (p.index[k] >= 2 * faces) { bad = true; break; }
+        owner = p.index[k] / 2;
+      } else {
+        owner = p.index[k] / 6;
+      }
+      // ★ 自己面の支持が境界に載る経路は無い（boolean.hpp:445 が o != t で除く）。
+      //   ★ 載っていたら【異常】であって「切断あり」ではない。foreign へ数えない。
+      if (p.kind[k] == 's' && owner == t) { bad = true; break; }
+      if (p.kind[k] == 'e' && owner == t) continue;   // ★ 自分の辺だけが「自分の境界」
+      ++foreign;
+      if ((t < s.faces_a) != (owner < s.faces_a)) cross = true;
+    }
+    if (bad) { ++e.bad_bound; continue; }
+    if (foreign > 0) {
+      ++e.polys_with_foreign;
+      e.foreign_bounds += foreign;
+      if (t < s.faces_a) ++e.on_a; else ++e.on_b;
+      // ★★ 方向別に数える。cross_on_a / cross_on_b の【両方】が正でなければ
+      //   「A と B が互いを切った」とは言えない（片方向だけでも cross は真になる）。
+      if (cross) { if (t < s.faces_a) ++e.cross_on_a; else ++e.cross_on_b; }
+    }
+  }
+  return e;
+}
+
+inline void dump_cuts(const CutPre& pre, const CutEvidence& e, const char* tag) {
+  std::printf("  cut[%s]: pre.ok=%d pre.err=%s\n", tag, pre.ok ? 1 : 0, pre.err.c_str());
+  if (!e.counted) {
+    std::printf("  cut[%s]: ★ 計数は【未実施】（前提が崩れたので数えていない）\n", tag);
+    return;
+  }
+  std::printf("  cut[%s]: foreign_polys=%d foreign_bounds=%d on_a=%d on_b=%d"
+              " cross_on_a=%d cross_on_b=%d bad_bound=%d\n",
+              tag, e.polys_with_foreign, e.foreign_bounds, e.on_a, e.on_b,
+              e.cross_on_a, e.cross_on_b, e.bad_bound);
+}
+
 // ---- 診断の印字（★ 落ちたときに【数と中身】が残るようにする）--------------------
 //
 // ★ 初回実行で「rep.checked_polys > 24 が偽」とだけ出て、【実際の値が証跡に残らなかった】。

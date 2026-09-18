@@ -800,9 +800,13 @@ void t_regions_slanted() {
   const tool_regions::RegionReport rr = tool_regions::judge_regions(soup, want);
   if (!rr.ok) std::printf("regions(slanted): %s\n", rr.err.c_str());
   all = CHECK(rr.ok) && all;
-  all = CHECK(rr.checked > 24) && all;   // ★ 切断が起きているので出力は期待片より多い
-  // ★ 有理切断が実際に起きていること（既約分母が 1 より大きい頂点がある）。
-  //   ★ 枚数だけでは「整数点でしか切れていない」配置と区別できない。
+  // ★★ この枚数の検査は【切断の証拠ではない】（前の版のコメントは誤っていた）。
+  //   期待片は四角形で 24 枚与えているのに、出力は【入力の三角形分割】に従うので、
+  //   切断が 1 つも起きなくても出力片の方が多くなる。★ 枚数は切断を語れない。
+  //   残しているのは「期待片より細かい出力を、C1〜C5 が全部拾えている」ことの確認である。
+  all = CHECK(rr.checked > 24) && all;
+  // ★★ この配置で【切断の証拠】になるのはこちら: 既約分母が 1 より大きい頂点があること。
+  //   ★ 枚数だけでは「整数点でしか切れていない」配置とも区別できない。
   all = CHECK(rr.rational_vertices > 0) && all;
   if (all) bump("tool_regions_slanted");
 }
@@ -901,6 +905,25 @@ void t_regions_negative() {
   if (all) bump("tool_regions_negative");
 }
 
+
+// ★ 判定の診断を 1 か所にまとめる。★ 新しい切断条件・前提検査・ゼロ対照の失敗でも必ず出す。
+//   ★ 計数を省略した場合は「未実施」と分かる形にし、未初期化の値を印字しない。
+void dump_judge(const char* tag, const RunOutput& ro, const tool_judge::JudgeReport& rep,
+                const tool_judge::Soup& soup, const tool_judge::CutPre& pre,
+                const tool_judge::CutEvidence& ev, const std::string& text) {
+  std::printf("---- judge diag [%s] ----\n", tag);
+  std::printf("  compute: poly_count=%d bound_count=%d\n", ro.counts.poly_count,
+              ro.counts.bound_count);
+  std::printf("  judge  : ok=%d err=%s checked_polys=%d checked_vertices=%d\n",
+              rep.ok ? 1 : 0, rep.err.c_str(), rep.checked_polys, rep.checked_vertices);
+  std::printf("  soup   : ok=%d err=%s meshes=%d %d supports=%zu edges=%zu polygons=%zu\n",
+              soup.ok ? 1 : 0, soup.err.c_str(), soup.faces_a, soup.faces_b,
+              soup.supports.size(), soup.edges.size(), soup.polys.size());
+  tool_judge::dump_cuts(pre, ev, tag);
+  tool_judge::dump_soup(soup, tag);
+  std::printf("---- 読み戻した保存本文 [%s] ----\n%s---- end [%s] ----\n", tag, text.c_str(), tag);
+}
+
 // ---- TP1（旧）: 体積と閉じ方による粗い判定（★ 面領域の比較を置き換えない）------
 //
 // ★ 製品の出力を写さない。保存されたテキストを【別実装の読み手】で読み戻し、
@@ -932,7 +955,11 @@ void t_judge_union() {
   const tool_judge::Soup soup = tool_judge::read_soup(text);
   all = CHECK(soup.ok) && all;
   all = CHECK(soup.faces_a == 12 && soup.faces_b == 12) && all;
-  if (!soup.ok) return;  // ★ 解析できなければ判定へ進まない（番人も立たない）
+  if (!soup.ok) {  // ★ 解析できなければ判定へ進まない（番人も立たない）。★ 本文は残す。
+    std::printf("judge_union: read_soup failed: %s\n---- 本文 ----\n%s---- end ----\n",
+                soup.err.c_str(), text.c_str());
+    return;
+  }
 
   // ★ 期待体積は【入力から独立に】求める。互いに素なので和は 2 つの体積の和。
   oracle::Q want = tool_judge::soup_volume6(qa);
@@ -943,18 +970,21 @@ void t_judge_union() {
   for (int c = 0; c < 3; ++c) all = CHECK(soup.origin[c] == tr.origin[c]) && all;
   // ★ 互いに素な 2 箱では切断が 1 本も入らないので、辺の対合検査を掛けられる
   const tool_judge::JudgeReport rep = tool_judge::judge(soup, want, /*require_edge_pairing=*/true);
-  const bool ok1 = CHECK(rep.ok);
-  const bool ok2 = CHECK(rep.checked_polys == 24);
-  const bool ok3 = CHECK(rep.checked_vertices == 72);
-  all = ok1 && ok2 && ok3 && all;
-  // ★ 落ちたら【数と中身】を残す（値の分からない失敗は原因を切り分けられない）
-  if (!(ok1 && ok2 && ok3)) {
-    std::printf("judge(union): ok=%d err=%s checked_polys=%d checked_vertices=%d polys=%zu\n",
-                rep.ok ? 1 : 0, rep.err.c_str(), rep.checked_polys, rep.checked_vertices,
-                soup.polys.size());
-    tool_judge::dump_soup(soup, "judge_union");
-    std::printf("---- 読み戻した保存本文 [judge_union] ----\n%s---- end ----\n", text.c_str());
-  }
+  // ★ 前提を【計数の前に】確かめる。★ 崩れていたら数えない（誤った索引の結果を報告しない）。
+  const tool_judge::CutPre pre = tool_judge::check_cut_pre(soup, 12, 12);
+  tool_judge::CutEvidence ev;                 // ★ counted=false のまま（未実施）
+  if (pre.ok) ev = tool_judge::count_cuts(soup);
+  bool good = CHECK(rep.ok);
+  good = CHECK(rep.checked_polys == 24) && good;
+  good = CHECK(rep.checked_vertices == 72) && good;
+  good = CHECK(pre.ok) && good;
+  good = CHECK(ev.counted) && good;
+  // ★ ゼロ対照: 互いに素な 2 箱では切断が 1 つも起きない（計数器の較正）
+  good = CHECK(ev.polys_with_foreign == 0) && good;
+  good = CHECK(ev.cross_on_a == 0 && ev.cross_on_b == 0) && good;
+  good = CHECK(ev.bad_bound == 0) && good;
+  all = good && all;
+  if (!good) dump_judge("judge_union", ro, rep, soup, pre, ev, text);
   if (all) bump("tool_judge_union");
 }
 
@@ -994,7 +1024,11 @@ void t_judge_slanted() {
   all = CHECK(save_round_trip(ro.exact_text, &text)) && all;
   const tool_judge::Soup soup = tool_judge::read_soup(text);
   all = CHECK(soup.ok) && all;
-  if (!soup.ok) return;  // ★ 同上
+  if (!soup.ok) {  // ★ 同上。★ 本文は残す。
+    std::printf("judge_slanted: read_soup failed: %s\n---- 本文 ----\n%s---- end ----\n",
+                soup.err.c_str(), text.c_str());
+    return;
+  }
 
   // ★ 四面体は箱の内部に完全に入るので、A - B の体積は vol(A) - vol(B)。
   oracle::Q want = tool_judge::soup_volume6(qa);
@@ -1005,17 +1039,20 @@ void t_judge_slanted() {
   //   出力は箱 12 枚 ＋ 四面体 4 枚（反転）＝ 16 枚、頂点は 48 になるはずである。
   //   ★ これを「> 12」で緩めない。緩めると、分割が起きていないという事実が隠れる。
   const tool_judge::JudgeReport rep = tool_judge::judge(soup, want, /*require_edge_pairing=*/true);
-  const bool ok1 = CHECK(rep.ok);
-  const bool ok2 = CHECK(rep.checked_polys == 16);
-  const bool ok3 = CHECK(rep.checked_vertices == 48);
-  all = ok1 && ok2 && ok3 && all;
-  if (!(ok1 && ok2 && ok3)) {
-    std::printf("judge(slanted): ok=%d err=%s checked_polys=%d checked_vertices=%d polys=%zu\n",
-                rep.ok ? 1 : 0, rep.err.c_str(), rep.checked_polys, rep.checked_vertices,
-                soup.polys.size());
-    tool_judge::dump_soup(soup, "judge_slanted");
-    std::printf("---- 読み戻した保存本文 [judge_slanted] ----\n%s---- end ----\n", text.c_str());
-  }
+  const tool_judge::CutPre pre = tool_judge::check_cut_pre(soup, 12, 4);   // ★ 箱 12 ＋ 四面体 4
+  tool_judge::CutEvidence ev;
+  if (pre.ok) ev = tool_judge::count_cuts(soup);
+  bool good = CHECK(rep.ok);
+  good = CHECK(rep.checked_polys == 16) && good;
+  good = CHECK(rep.checked_vertices == 48) && good;
+  good = CHECK(pre.ok) && good;
+  good = CHECK(ev.counted) && good;
+  // ★ ゼロ対照: 四面体は箱の内部に完全に入るので切断が 1 つも起きない
+  good = CHECK(ev.polys_with_foreign == 0) && good;
+  good = CHECK(ev.cross_on_a == 0 && ev.cross_on_b == 0) && good;
+  good = CHECK(ev.bad_bound == 0) && good;
+  all = good && all;
+  if (!good) dump_judge("judge_slanted", ro, rep, soup, pre, ev, text);
   if (all) bump("tool_judge_slanted");
 }
 
@@ -1049,7 +1086,11 @@ void t_judge_split() {
   all = CHECK(save_round_trip(ro.exact_text, &text)) && all;
   const tool_judge::Soup soup = tool_judge::read_soup(text);
   all = CHECK(soup.ok) && all;
-  if (!soup.ok) return;
+  if (!soup.ok) {  // ★ 同上。★ 本文は残す。
+    std::printf("judge_split: read_soup failed: %s\n---- 本文 ----\n%s---- end ----\n",
+                soup.err.c_str(), text.c_str());
+    return;
+  }
 
   // ★ 交わりの箱を【入力と同じ道具で】作って体積を出す（出力からは作らない）
   std::vector<RawTri> rx;
@@ -1062,20 +1103,24 @@ void t_judge_split() {
 
   // ★ 切断が入るので T 頂点があり得る。辺の対合検査は掛けない（判定器の限界）。
   const tool_judge::JudgeReport rep = tool_judge::judge(soup, want, /*require_edge_pairing=*/false);
-  const bool ok1 = CHECK(rep.ok);
-  // ★★ 枚数の閾値は【切断の証拠にならない】。仕様担当の指摘のとおり、
-  //   正しく切断された出力を 24 片で構成できる（A の外側面 8 ／ A の上下の穴 8 ／
-  //   切り詰めて反転した B の側面 8）。★ 逆に 20 以下なら切断なし、とも言えない。
-  //   ★ 枚数に代わる検査は docs/TOOL_SPLIT_CHECK_PROPOSAL.md で仕様担当の裁定を待つ。
-  //     ここでは【数を残すだけ】にして、合否の条件にはしない。
-  std::printf("judge(split): ok=%d err=%s checked_polys=%d checked_vertices=%d polys=%zu\n",
-              rep.ok ? 1 : 0, rep.err.c_str(), rep.checked_polys, rep.checked_vertices,
-              soup.polys.size());
-  all = ok1 && all;
-  if (!ok1) {
-    tool_judge::dump_soup(soup, "judge_split");
-    std::printf("---- 読み戻した保存本文 [judge_split] ----\n%s---- end ----\n", text.c_str());
-  }
+  const tool_judge::CutPre pre = tool_judge::check_cut_pre(soup, 12, 12);
+  tool_judge::CutEvidence ev;
+  if (pre.ok) ev = tool_judge::count_cuts(soup);
+  bool good = CHECK(rep.ok);
+  good = CHECK(pre.ok) && good;
+  good = CHECK(ev.counted) && good;
+  good = CHECK(ev.bad_bound == 0) && good;
+  // ★★ 切断の証拠は【枚数ではない】。「自分の辺でない境界を持つ出力片」を数える。
+  //   ★ さらに【方向別】に見る。cross は片方向だけでも真になるので、
+  //     「A は B に切られ、B は B 内の別面に切られた」でも通ってしまう。
+  //     A 側・B 側の【両方】が正であることを要求する。
+  good = CHECK(ev.cross_on_a > 0) && good;   // ★ A の面が B の平面で切られた
+  good = CHECK(ev.cross_on_b > 0) && good;   // ★ B の面が A の平面で切られた
+  all = good && all;
+  // ★ 枚数は【印字するだけ】。合否の条件にはしない（閾値は切断の証拠にならない）。
+  std::printf("judge(split): checked_polys=%d checked_vertices=%d polygons=%zu\n",
+              rep.checked_polys, rep.checked_vertices, soup.polys.size());
+  if (!good) dump_judge("judge_split", ro, rep, soup, pre, ev, text);
   if (all) bump("tool_judge_split");
 }
 
