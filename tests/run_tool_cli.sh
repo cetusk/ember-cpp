@@ -113,6 +113,26 @@ check "退化" "$rc" "3" && bump "cli_reject_degenerate"
 #   ★ 前提の判定は【言語に依存させない】。strerror(ELOOP) は "Too many levels of symbolic links" で
 #     部分文字列 "loop" を含まないので、メッセージ照合は使わない。
 #   ★ 輪のリンクは -L が真・-e が偽になる（-e はリンクを辿って ELOOP で失敗する）。
+# ★ 読み取りの【成否】と【本文】を分けて取る。
+#   $(cat f; echo X) は cat の終了値を echo の終了値で上書きするので、
+#   読取り失敗を隠し、両方が失敗したときに「一致した」ことになってしまう。
+#   ★ 代入の終了値はコマンド置換の終了値なので、if で直接見られる。
+slurp_ok=0
+slurp_body=""
+slurp() {           # $1: パス。★ 成否だけを見る道具。
+  #   ★ $(…) は末尾改行を【全部】落とすので、slurp_body を全文一致の判定に使わない。
+  #     「keep-body」「keep-body\n」「keep-body\n\n」が同値になってしまう。
+  #   ★ 全文一致は下の same_file（cmp）で見る。
+  if slurp_body=$(cat -- "$1"); then slurp_ok=1; else slurp_ok=0; slurp_body=""; fi
+}
+same_file() {       # $1 $2: 2 つのパス。出力: same / diff / error
+  #   ★ 「違う」と「比べられなかった」を分ける（cmp は差異 1・エラー 2 以上）。
+  local rc=0
+  cmp -s -- "$1" "$2" || rc=$?
+  case "$rc" in 0) printf 'same\n';; 1) printf 'diff\n';; *) printf 'error\n';; esac
+  return 0
+}
+
 prep_ok=1
 ln -s "$WORK/loop_b" "$WORK/loop_a" || prep_ok=0
 ln -s "$WORK/loop_a" "$WORK/loop_b" || prep_ok=0
@@ -122,6 +142,23 @@ if [ "$prep_ok" = "1" ]; then
   [ -e "$WORK/loop_a" ] && prep_ok=0
   # ★ 実際に読めないこと（読めてしまったら前提不成立）
   if cat "$WORK/loop_a" > /dev/null 2>&1; then prep_ok=0; fi
+  # ★ 実際の stat(2) が失敗し、lstat(2) は成功すること ＝ ELOOP の状態。
+  #   stat コマンドは既定で lstat、-L で stat。メッセージの文言には依存しない。
+  # ★ 道具の不在は【前提不成立】として揃えて扱う（readlink 側と扱いを変えない）。
+  for tool in stat readlink cmp; do
+    if ! command -v "$tool" > /dev/null 2>&1; then
+      echo "CHECK FAIL: $tool コマンドが無く ELOOP の前提を確かめられない"; prep_ok=0
+    fi
+  done
+  if [ "$prep_ok" = "1" ]; then
+    stat -- "$WORK/loop_a" > /dev/null 2>&1 || prep_ok=0        # lstat は成功
+    if stat -L -- "$WORK/loop_a" > /dev/null 2>&1; then prep_ok=0; fi  # stat は失敗
+  fi
+  # ★ 両リンクの行先を取得（成功そのものを見る）。後で前後一致を見る。
+  if link_a0=$(readlink -- "$WORK/loop_a"); then :; else prep_ok=0; link_a0=""; fi
+  if link_b0=$(readlink -- "$WORK/loop_b"); then :; else prep_ok=0; link_b0=""; fi
+  [ "$link_a0" = "$WORK/loop_b" ] || prep_ok=0
+  [ "$link_b0" = "$WORK/loop_a" ] || prep_ok=0
 fi
 
 # ★ 旧出力の保持を【意味のある形】で見る:
@@ -130,9 +167,14 @@ fi
 #   ★ 基準の中身は【製品が絶対に出さない文字列】にする。製品自身の出力を基準にすると、
 #     「書かなかった」と「同じ内容で上書きした」を区別できない（同じ引数なら出力は同一）。
 #   ★ --out は製品が読まないので、正しい soup である必要はない。
-printf 'SENTINEL-OLD-DO-NOT-OVERWRITE\n' > "$WORK/keepme.soup" || prep_ok=0
+KEEP_BODY='SENTINEL-OLD-DO-NOT-OVERWRITE'
+printf '%s\n' "$KEEP_BODY" > "$WORK/keepme.soup"   || prep_ok=0
+printf '%s\n' "$KEEP_BODY" > "$WORK/keepme.expect" || prep_ok=0
 [ -f "$WORK/keepme.soup" ] || prep_ok=0
-old_keep=$(cat "$WORK/keepme.soup" 2>/dev/null; echo X)
+# ★ 取得の【成否】と【全文一致】を別々に検査する。全文一致は末尾改行まで含めて見る。
+slurp "$WORK/keepme.soup"
+[ "$slurp_ok" = "1" ] || prep_ok=0
+[ "$(same_file "$WORK/keepme.soup" "$WORK/keepme.expect")" = "same" ] || prep_ok=0
 
 if [ "$prep_ok" != "1" ]; then
   failures=$(( failures + 1 )); echo "CHECK FAIL: ELOOP の前提を用意できない（前提不成立）"
@@ -155,15 +197,26 @@ else
   #   通常は 0 になる。find 自体が壊れていれば tmp_left の空を信用できない、という意味。
   tmp_left=$(find "$WORK" -maxdepth 1 -name '.ember-bool.tmp.*' -print 2>/dev/null)
   find_rc=$?
-  now_keep=$(cat "$WORK/keepme.soup" 2>/dev/null; echo X)
-  if [ "$old_keep" = "$now_keep" ] \
+  # ★ 取得の成否と全文一致を別々に見る（読めなくなっていたら、それも変更である）
+  slurp "$WORK/keepme.soup"
+  keep_ok="$slurp_ok"
+  keep_state=$(same_file "$WORK/keepme.soup" "$WORK/keepme.expect")
+  # ★ リンクの行先も前後で一致していること（リンクのままかどうかだけでは足りない）。
+  #   ★ ra_ok / rb_ok は【失敗の理由を出すため】で、検出器は行先の前後一致の方である
+  #     （readlink が失敗すれば link_a1 が空になり、前後一致が必ず偽になる）。
+  if link_a1=$(readlink -- "$WORK/loop_a"); then ra_ok=1; else ra_ok=0; link_a1=""; fi
+  if link_b1=$(readlink -- "$WORK/loop_b"); then rb_ok=1; else rb_ok=0; link_b1=""; fi
+  if [ "$keep_ok" = "1" ] && [ "$keep_state" = "same" ] \
+     && [ "$ra_ok" = "1" ] && [ "$rb_ok" = "1" ] \
+     && [ "$link_a1" = "$link_a0" ] && [ "$link_b1" = "$link_b0" ] \
      && [ ! -f "$WORK/loop_a" ] && [ -L "$WORK/loop_a" ] \
      && [ ! -f "$WORK/loop_b" ] && [ -L "$WORK/loop_b" ] \
      && [ "$find_rc" = "0" ] && [ -z "$tmp_left" ]; then
     bump "cli_probe_failed_before_save"
   else
     failures=$(( failures + 1 ))
-    echo "CHECK FAIL: 照会失敗なのに旧出力・リンク・一時ファイルのいずれかが変わった"
+    echo "CHECK FAIL: 照会失敗なのに旧出力・リンク・一時ファイルのいずれかが変わった（"\
+"keep_ok=$keep_ok keep_state=$keep_state ra_ok=$ra_ok rb_ok=$rb_ok）"
   fi
 fi
 
@@ -193,16 +246,22 @@ check "A ∪ A は拒否しない" "$rc" "0" && bump "cli_same_input_allowed"
 # ---- 保存の失敗: rename が失敗する形（★ 故障注入の旗を使わない）-----------------
 #   --out に「既存の空でないディレクトリー」を与えると、一時ファイルは作れて
 #   rename が EISDIR / ENOTEMPTY で失敗する。★ 旧出力は無傷。
-mkdir -p "$WORK/asdir" && printf 'keep-body\n' > "$WORK/asdir/keep"
+KEEP2_BODY='keep-body'
+mkdir -p "$WORK/asdir" && printf '%s\n' "$KEEP2_BODY" > "$WORK/asdir/keep"
+printf '%s\n' "$KEEP2_BODY" > "$WORK/asdir-keep.expect"
 rc=$(run --op unite --a "$A" --b "$B" --out "$WORK/asdir")
 if check "rename 失敗の終了値" "$rc" "12"; then
   # ★ 段が rename（=4）であること。一時作成の失敗（=0）で代替合格しない。
   #   ★ 4 は src/ember_tool/soup_io.hpp の enum SaveStage の並び
   #     （create_temp=0, write=1, fsync_file=2, close_file=3, rename=4, fsync_dir=5）による。
   #   ★ 旧内容は全文で一致していること。
-  keep_now=$(cat "$WORK/asdir/keep" 2>/dev/null; echo X)
+  # ★ 取得の【成否】と【全文一致】を別々に。$(cat …; echo X) は読取り失敗を隠し、
+  #   $(cat …) だけでは末尾改行の違いを見落とす。
+  slurp "$WORK/asdir/keep"
+  keep2_ok="$slurp_ok"
+  keep2_state=$(same_file "$WORK/asdir/keep" "$WORK/asdir-keep.expect")
   if grep -q 'not_published' "$WORK/stderr.txt" && grep -q 'stage=4' "$WORK/stderr.txt" \
-     && [ "$keep_now" = "$(printf 'keep-body\nX')" ]; then
+     && [ "$keep2_ok" = "1" ] && [ "$keep2_state" = "same" ]; then
     bump "cli_rename_failure_not_published"
   else
     failures=$(( failures + 1 ))

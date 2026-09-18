@@ -18,8 +18,13 @@
 //     TN5 の (1)(2)(3)（(2) の rename 失敗は E2E とも二重に持つ）、
 //     TN11（範囲外・s<1）、十進字句と埋込み NUL、明示指定の値域・有限性・量子化結果・FP 環境。
 // ★ 未検証（この実行主体）: TN3 / TN5 の (4)(5) / TN13 / R5 / R7 は run_tool_cli.sh 側。
-// ★ 【両方が空の入力を compute へ通す対照は無い】（TP6 は量子化側だけ）。
-// ★ 終了値 5 / 7 / 8 / 9 / 10 に到達する試験は無い（踏むのは 6 と 11 だけ）。
+// ★ 終了値は【3 つの層】を分けて数える（混ぜると「検査した」の意味が変わる）:
+//   (a) 写像単体（exit_of_result に Fallible<T, BooleanError> を渡す）: 5 capacity / 6 budget。
+//       ★ BooleanError を直に受ける exit_of() の方は【呼出し 0 件】で、検査コードも無い。
+//   (b) compute の戻り値: 0 ok / 11 alloc を検査。
+//   (c) CLI プロセスの終了値（run_tool_cli.sh）: 0 / 1 / 2 / 3 / 4 / 12 を検査。
+//   ★ 7 arrangement / 8 classification / 9 scan_mismatch / 10 internal_contract は
+//     【どの層にも検査コードが無い】。「未実行」ではなく「検査コードなし」である。
 // ★ 実装だけで、発火させる試験が【無い】もの:
 //   - R3 の入口の例外捕捉（main の try/catch）。
 //   - CLI の引数解析・パスの照合・報告の組み立ての大半（E2E 側が終了値でだけ見る）。
@@ -72,6 +77,10 @@ bool check_at(bool cond, const char* file, int line, const char* expr) {
 #define CHECK(cond) check_at((cond), __FILE__, __LINE__, #cond)
 
 using namespace ember_tool;
+
+// ★ 保存形式の見出し行（★ 長さを手で書かないための唯一の出どころ）
+const char* const kMagicLine = "ember-soup 3\n";
+
 
 // ★ 原型（arena.hpp の detail と同じ作り方。内部名前空間には依存しない）
 Fallible<SupportPlane, PlaneEntryError> detail_proto() {
@@ -309,7 +318,8 @@ void t_end_to_end() {
   all = CHECK(compute(qa, qb, ember::BoolOp::unite, false, tr, &arena, &f, &ro, false) == Exit::ok) && all;
   all = CHECK(ro.counts.poly_count == 24) && all;
   all = CHECK(!ro.exact_text.empty()) && all;
-  all = CHECK(ro.exact_text.compare(0, 13, "ember-soup 3\n") == 0) && all;
+  // ★ 長さは期待文字列から導出する（数を手で書かない）
+  all = CHECK(ro.exact_text.compare(0, std::strlen(kMagicLine), kMagicLine) == 0) && all;
   all = CHECK(ro.exact_text.find("\nmeshes 12 12\n") != std::string::npos) && all;  // ★ A と B の切れ目
   if (all) bump("tool_e2e_union");
 
@@ -597,6 +607,69 @@ bool run_identity(const std::vector<RawTri>& ra, const std::vector<RawTri>& rb,
 }
 
 }  // namespace reg
+
+// ---- TP6: ★ 両方が空の入力を、変換導出から読戻しまで【通しで】接続する ------------
+//
+// ★ 量子化の分岐だけを見ても TP6 にはならない。空入力は
+//   「成功の空出力」（src/ember/boolean.hpp の boolean_execute: total == 0 で success(0)）
+//   なので、正常終了・両件数 0・【変換情報を含む空の保存本文】まで見る。
+void t_empty_both_inputs() {
+  bool all = true;
+  const std::vector<RawTri> ra, rb;        // ★ 両方とも空
+
+  // 1. 変換の導出（参照頂点 0 個の経路）
+  Transform tr;
+  all = CHECK(derive_transform(ra, rb, &tr) == QuantizeError::ok) && all;
+  all = CHECK(tr.scale == 1) && all;
+  all = CHECK(tr.origin[0] == 0.0 && tr.origin[1] == 0.0 && tr.origin[2] == 0.0) && all;
+
+  // 2. 量子化（空のまま通る）
+  std::vector<ember::TriangleInput> qa, qb;
+  int bad = -1;
+  all = CHECK(quantize_mesh(tr, ra, &qa, &bad) == QuantizeError::ok) && all;
+  all = CHECK(quantize_mesh(tr, rb, &qb, &bad) == QuantizeError::ok) && all;
+  all = CHECK(qa.empty() && qb.empty()) && all;
+
+  // 3. compute（★ 失敗ではなく【成功の空出力】であること）
+  ArenaLimits lim;
+  lim.max_faces = 32;
+  BooleanArena arena;
+  ArenaError ae = ArenaError::bad_limits;
+  all = CHECK(BooleanArena::create(lim, &arena, &ae)) && all;
+  Failure f;
+  RunOutput ro;
+  const Exit e = compute(qa, qb, ember::BoolOp::unite, false, tr, &arena, &f, &ro, false);
+  all = CHECK(e == Exit::ok) && all;
+  all = CHECK(f.code == Exit::ok) && all;
+  all = CHECK(ro.counts.poly_count == 0 && ro.counts.bound_count == 0) && all;
+  // ★ --dry-run ではないので、本文は【空ではなく】「空の soup」が組まれていること
+  all = CHECK(!ro.exact_text.empty()) && all;
+  if (!all) return;
+
+  // 4. 保存 → 読戻し（★ 空出力でも保存経路が通ること）
+  std::string text;
+  all = CHECK(save_round_trip(ro.exact_text, &text)) && all;
+
+  // 5. 本文の形（★ 変換情報が入っていること。件数だけの確認にしない）
+  all = CHECK(text.compare(0, std::strlen(kMagicLine), kMagicLine) == 0) && all;
+  all = CHECK(text.find("\nmeshes 0 0\n") != std::string::npos) && all;
+  all = CHECK(text.find("\nsupports 0\n") != std::string::npos) && all;
+  all = CHECK(text.find("\nedges 0\n") != std::string::npos) && all;
+  all = CHECK(text.find("\npolygons 0\n") != std::string::npos) && all;
+  all = CHECK(text.find(" rounding half_even\n") != std::string::npos) && all;
+
+  // 6. 別実装の読み手で読み戻す（★ 変換情報が往復すること）
+  const tool_judge::Soup soup = tool_judge::read_soup(text);
+  all = CHECK(soup.ok) && all;
+  if (soup.ok) {
+    all = CHECK(soup.scale == tr.scale) && all;
+    for (int c = 0; c < 3; ++c) all = CHECK(soup.origin[c] == tr.origin[c]) && all;
+    all = CHECK(soup.faces_a == 0 && soup.faces_b == 0) && all;
+    all = CHECK(soup.supports.empty() && soup.edges.empty()) && all;
+    all = CHECK(soup.polys.empty()) && all;
+  }
+  if (all) bump("tool_empty_both_inputs");
+}
 
 // ---- TP1: 3 演算を、保存済みファイルと期待有理面領域で照合する -------------------
 void t_regions_three_ops() {
@@ -995,9 +1068,20 @@ void t_reader_rejects() {
   // 版が違う（★ 正常な全文の【版だけ】を変える。ほかの不備で落ちたのと混ぜない）
   {
     std::string bad = good;
-    const std::size_t p = bad.find("ember-soup 3");
-    bad.replace(p, 12, "ember-soup 2");
-    all = CHECK(!tool_judge::read_soup(bad).ok) && all;
+    const std::size_t p = bad.find(kMagicLine);
+    if (!CHECK(p != std::string::npos)) return;     // ★ npos に足して巻き戻さない
+    // ★ 版の【1 文字だけ】を変える。長さも改行も動かさない。
+    const std::size_t vpos = p + std::strlen("ember-soup ");
+    all = CHECK(bad[vpos] == '3') && all;
+    bad[vpos] = '2';
+    // ★ 「その 1 文字以外は good と完全に同じ」ことを見る。
+    //   ★ 長さの比較だけでは恒真（operator[] は長さを変えない）で、検出器にならない。
+    all = CHECK(bad.compare(0, vpos, good, 0, vpos) == 0) && all;
+    all = CHECK(bad.compare(vpos + 1, std::string::npos,
+                            good, vpos + 1, std::string::npos) == 0) && all;
+    const tool_judge::Soup r = tool_judge::read_soup(bad);
+    all = CHECK(!r.ok) && all;
+    all = CHECK(r.err == "magic") && all;            // ★ 狙った理由で落ちていること
   }
   // transform の語数が足りない
   {
@@ -1243,16 +1327,43 @@ void t_failure_paths() {
     poison.bound_index = reinterpret_cast<int*>(static_cast<std::uintptr_t>(1));
     poison.bound_capacity = -1;
     poison.bound_count = -1;
+
+    // (i) ★ 較正: 【故障なし】で同じ入力を通すと、窓は【書かれない】。
+    //   これを見ないと、窓の 0 / nullptr が「失敗経路で無効化された結果」なのか
+    //   「そもそも誰も書いていない初期値」なのかを区別できない。
+    observed_output() = poison;
+    RunOutput rok;
+    const Exit eok = compute(qa, qb, ember::BoolOp::unite, false, tr, &arena, &f, &rok, false);
+    all = CHECK(eok == Exit::ok) && all;
+    all = CHECK(!rok.exact_text.empty()) && all;     // ★ 公開まで進んだ側の較正
+    {
+      // ★ 本番 (ii) と【同じ 7 欄】を見る。粒度を変えると「書かれていない」の意味が変わる。
+      const ember::OutputSoup& oc = observed_output();
+      all = CHECK(oc.polys == poison.polys) && all;
+      all = CHECK(oc.bound_kind == poison.bound_kind) && all;
+      all = CHECK(oc.bound_index == poison.bound_index) && all;
+      all = CHECK(oc.poly_capacity == -1 && oc.bound_capacity == -1) && all;
+      all = CHECK(oc.poly_count == -1 && oc.bound_count == -1) && all;
+    }
+
+    // (ii) 故障ありの本番
     observed_output() = poison;
     force_reserve_failure() = true;
     const Exit e = compute(qa, qb, ember::BoolOp::unite, false, tr, &arena, &f, &ro, false);
     force_reserve_failure() = false;
     all = CHECK(e == Exit::alloc) && all;
     all = CHECK(f.code == Exit::alloc) && all;
-    all = CHECK(ro.exact_text.empty()) && all;   // ★ 公開へ進んでいない
+    // ★ 本文が組まれていない。★ ただし compute は冒頭で両方 clear するので、
+    //   【これ単独は「公開・保存へ進んでいない」証拠にはならない】。
+    //   非進入の証拠は下の観測窓（無効化された借用出力が記録されていること）の方である。
+    all = CHECK(ro.exact_text.empty()) && all;
     all = CHECK(ro.obj_text.empty()) && all;
     // ★ 製品の失敗分岐が【実際に扱った借用出力】を見る。
     //   ★ これが無いと、製品側の invalidate を消しても試験が通ってしまう。
+    //   ★ (i) の較正と合わせて「窓が書かれた ＝ 失敗分岐に入り、そこで止まった」と読むが、
+    //     これは【observed_output() への書込みが src/ember_tool/run.hpp の
+    //     確保失敗分岐 1 か所しかない】ことに依存する。書込み箇所が増えたら、この読みは崩れる。
+    //     ★ 較正しているのは成功経路 1 本だけで、計数の失敗・充填の失敗の経路は較正していない。
     const ember::OutputSoup& ov = observed_output();
     all = CHECK(ov.polys == nullptr) && all;
     all = CHECK(ov.bound_kind == nullptr && ov.bound_index == nullptr) && all;
@@ -1364,6 +1475,7 @@ const char* const required[] = {
     "tool_failure_paths",         "tool_save_failures",
     "tool_volume_calibration",    "tool_judge_split",
     "tool_reader_rejects",        "tool_regions_three_ops",
+    "tool_empty_both_inputs",
     "tool_regions_slanted",       "tool_regions_negative",
 };
 
@@ -1383,6 +1495,7 @@ int main() {
   t_range_rejects();
   t_limb_roundtrip();
   t_volume_calibration();   // ★ 較正を先に通してから判定器を使う
+  t_empty_both_inputs();
   t_regions_three_ops();
   t_regions_slanted();
   t_regions_negative();
@@ -1398,9 +1511,9 @@ int main() {
   // ★ 名簿そのものが縮んでいないこと（名簿を空にすれば無検査で緑になる）
   {
     const std::size_t required_n = sizeof(required) / sizeof(required[0]);
-    if (required_n < 32) {
+    if (required_n < 33) {
       ++g_failures;
-      std::printf("ROSTER FAIL: required の件数 %zu < 32\n", required_n);
+      std::printf("ROSTER FAIL: required の件数 %zu < 33\n", required_n);
     }
   }
   for (const char* name : required)
