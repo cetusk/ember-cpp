@@ -112,18 +112,19 @@ check "退化" "$rc" "3" && bump "cli_reject_degenerate"
 #   ★ chmod に頼らないので root でも同じ結果になる。
 #   ★ 前提の判定は【言語に依存させない】。strerror(ELOOP) は "Too many levels of symbolic links" で
 #     部分文字列 "loop" を含まないので、メッセージ照合は使わない。
-#   ★ 輪のリンクは -L が真・-e が偽になる（-e はリンクを辿って ELOOP で失敗する）。
+#   ★ 輪のリンクは -L が真・-e が偽になる（-e はリンクを【辿る】側なので失敗する）。
+#     ★ ここで errno の値は観測していない。errno == ELOOP であることの根拠は
+#       「輪を自分で構成した」という【構成の側】にある。
 # ★ 読み取りの【成否】と【本文】を分けて取る。
 #   $(cat f; echo X) は cat の終了値を echo の終了値で上書きするので、
 #   読取り失敗を隠し、両方が失敗したときに「一致した」ことになってしまう。
 #   ★ 代入の終了値はコマンド置換の終了値なので、if で直接見られる。
-slurp_ok=0
-slurp_body=""
-slurp() {           # $1: パス。★ 成否だけを見る道具。
-  #   ★ $(…) は末尾改行を【全部】落とすので、slurp_body を全文一致の判定に使わない。
-  #     「keep-body」「keep-body\n」「keep-body\n\n」が同値になってしまう。
-  #   ★ 全文一致は下の same_file（cmp）で見る。
-  if slurp_body=$(cat -- "$1"); then slurp_ok=1; else slurp_ok=0; slurp_body=""; fi
+read_ok=0
+can_read() {        # $1: パス。★ 【読めたかどうかだけ】を read_ok に入れる道具。
+  #   ★ 本文は返さない。$(…) は末尾改行を全部落とすので、全文一致の材料にできない
+  #     （「keep-body」「keep-body\n」「keep-body\n\n」が同値になってしまう）。
+  #   ★ 全文一致は下の same_file（cmp）が受け持つ。役割を混ぜない。
+  if cat -- "$1" > /dev/null; then read_ok=1; else read_ok=0; fi
 }
 same_file() {       # $1 $2: 2 つのパス。出力: same / diff / error
   #   ★ 「違う」と「比べられなかった」を分ける（cmp は差異 1・エラー 2 以上）。
@@ -142,8 +143,13 @@ if [ "$prep_ok" = "1" ]; then
   [ -e "$WORK/loop_a" ] && prep_ok=0
   # ★ 実際に読めないこと（読めてしまったら前提不成立）
   if cat "$WORK/loop_a" > /dev/null 2>&1; then prep_ok=0; fi
-  # ★ 実際の stat(2) が失敗し、lstat(2) は成功すること ＝ ELOOP の状態。
-  #   stat コマンドは既定で lstat、-L で stat。メッセージの文言には依存しない。
+  # ★ lstat(2) は成功し、stat(2)（-L）は失敗すること。
+  #   ★ これは【errno == ELOOP の直接の観測ではない】。
+  #     stat -L の失敗は errno を返さないので、ここで言えるのは
+  #     「リンクを辿る側だけが失敗する状態になっている」までである。
+  #     ELOOP であることの根拠は、輪を自分で作ったという【構成の側】にある（静的な根拠）。
+  #   ★ 製品が ELOOP を ENOENT と取り違えていないことは、
+  #     診断 path_probe_failed（dangling ではない）で別に見る。
   # ★ 道具の不在は【前提不成立】として揃えて扱う（readlink 側と扱いを変えない）。
   for tool in stat readlink cmp; do
     if ! command -v "$tool" > /dev/null 2>&1; then
@@ -154,11 +160,15 @@ if [ "$prep_ok" = "1" ]; then
     stat -- "$WORK/loop_a" > /dev/null 2>&1 || prep_ok=0        # lstat は成功
     if stat -L -- "$WORK/loop_a" > /dev/null 2>&1; then prep_ok=0; fi  # stat は失敗
   fi
-  # ★ 両リンクの行先を取得（成功そのものを見る）。後で前後一致を見る。
-  if link_a0=$(readlink -- "$WORK/loop_a"); then :; else prep_ok=0; link_a0=""; fi
-  if link_b0=$(readlink -- "$WORK/loop_b"); then :; else prep_ok=0; link_b0=""; fi
-  [ "$link_a0" = "$WORK/loop_b" ] || prep_ok=0
-  [ "$link_b0" = "$WORK/loop_a" ] || prep_ok=0
+  # ★ 両リンクの行先を【生の出力のままファイルへ】取る。
+  #   ★ $(readlink …) は末尾改行を落とすので、比較の材料に使わない（cmp で全文比較する）。
+  #   ★ 取得の成否と、行先の内容の一致は【別々に】見る。
+  readlink -- "$WORK/loop_a" > "$WORK/link_a0" || prep_ok=0
+  readlink -- "$WORK/loop_b" > "$WORK/link_b0" || prep_ok=0
+  printf '%s\n' "$WORK/loop_b" > "$WORK/link_a.expect" || prep_ok=0
+  printf '%s\n' "$WORK/loop_a" > "$WORK/link_b.expect" || prep_ok=0
+  [ "$(same_file "$WORK/link_a0" "$WORK/link_a.expect")" = "same" ] || prep_ok=0
+  [ "$(same_file "$WORK/link_b0" "$WORK/link_b.expect")" = "same" ] || prep_ok=0
 fi
 
 # ★ 旧出力の保持を【意味のある形】で見る:
@@ -172,8 +182,8 @@ printf '%s\n' "$KEEP_BODY" > "$WORK/keepme.soup"   || prep_ok=0
 printf '%s\n' "$KEEP_BODY" > "$WORK/keepme.expect" || prep_ok=0
 [ -f "$WORK/keepme.soup" ] || prep_ok=0
 # ★ 取得の【成否】と【全文一致】を別々に検査する。全文一致は末尾改行まで含めて見る。
-slurp "$WORK/keepme.soup"
-[ "$slurp_ok" = "1" ] || prep_ok=0
+can_read "$WORK/keepme.soup"
+[ "$read_ok" = "1" ] || prep_ok=0
 [ "$(same_file "$WORK/keepme.soup" "$WORK/keepme.expect")" = "same" ] || prep_ok=0
 
 if [ "$prep_ok" != "1" ]; then
@@ -198,17 +208,20 @@ else
   tmp_left=$(find "$WORK" -maxdepth 1 -name '.ember-bool.tmp.*' -print 2>/dev/null)
   find_rc=$?
   # ★ 取得の成否と全文一致を別々に見る（読めなくなっていたら、それも変更である）
-  slurp "$WORK/keepme.soup"
-  keep_ok="$slurp_ok"
+  can_read "$WORK/keepme.soup"
+  keep_ok="$read_ok"
   keep_state=$(same_file "$WORK/keepme.soup" "$WORK/keepme.expect")
   # ★ リンクの行先も前後で一致していること（リンクのままかどうかだけでは足りない）。
-  #   ★ ra_ok / rb_ok は【失敗の理由を出すため】で、検出器は行先の前後一致の方である
-  #     （readlink が失敗すれば link_a1 が空になり、前後一致が必ず偽になる）。
-  if link_a1=$(readlink -- "$WORK/loop_a"); then ra_ok=1; else ra_ok=0; link_a1=""; fi
-  if link_b1=$(readlink -- "$WORK/loop_b"); then rb_ok=1; else rb_ok=0; link_b1=""; fi
+  #   ★ 取得の成否（ra_ok / rb_ok）と、前後の全文一致（link_a_state / link_b_state）を分ける。
+  #   ★ 生の出力をファイルへ取り、cmp で比べる（末尾改行まで含める）。
+  ra_ok=1; rb_ok=1
+  readlink -- "$WORK/loop_a" > "$WORK/link_a1" || ra_ok=0
+  readlink -- "$WORK/loop_b" > "$WORK/link_b1" || rb_ok=0
+  link_a_state=$(same_file "$WORK/link_a1" "$WORK/link_a0")
+  link_b_state=$(same_file "$WORK/link_b1" "$WORK/link_b0")
   if [ "$keep_ok" = "1" ] && [ "$keep_state" = "same" ] \
      && [ "$ra_ok" = "1" ] && [ "$rb_ok" = "1" ] \
-     && [ "$link_a1" = "$link_a0" ] && [ "$link_b1" = "$link_b0" ] \
+     && [ "$link_a_state" = "same" ] && [ "$link_b_state" = "same" ] \
      && [ ! -f "$WORK/loop_a" ] && [ -L "$WORK/loop_a" ] \
      && [ ! -f "$WORK/loop_b" ] && [ -L "$WORK/loop_b" ] \
      && [ "$find_rc" = "0" ] && [ -z "$tmp_left" ]; then
@@ -216,7 +229,8 @@ else
   else
     failures=$(( failures + 1 ))
     echo "CHECK FAIL: 照会失敗なのに旧出力・リンク・一時ファイルのいずれかが変わった（"\
-"keep_ok=$keep_ok keep_state=$keep_state ra_ok=$ra_ok rb_ok=$rb_ok）"
+"keep_ok=$keep_ok keep_state=$keep_state ra_ok=$ra_ok rb_ok=$rb_ok "\
+"link_a=$link_a_state link_b=$link_b_state）"
   fi
 fi
 
@@ -257,8 +271,8 @@ if check "rename 失敗の終了値" "$rc" "12"; then
   #   ★ 旧内容は全文で一致していること。
   # ★ 取得の【成否】と【全文一致】を別々に。$(cat …; echo X) は読取り失敗を隠し、
   #   $(cat …) だけでは末尾改行の違いを見落とす。
-  slurp "$WORK/asdir/keep"
-  keep2_ok="$slurp_ok"
+  can_read "$WORK/asdir/keep"
+  keep2_ok="$read_ok"
   keep2_state=$(same_file "$WORK/asdir/keep" "$WORK/asdir-keep.expect")
   if grep -q 'not_published' "$WORK/stderr.txt" && grep -q 'stage=4' "$WORK/stderr.txt" \
      && [ "$keep2_ok" = "1" ] && [ "$keep2_state" = "same" ]; then
