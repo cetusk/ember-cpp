@@ -228,25 +228,10 @@ inline void cell_failure_reset(CellFailure* f) {
   f->has_vertex = false; f->vertex = VertexEnumError::too_few_bounds;
 }
 
-// ★ `CellError` を既存の `BooleanError` へ写す対応表（★ 保存書式・終了値を変えないため）
-inline BooleanError boolean_error_of_cell(CellError e) {
-  switch (e) {
-    case CellError::invalid_input: return BooleanError::invalid_input;
-    case CellError::build_failed: return BooleanError::invalid_input;
-    case CellError::insufficient_capacity: return BooleanError::insufficient_capacity;
-    case CellError::limit_depth:
-    case CellError::limit_cells:
-    case CellError::limit_fragments:
-    case CellError::limit_bounds:
-    case CellError::limit_planes: return BooleanError::insufficient_capacity;
-    case CellError::split_failed: return BooleanError::arrangement_failed;
-    case CellError::reference_failed: return BooleanError::exhausted_leaf;
-    case CellError::leaf_failed: return BooleanError::classification_failed;
-    case CellError::vertex_failed: return BooleanError::arrangement_failed;
-  }
-  return BooleanError::invalid_input;
-}
-
+// ★ `CellError` → 終了値の写しは **1 つだけ**にする（`ember_tool/status.hpp` の
+//   `exit_of_cell`）。★ 版 2 で `BooleanError` へ写す別の表も作ったが、
+//   **どこからも呼ばれず、`exit_of_cell` と食い違い得た**ので取り下げた。
+//   ★ 写像表を 2 つ持たない（CLI と試験が同じ写像を使う、という既存の方針）。
 
 // ---- 分割の選択（§2.3 / §2.3b）------------------------------------------------
 //
@@ -564,6 +549,12 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
     return F::failure(CellError::invalid_input);
   out->poly_count = 0;
   out->bound_count = 0;
+  // ★★ 葉を呼ぶとき work の 3 項目を差し替えるので、**入口で退避して必ず戻す**。
+  //   ★ 戻さないと、次にこの work で boolean_build を呼んだとき
+  //     `face_bound_begin` が葉用の短い配列（L+1）のままになり、F+1 要素を書いて壊す。
+  int* const saved_fbb = work->face_bound_begin;
+  CutPlaneRef* const saved_fer = work->face_edge_ref;
+  const int saved_bcap = work->bound_capacity;
 
   // --- [1] 大域の準備（第 1 段と同じ boolean_build を使う）---
   Box root_box;
@@ -786,6 +777,10 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
       Fallible<int, BooleanError> r =
           cell_execute(ctx, a.count, static_cast<long long>(total), op, pass, budget, pools, work,
                        out, bdiag, &bf);
+      // ★ 成否によらず、差し替えた 3 項目を元へ戻す
+      work->face_bound_begin = saved_fbb;
+      work->face_edge_ref = saved_fer;
+      work->bound_capacity = saved_bcap;
       if (!r.ok()) {
         if (fail != nullptr) {
           fail->has_cell = true; fail->depth = frame.depth; fail->fragments = fcount;

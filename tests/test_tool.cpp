@@ -1087,7 +1087,7 @@ void t_cells_regions() {
   box_tris(0, 0, 0, 2, 2, 2, &ra);
   box_tris(4, 4, 4, 6, 6, 6, &rb);
 
-  // (1) 和: 2 箱の 12 面すべて。★ 葉を 6 面片に絞るので、24 面片の根は必ず分割される。
+  // (1) 和: 2 箱の 12 面すべて。★ 葉を 12 面片に絞るので、24 面片の根は必ず分割される。
   {
     tool_judge::Soup soup;
     RunOutput ro;
@@ -1109,6 +1109,10 @@ void t_cells_regions() {
     all = CHECK(ro.cells.depth_seen >= 1) && all;
     // ★ 分離戦略（論文の候補）が発火したこと。★ フォールバックだけなら別の道を通っている
     all = CHECK(ro.cells.split_separating >= 1) && all;
+    // ★ この配置は【面片を 1 枚も切らない】。切れば累積の面片・境界が増える。
+    //   ★ 将来ここで切断が起きるようになったら、この検査が教える。
+    all = CHECK(ro.cells.fragments_made == 24 + 24) && all;   // 根 24 ＋ 子 12+12
+    all = CHECK(ro.cells.bounds_made == 3 * 48) && all;       // ★ 境界は 3 本のまま
   }
   // (2) 積: 互いに素なので空。★ 分割しても空のままであること。
   {
@@ -1117,6 +1121,7 @@ void t_cells_regions() {
     if (!CHECK(reg::run_identity_cells(ra, rb, ember::BoolOp::intersect, 12, 4, &soup, &ro)))
       return;
     all = CHECK(soup.polys.empty()) && all;
+    all = CHECK(ro.used_cells && ro.cells.splits >= 1) && all;   // ★ 番人
     const std::vector<tool_regions::Region> none;
     all = CHECK(tool_regions::judge_regions(soup, none).ok) && all;
   }
@@ -1132,8 +1137,107 @@ void t_cells_regions() {
     if (!rr.ok) std::printf("cells(subtract): %s\n", rr.err.c_str());
     all = CHECK(rr.ok) && all;
     all = CHECK(rr.checked >= 12) && all;
+    all = CHECK(ro.used_cells && ro.cells.splits >= 1) && all;   // ★ 番人
   }
   if (all) bump("tool_cells_regions");
+}
+
+// ---- ⑤ 資源上限の負の対照（★ `whole_execute` を直接呼ぶ）-----------------------
+//
+// ★★ 上限は「演算の前」に効かなければ意味がない。★ それぞれ【別の理由】で落ちること、
+//   および **診断ポインタが無くても累積上限が効くこと**（R5 の検出器）を見る。
+void t_cells_limits() {
+  bool all = true;
+  std::vector<RawTri> ra, rb;
+  box_tris(0, 0, 0, 2, 2, 2, &ra);
+  box_tris(4, 4, 4, 6, 6, 6, &rb);
+  const Transform tr = reg::identity();
+  std::vector<ember::TriangleInput> qa, qb;
+  int bad = -1;
+  all = CHECK(quantize_mesh(tr, ra, &qa, &bad) == QuantizeError::ok) && all;
+  all = CHECK(quantize_mesh(tr, rb, &qb, &bad) == QuantizeError::ok) && all;
+  ember::MeshInput A, B;
+  A.tris = qa.data(); A.count = static_cast<int>(qa.size());
+  B.tris = qb.data(); B.count = static_cast<int>(qb.size());
+
+  ArenaLimits lim;
+  lim.max_faces = 32;
+  lim.max_depth = 4;
+  lim.max_cells = 32;
+  lim.max_leaf_fragments = 12;
+  lim.max_fragments_total = 4096;
+  lim.max_bounds_total = 16384;
+  BooleanArena arena;
+  ArenaError ae = ArenaError::bad_limits;
+  if (!CHECK(BooleanArena::create(lim, &arena, &ae))) return;
+
+  // ★ 器は大きいまま、上限だけを絞って呼ぶ（★ 器の不足と上限の発火を分ける）
+  const auto call = [&](const ember::CellLimits& cl, bool with_diag,
+                        ember::CellFailure* cf) {
+    ember::PlanePools pools;
+    ember::BooleanWork work;
+    ember::OutputSoup out;
+    ember::CellWork cw;
+    arena.bind(&pools, &work, &out);
+    arena.bind_cells(&cw);
+    ember::BooleanDiagnostics bd;
+    ember::CellDiagnostics cd;
+    ember::cell_failure_reset(cf);
+    return ember::whole_execute(A, B, ember::BoolOp::unite, ember::BooleanPass::count, cl,
+                                budget_fixed_v1(), &pools, &work, &cw, &out, &bd,
+                                with_diag ? &cd : nullptr, cf);
+  };
+  ember::CellLimits base = arena.cell_limits();
+
+  // (a) 正の基準: この上限なら通る
+  {
+    ember::CellFailure cf;
+    all = CHECK(call(base, true, &cf).ok()) && all;
+  }
+  // (b) 葉の上限（★ 深さ 0 で分割できないので、根がそのまま葉になる）
+  {
+    ember::CellLimits cl = base;
+    cl.max_depth = 0;
+    cl.max_leaf_fragments = 6;
+    ember::CellFailure cf;
+    const auto r = call(cl, true, &cf);
+    all = CHECK(r.has_error(ember::CellError::limit_fragments)) && all;
+    all = CHECK(cf.has_cell && cf.fragments == 24 && cf.depth == 0) && all;
+  }
+  // (c) セル数の上限（★ 分割しようとした時点で落ちる）
+  {
+    ember::CellLimits cl = base;
+    cl.max_cells = 1;
+    ember::CellFailure cf;
+    all = CHECK(call(cl, true, &cf).has_error(ember::CellError::limit_cells)) && all;
+  }
+  // (d) 累積の面片数（★ 根 24 ＋ 子 24 = 48 なので 30 では足りない）
+  {
+    ember::CellLimits cl = base;
+    cl.max_fragments_total = 30;
+    ember::CellFailure cf;
+    all = CHECK(call(cl, true, &cf).has_error(ember::CellError::limit_fragments)) && all;
+    // ★★ R5 の検出器: 診断ポインタが無くても【同じ上限】が効くこと
+    ember::CellFailure cf2;
+    all = CHECK(call(cl, false, &cf2).has_error(ember::CellError::limit_fragments)) && all;
+  }
+  // (e) 累積の境界数
+  {
+    ember::CellLimits cl = base;
+    cl.max_bounds_total = 100;   // ★ 根だけで 72、子で +72
+    ember::CellFailure cf;
+    all = CHECK(call(cl, true, &cf).has_error(ember::CellError::limit_bounds)) && all;
+    ember::CellFailure cf2;
+    all = CHECK(call(cl, false, &cf2).has_error(ember::CellError::limit_bounds)) && all;
+  }
+  // (f) 契約違反（★ 上限そのものが不正）
+  {
+    ember::CellLimits cl = base;
+    cl.max_leaf_fragments = 0;
+    ember::CellFailure cf;
+    all = CHECK(call(cl, true, &cf).has_error(ember::CellError::invalid_input)) && all;
+  }
+  if (all) bump("tool_cells_limits");
 }
 
 // ---- TP3: 斜面の有理切断を、期待有理面領域で照合する ---------------------------
@@ -1973,6 +2077,7 @@ const char* const required[] = {
     "tool_arena_invalidate",      "tool_arena_general_sizes",
     "tool_arena_general_bind",    "tool_arena_output_limit",
     "tool_arena_general_cell",   "tool_cells_regions",
+    "tool_cells_limits",
     "tool_e2e_union",
     "tool_deterministic",         "tool_e2e_empty_is_success",
     "tool_e2e_subtract",          "tool_dry_run_writes_nothing",
@@ -2009,6 +2114,7 @@ int main() {
   t_empty_both_inputs();
   t_regions_three_ops();
   t_cells_regions();      // ★ ⑦ セル木の通し検証
+  t_cells_limits();       // ★ ⑤ 資源上限の負の対照
   t_regions_slanted();
   t_regions_negative();
   t_judge_union();
@@ -2023,9 +2129,9 @@ int main() {
   // ★ 名簿そのものが縮んでいないこと（名簿を空にすれば無検査で緑になる）
   {
     const std::size_t required_n = sizeof(required) / sizeof(required[0]);
-    if (required_n < 38) {
+    if (required_n < 39) {
       ++g_failures;
-      std::printf("ROSTER FAIL: required の件数 %zu < 38\n", required_n);
+      std::printf("ROSTER FAIL: required の件数 %zu < 39\n", required_n);
     }
   }
   for (const char* name : required)
