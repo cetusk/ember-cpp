@@ -12,6 +12,7 @@
 #include "ember_tool/core_types.hpp"
 #include "ember/boolean.hpp"
 #include "ember/bsp.hpp"
+#include "ember/cells.hpp"
 #include "ember/generate.hpp"
 
 namespace ember_tool {
@@ -91,6 +92,41 @@ inline Exit exit_of_result(const Fallible<T, ember::BooleanError>& r) {
   if (r.has_error(ember::BooleanError::exhausted_leaf)) return Exit::budget;
   if (r.has_error(ember::BooleanError::scan_mismatch)) return Exit::scan_mismatch;
   return Exit::internal_contract;  // ★ ここに来たら列挙が増えている
+}
+
+// ★★ セル木（第 2 段）の失敗を終了値へ写す（★ 終了値の意味を増やさない）。
+//   ★ 葉の失敗は、葉が返した BooleanError の意味をそのまま使う。
+//   ★ 資源上限は capacity（5）、参照の伝播失敗は budget（6）へ写す。
+template <class T>
+inline Exit exit_of_cell(const Fallible<T, ember::CellError>& r, const ember::CellFailure& cf) {
+  if (r.ok()) return Exit::ok;
+  // ★ 葉の失敗と根の組立ての失敗は、どちらも保持した BooleanError の意味をそのまま使う。
+  if ((r.has_error(ember::CellError::leaf_failed) ||
+       r.has_error(ember::CellError::build_failed)) &&
+      cf.has_bool) {
+    switch (cf.boolean_error) {
+      case ember::BooleanError::invalid_input: return Exit::internal_contract;
+      case ember::BooleanError::insufficient_capacity: return Exit::capacity;
+      case ember::BooleanError::arrangement_failed: return Exit::arrangement;
+      case ember::BooleanError::classification_failed: return Exit::classification;
+      case ember::BooleanError::exhausted_leaf: return Exit::budget;
+      case ember::BooleanError::scan_mismatch: return Exit::scan_mismatch;
+    }
+    return Exit::internal_contract;
+  }
+  if (r.has_error(ember::CellError::invalid_input)) return Exit::internal_contract;
+  if (r.has_error(ember::CellError::build_failed)) return Exit::internal_contract;
+  if (r.has_error(ember::CellError::insufficient_capacity)) return Exit::capacity;
+  if (r.has_error(ember::CellError::limit_depth)) return Exit::capacity;
+  if (r.has_error(ember::CellError::limit_cells)) return Exit::capacity;
+  if (r.has_error(ember::CellError::limit_fragments)) return Exit::capacity;
+  if (r.has_error(ember::CellError::limit_bounds)) return Exit::capacity;
+  if (r.has_error(ember::CellError::limit_planes)) return Exit::capacity;
+  if (r.has_error(ember::CellError::split_failed)) return Exit::arrangement;
+  if (r.has_error(ember::CellError::vertex_failed)) return Exit::arrangement;
+  if (r.has_error(ember::CellError::reference_failed)) return Exit::budget;
+  if (r.has_error(ember::CellError::leaf_failed)) return Exit::classification;
+  return Exit::internal_contract;   // ★ ここに来たら列挙が増えている
 }
 
 // BooleanFailure の中身を Failure へ写す（★ 段と元の原因を落とさない）

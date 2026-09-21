@@ -271,6 +271,314 @@ void t_arena() {
   if (all) bump("tool_arena_invalidate");
 }
 
+// ---- TU5b: ★ 第 2 段 U2。一般の凸多角形（面あたり b 本）の容量導出と所有への接続 ----
+//
+// ★ 旧来の三角形専用経路（b = 3）は【同じ値】であること（互換の特殊化）。
+// ★ ここが見るのは【容量の導出が所有・bind・出力上界へ届いているか】だけである。
+//   ★★ 平面プール（sup_ / edg_）は大域の元三角形の数のままなので、
+//     **b > 3 の器で一般のセルを実際に流せる、とは言えない**。幾何は流していない。
+//   幾何そのものは `ember_a0_tests` の `a6_cell_general_leaf` が見る（役割を分ける）。
+// ★ leaf_bounds と face_bounds は恒等的に同じ値（b + (f-1)b = f·b）なので、
+//   両方を見ても独立な 2 件にはならない。
+void t_arena_general() {
+  bool all = true;
+  // (1) b = 3 は旧値と一致する（★ 旧 derive_sizes は一般版の特殊化になった）
+  DerivedSizes s3, g3;
+  all = CHECK(derive_sizes(32, &s3)) && all;
+  all = CHECK(derive_sizes_general(32, 3, &g3)) && all;
+  all = CHECK(s3.m == g3.m && s3.leaves == g3.leaves && s3.nodes == g3.nodes) && all;
+  all = CHECK(s3.arena_bounds == g3.arena_bounds && s3.leaf_bounds == g3.leaf_bounds) && all;
+  all = CHECK(s3.poly_ub == g3.poly_ub && s3.bound_ub == g3.bound_ub) && all;
+  all = CHECK(g3.face_bounds == 96 && g3.f == 32 && g3.b == 3) && all;
+
+  // (2) b = 4 の導出（★ 設計案 §2.2 の式をそのまま手計算した値）
+  //   f = 8, b = 4 → m = (8-1)*4 = 28、葉 = 1 + 28*29/2 = 407、節 = 1 + 2*406 = 813
+  //   葉境界 = 4 + 28 = 32、アリーナ境界 = 4 + 406*(28+4+4) = 4 + 406*36 = 14620
+  //   出力 <= 8*407 = 3256、境界 <= 3256*32 = 104192、面境界配列 = 8*4 = 32
+  DerivedSizes g4;
+  all = CHECK(derive_sizes_general(8, 4, &g4)) && all;
+  all = CHECK(g4.m == 28 && g4.leaves == 407 && g4.nodes == 813) && all;
+  all = CHECK(g4.leaf_bounds == 32 && g4.arena_bounds == 14620) && all;
+  all = CHECK(g4.poly_ub == 3256 && g4.bound_ub == 104192 && g4.face_bounds == 32) && all;
+
+  // (3) 入口の拒否（★ b < 3 は多角形にならない。f の範囲は従来どおり）
+  DerivedSizes bad;
+  all = CHECK(!derive_sizes_general(8, 2, &bad)) && all;
+  all = CHECK(!derive_sizes_general(0, 4, &bad)) && all;
+  all = CHECK(!derive_sizes_general(33, 4, &bad)) && all;
+  if (all) bump("tool_arena_general_sizes");
+
+  // (4) 所有・bind への接続: b = 4 の器が、面ごとの境界配列と前置和に届いていること
+  bool all2 = true;
+  ArenaLimits lim;
+  lim.max_faces = 8;
+  lim.max_bounds_per_face = 4;
+  BooleanArena a4;
+  ArenaError e = ArenaError::bad_limits;
+  all2 = CHECK(BooleanArena::create(lim, &a4, &e)) && all2;
+  all2 = CHECK(a4.sizes().b == 4 && a4.sizes().face_bounds == 32) && all2;
+  ember::PlanePools pools;
+  ember::BooleanWork w;
+  ember::OutputSoup out;
+  a4.bind(&pools, &w, &out);
+  all2 = CHECK(w.bound_capacity == 32) && all2;            // ★ f·b
+  all2 = CHECK(w.face_capacity == 8) && all2;
+  all2 = CHECK(w.leaf_capacity == 32) && all2;             // ★ b + m
+  all2 = CHECK(w.arena.bound_capacity == 14620) && all2;   // ★ b + (葉-1)(m+b+4)
+  all2 = CHECK(w.arena.max_depth == 28) && all2;           // ★ m
+  // ★ 前置和の原型が b 本間隔であること（未初期化を読ませない）
+  bool spaced = w.face_bound_begin != nullptr;
+  for (int i = 0; spaced && i <= 8; ++i) spaced = (w.face_bound_begin[i] == 4 * i);
+  all2 = CHECK(spaced) && all2;
+  // ★ 出力上界も b で決まる（reserve_output の門）
+  ember::BooleanCounts over;
+  over.poly_count = 3257;   // ★ f·葉 = 3256 を 1 つ超える
+  over.bound_count = 0;
+  all2 = CHECK(!a4.reserve_output(over, &e) && e == ArenaError::too_large) && all2;
+  ember::BooleanCounts okc;
+  okc.poly_count = 3256;
+  okc.bound_count = 104192;
+  all2 = CHECK(a4.reserve_output(okc, &e)) && all2;
+  // ★ b < 3 の器は作らせない
+  ArenaLimits lim2;
+  lim2.max_faces = 8;
+  lim2.max_bounds_per_face = 2;
+  BooleanArena a2;
+  all2 = CHECK(!BooleanArena::create(lim2, &a2, &e) && e == ArenaError::bad_limits) && all2;
+  if (all2) bump("tool_arena_general_bind");
+
+  // (5) ★ B1: 出力の器は「件数 + 1」を確保して、その大きさを int の容量として公開する。
+  //   ★ したがって件数は INT_MAX - 1 以下でなければならない。
+  //   ★★ これは【純粋な算術の門】なので、巨大な確保をせずに直接検査する。
+  //     小さい器では導出上界（poly_ub / bound_ub）の方が先に落ちるので、
+  //     `reserve_output` 越しの拒否を**この門の検出器と取り違えない**。
+  bool all3 = true;
+  {
+    const int kMax = 2147483647;
+    ember::BooleanCounts c;
+    c.poly_count = kMax; c.bound_count = 0;
+    all3 = CHECK(!output_counts_fit_capacity(c)) && all3;   // ★ +1 が int へ戻せない
+    c.poly_count = 0; c.bound_count = kMax;
+    all3 = CHECK(!output_counts_fit_capacity(c)) && all3;
+    c.poly_count = kMax - 1; c.bound_count = kMax - 1;
+    all3 = CHECK(output_counts_fit_capacity(c)) && all3;    // ★ 端点は通る
+    c.poly_count = -1; c.bound_count = 0;
+    all3 = CHECK(!output_counts_fit_capacity(c)) && all3;
+    c.poly_count = 0; c.bound_count = -1;
+    all3 = CHECK(!output_counts_fit_capacity(c)) && all3;
+    c.poly_count = 0; c.bound_count = 0;
+    all3 = CHECK(output_counts_fit_capacity(c)) && all3;
+  }
+  // ★ 門が reserve_output の【確保より前】にあること。
+  //   ★ 小さい器なので導出上界でも落ちる。ここで見るのは「確保しないで拒否が返る」ことだけで、
+  //     この門【だけ】の検出器ではない（上の直接検査がその役目）。
+  {
+    ArenaLimits lim3;
+    lim3.max_faces = 4;
+    BooleanArena a3;
+    ArenaError e3 = ArenaError::bad_limits;
+    all3 = CHECK(BooleanArena::create(lim3, &a3, &e3)) && all3;
+    ember::BooleanCounts huge;
+    huge.poly_count = 2147483647; huge.bound_count = 0;
+    all3 = CHECK(!a3.reserve_output(huge, &e3) && e3 == ArenaError::too_large) && all3;
+    all3 = CHECK(!a3.reserved()) && all3;
+  }
+  if (all3) bump("tool_arena_output_limit");
+}
+
+// ---- TU5c: ★【一般所有器 → 一般葉の演算】の接続対照（仕様担当レビュー §5）------------
+//
+// ★★ これまで、一般の容量導出（所有器）と一般葉の演算（固定器）は【別々にしか】
+//   確かめていなかった。両方の合格は「一般容量による演算」の代用にならない。
+//   ここで **BooleanArena の導出・確保・bind・出力確保から `cell_execute` の
+//   count / fill まで**を 1 本に通す。
+//
+// ★ 幾何は `ember_a0_tests` の `a6_cell_general_leaf` と同じ配置にする
+//   （A = [0,8]^3 の中に B = [2,6]^3。subtract。★ 期待 12 枚・48 境界は第 3 回で実測済み）。
+//   ★ 幾何の正しさ（向き・被覆）はそちらが独立判定で見る。**ここが見るのは接続**である。
+//
+// ★ 手順は CLI と同じ形にする: bind → 組立て → count → reserve_output → bind → 組立て → fill。
+//   ★ reserve_output は出力の器を作り直すので、**bind と組立てをもう一度通す**必要がある。
+
+static void tg_box(std::int64_t x0, std::int64_t y0, std::int64_t z0, std::int64_t x1,
+                   std::int64_t y1, std::int64_t z1, std::vector<ember::TriangleInput>* out) {
+  const std::int64_t q[6][4][3] = {
+      {{x0, y0, z0}, {x0, y0, z1}, {x0, y1, z1}, {x0, y1, z0}},
+      {{x1, y0, z0}, {x1, y1, z0}, {x1, y1, z1}, {x1, y0, z1}},
+      {{x0, y0, z0}, {x1, y0, z0}, {x1, y0, z1}, {x0, y0, z1}},
+      {{x0, y1, z0}, {x0, y1, z1}, {x1, y1, z1}, {x1, y1, z0}},
+      {{x0, y0, z0}, {x0, y1, z0}, {x1, y1, z0}, {x1, y0, z0}},
+      {{x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1}},
+  };
+  for (int f = 0; f < 6; ++f) {
+    const int idx[2][3] = {{0, 1, 2}, {0, 2, 3}};
+    for (int t = 0; t < 2; ++t) {
+      ember::TriangleInput tri;
+      for (int k = 0; k < 3; ++k)
+        for (int c = 0; c < 3; ++c) tri.v[k][c] = q[f][idx[t][k]][c];
+      out->push_back(tri);
+    }
+  }
+}
+
+// ★ 立方体の 1 面 = 四角形 1 枚の soup を、所有器が配った作業域の上に組み直す。
+//   ★ 並びと向きの規約は `ember_a0_tests` の a6_make_quad_soup と同じ（面順・負側は反転）。
+static void tg_make_quad_soup(ember::BooleanWork* w, const ember::PlanePools& p) {
+  static const int tbl[3][4] = {{2, 4, 3, 5}, {4, 0, 5, 1}, {0, 2, 1, 3}};
+  const int base[2] = {0, 12};
+  for (int s2 = 0; s2 < 2; ++s2) {
+    for (int k = 0; k < 6; ++k) {
+      const int i = 6 * s2 + k;
+      const int t0 = base[s2] + 2 * k;
+      const int axis = k / 2;
+      for (int j = 0; j < 4; ++j) {
+        const int jj = ((k % 2) == 0) ? (3 - j) : j;   // ★ 負側の面は巡回順を反転
+        const int nb = base[s2] + 2 * tbl[axis][jj];
+        const int bpos = 4 * i + j;
+        w->face_kind[bpos] = BoundKind::support;
+        w->face_index[bpos] = 2 * nb;
+        w->face_edge_ref[bpos].kind = BoundKind::support;
+        w->face_edge_ref[bpos].index = 2 * nb;
+        w->face_edge_ref[bpos].index_neg = 2 * (nb + 1) + 1;   // ★ index + 1 ではない
+      }
+      w->face_bound_begin[i] = 4 * i;
+      w->face_bounds[i].kind = &w->face_kind[4 * i];
+      w->face_bounds[i].index = &w->face_index[4 * i];
+      w->face_bounds[i].edges = p.edges;
+      w->face_bounds[i].supports = p.supports;
+      w->face_bounds[i].count = 4;
+      w->soup_faces[i].bounds = w->face_bounds[i];
+      w->soup_faces[i].support_index = 2 * t0;
+      w->soup_faces[i].dw = &w->face_dw[2 * t0];
+      w->soup_faces[i].id = (s2 == 0) ? (50 + 2LL * k) : (100 + 2LL * k);
+    }
+  }
+  w->face_bound_begin[12] = 48;
+}
+
+void t_arena_general_cell() {
+  bool all = true;
+  std::vector<ember::TriangleInput> A, B;
+  tg_box(0, 0, 0, 8, 8, 8, &A);
+  tg_box(2, 2, 2, 6, 6, 6, &B);
+  ember::MeshInput MA, MB;
+  MA.tris = A.data(); MA.count = static_cast<int>(A.size());
+  MB.tris = B.data(); MB.count = static_cast<int>(B.size());
+  all = CHECK(MA.count == 12 && MB.count == 12) && all;
+
+  // ★ 所有器は【一般の境界数 b = 4】で作る（三角形専用の既定ではない）
+  ArenaLimits lim;
+  lim.max_faces = 24;
+  lim.max_bounds_per_face = 4;
+  BooleanArena arena;
+  ArenaError e = ArenaError::bad_limits;
+  all = CHECK(BooleanArena::create(lim, &arena, &e)) && all;
+  all = CHECK(arena.sizes().b == 4 && arena.sizes().f == 24) && all;
+  all = CHECK(arena.sizes().face_bounds == 96) && all;   // ★ f·b
+
+  // ★ 組立て（boolean_build で平面を積んでから、四角形 12 枚へ組み直す）
+  const auto assemble = [&](ember::PlanePools* p, ember::BooleanWork* w, ember::Box* bx,
+                            ember::DefinedPoint* rf) {
+    Fallible<int, ember::BooleanError> built = ember::boolean_build(MA, MB, p, w, bx, rf);
+    if (!built.ok() || built.value() != 24) return false;
+    tg_make_quad_soup(w, *p);
+    w->ws.store.planes = p->supports;
+    w->ws.store.prefix_count = p->support_count;
+    w->ws.store.used = p->support_count;
+    w->ws.store.capacity = p->support_capacity;
+    return true;
+  };
+  const auto make_ctx = [&](const ember::PlanePools& p, ember::BooleanWork* w,
+                            const ember::Box& bx, const ember::DefinedPoint& rf,
+                            ember::PlaneArrays* pl, ember::Soup* sp, std::int64_t* wr,
+                            ember::LocalContext* c) {
+    pl->edges = p.edges; pl->supports = p.supports;
+    sp->faces = w->soup_faces; sp->count = 12; sp->dim = ember::kBoolDim;
+    c->soup = *sp; c->pl = *pl; c->box = bx; c->reference = rf;
+    c->w_ref = wr; c->dim = ember::kBoolDim;
+  };
+
+  ember::PlanePools pools;
+  ember::BooleanWork w;
+  ember::OutputSoup out;
+  arena.bind(&pools, &w, &out);
+  // ★ 所有器が配った作業域が、一般の b で決まっていること
+  all = CHECK(w.bound_capacity == 96 && w.face_capacity == 24) && all;
+  all = CHECK(w.leaf_capacity == 4 + 23 * 4) && all;     // ★ b + m
+  ember::Box bx; ember::DefinedPoint rf;
+  const bool built1 = assemble(&pools, &w, &bx, &rf);
+  all = CHECK(built1) && all;
+  // ★ 組立てに失敗したら先へ進まない（ws.store が未設定のまま cell_execute へ入る）
+  if (!built1) return;
+
+  ember::PlaneArrays pl; ember::Soup sp; std::int64_t wr[ember::kBoolDim] = {0, 0};
+  ember::LocalContext c;
+  make_ctx(pools, &w, bx, rf, &pl, &sp, wr, &c);
+
+  ember::BooleanDiagnostics d;
+  ember::BooleanFailure f;
+  out.poly_count = 0; out.bound_count = 0;
+  ember::boolean_diag_reset(&d);
+  ember::boolean_failure_reset(&f);
+  Fallible<int, ember::BooleanError> rc = ember::cell_execute(
+      c, 100, 200, ember::BoolOp::subtract, ember::BooleanPass::count, budget_fixed_v1(),
+      &pools, &w, &out, &d, &f);
+  all = CHECK(rc.ok()) && all;
+  // ★ 診断は【count 走査】でも見る。★ 第 3 回に等号で裏づけられたのは count 側である
+  //   （a6_cell_general_leaf は count 走査の diag を表明している）。
+  all = CHECK(d.flipped == 6 && d.kept == 6 && d.dropped == 0) && all;
+  all = CHECK(d.flipped_split == 0) && all;
+  ember::BooleanCounts counts;
+  counts.poly_count = out.poly_count;
+  counts.bound_count = out.bound_count;
+  // ★ 期待は a6_cell_general_leaf と同じ（第 3 回で実測済みの配置）
+  all = CHECK(counts.poly_count == 12 && counts.bound_count == 48) && all;
+  if (!(counts.poly_count == 12 && counts.bound_count == 48))
+    std::printf("  [arena cell] count: poly=%d bound=%d\n", counts.poly_count, counts.bound_count);
+
+  // ★ 数えた分だけ確保し直し、【束ね直してから】fill を回す（CLI と同じ手順）
+  const std::uint64_t g0 = arena.generation();
+  all = CHECK(arena.reserve_output(counts, &e)) && all;
+  all = CHECK(arena.generation() == g0 + 1) && all;
+  arena.bind(&pools, &w, &out);
+  // ★ 器の論理サイズは count + 1（空出力でも data() が非 null であるため）
+  all = CHECK(out.poly_capacity == counts.poly_count + 1) && all;
+  all = CHECK(out.bound_capacity == counts.bound_count + 1) && all;
+  // ★★ CLI（run.hpp）と同じく、製品へ渡す容量は【計数値ちょうど】へ絞る。
+  //   ★ 絞らないと 1 枚ぶんの余白が残り、「1 枚多く書く」変異を容量側で捕まえられない。
+  out.poly_capacity = counts.poly_count;
+  out.bound_capacity = counts.bound_count;
+  ember::Box bx2; ember::DefinedPoint rf2;
+  const bool built2 = assemble(&pools, &w, &bx2, &rf2);
+  all = CHECK(built2) && all;
+  if (!built2) return;
+  ember::PlaneArrays pl2; ember::Soup sp2; std::int64_t wr2[ember::kBoolDim] = {0, 0};
+  ember::LocalContext c2;
+  make_ctx(pools, &w, bx2, rf2, &pl2, &sp2, wr2, &c2);
+
+  out.poly_count = 0; out.bound_count = 0;
+  ember::boolean_diag_reset(&d);
+  ember::boolean_failure_reset(&f);
+  Fallible<int, ember::BooleanError> rf3 = ember::cell_execute(
+      c2, 100, 200, ember::BoolOp::subtract, ember::BooleanPass::fill, budget_fixed_v1(),
+      &pools, &w, &out, &d, &f);
+  all = CHECK(rf3.ok()) && all;
+  // ★ 二走査の件数が一致すること（＝ 所有器の確保が過不足なく効いている）
+  all = CHECK(out.poly_count == counts.poly_count) && all;
+  all = CHECK(out.bound_count == counts.bound_count) && all;
+  // ★ 一般の葉であること（4 本の support 境界）と、向きの内訳
+  bool quad = (out.poly_count == 12);
+  for (int i = 0; quad && i < out.poly_count; ++i) quad = (out.polys[i].bounds_count == 4);
+  for (int i = 0; quad && i < out.bound_count; ++i)
+    quad = (out.bound_kind[i] == BoundKind::support);
+  all = CHECK(quad) && all;
+  // ★ fill 走査の診断も同じ値になること。★ 加算位置が走査で分岐しないことからの［導出］で、
+  //   第 3 回に実測されたわけではない（あちらは count 側だけを表明している）。
+  all = CHECK(d.flipped == 6 && d.kept == 6 && d.dropped == 0) && all;
+  all = CHECK(d.flipped_split == 0) && all;
+  if (all) bump("tool_arena_general_cell");
+}
+
 // ---- TU6: 端から端まで（箱 2 個の和・積・差）------------------------------------
 void box_tris(double x0, double y0, double z0, double x1, double y1, double z1,
               std::vector<RawTri>* out) {
@@ -606,6 +914,48 @@ bool run_identity(const std::vector<RawTri>& ra, const std::vector<RawTri>& rb,
   return soup->ok;
 }
 
+
+// ★★ 第 2 段（セル木）で同じ入力を回す。★ 器の上限で【必ず分割が起きる】ようにする。
+bool run_identity_cells(const std::vector<RawTri>& ra, const std::vector<RawTri>& rb,
+                        ember::BoolOp op, int leaf_fragments, int depth,
+                        tool_judge::Soup* soup, RunOutput* ro) {
+  const Transform tr = identity();
+  std::vector<ember::TriangleInput> qa, qb;
+  int bad = -1;
+  if (quantize_mesh(tr, ra, &qa, &bad) != QuantizeError::ok) {
+    std::printf("run_identity_cells: quantize(A) failed at tri %d\n", bad);
+    return false;
+  }
+  if (quantize_mesh(tr, rb, &qb, &bad) != QuantizeError::ok) {
+    std::printf("run_identity_cells: quantize(B) failed at tri %d\n", bad);
+    return false;
+  }
+  ArenaLimits lim;
+  lim.max_faces = 32;
+  lim.max_depth = depth;
+  lim.max_cells = 2 * (1 << depth);              // ★ 緩い上界（S_max = N − 1 を使う）
+  lim.max_leaf_fragments = leaf_fragments;
+  lim.max_fragments_total = 64LL * lim.max_cells;
+  lim.max_bounds_total = lim.max_fragments_total * (3 + depth);
+  BooleanArena arena;
+  ArenaError ae = ArenaError::bad_limits;
+  if (!BooleanArena::create(lim, &arena, &ae)) {
+    std::printf("run_identity_cells: arena create failed (ae=%d)\n", static_cast<int>(ae));
+    return false;
+  }
+  Failure f;
+  const Exit ce = compute(qa, qb, op, false, tr, &arena, &f, ro, false);
+  if (ce != Exit::ok) {
+    std::printf("run_identity_cells: compute failed (exit=%d stage=%d)\n",
+                static_cast<int>(ce), f.has_stage ? static_cast<int>(f.stage) : -1);
+    return false;
+  }
+  std::string text;
+  if (!save_round_trip(ro->exact_text, &text)) return false;
+  *soup = tool_judge::read_soup(text);
+  return soup->ok;
+}
+
 }  // namespace reg
 
 // ---- TP6: ★ 両方が空の入力を、変換導出から読戻しまで【通しで】接続する ------------
@@ -716,6 +1066,74 @@ void t_regions_three_ops() {
     all = CHECK(rr.checked == 12) && all;
   }
   if (all) bump("tool_regions_three_ops");
+}
+
+// ---- ⑦ 第 2 段の通し検証: セル木で分割しても【同じ立体】が出る -----------------------
+//
+// ★★ 「分割あり／なしの一致」は、大きさや見た目ではなく **独立判定**で見る（設計案 §3.2）。
+//   期待有理面領域（`tool_regions`）に対して、被覆・向き・重なり・平面所属を照合する。
+// ★ 器の上限で【必ず分割が起きる】ようにする（葉 12 面片 ＜ 根 24 面片）。
+// ★★ 番人: 分割が実際に起きたことを【診断】で確かめる。起きていなければ、
+//   この試験は第 1 段と同じ経路を通っただけで、セル木について何も言っていない。
+// ★★ この配置の分割は【面片を 1 枚も切らない】（2 箱は互いに素で、分離平面が間を通る）。
+//   ★ **切断を伴う分割はまだ通らない**（下の既知残件）。ここで確かめているのは
+//     「セル木を通しても同じ立体が出る」ことと「引継ぎが壊れていない」ことである。
+// ★★ **いまの限界**: 葉をさらに小さくして木を深くすると、葉の分類が
+//   `exhausted_leaf` になる配置がある（`docs/IMPL.md` の「セル木の既知残件」）。
+//   ★ ここは **実際に通る範囲**だけを固定試験にする。深い木は残件として別に記録する。
+void t_cells_regions() {
+  bool all = true;
+  std::vector<RawTri> ra, rb;
+  box_tris(0, 0, 0, 2, 2, 2, &ra);
+  box_tris(4, 4, 4, 6, 6, 6, &rb);
+
+  // (1) 和: 2 箱の 12 面すべて。★ 葉を 6 面片に絞るので、24 面片の根は必ず分割される。
+  {
+    tool_judge::Soup soup;
+    RunOutput ro;
+    if (!CHECK(reg::run_identity_cells(ra, rb, ember::BoolOp::unite, 12, 4, &soup, &ro))) return;
+    std::vector<tool_regions::Region> want;
+    reg::box_regions(0, 0, 0, 2, 2, 2, &want);
+    reg::box_regions(4, 4, 4, 6, 6, 6, &want);
+    const tool_regions::RegionReport rr = tool_regions::judge_regions(soup, want);
+    if (!rr.ok) std::printf("cells(unite): %s\n", rr.err.c_str());
+    all = CHECK(rr.ok) && all;
+    // ★ 面領域は同じでも、分割で【片数は増える】。24 枚ちょうどとは限らない。
+    all = CHECK(rr.checked >= 24) && all;
+    all = CHECK(ro.counts.poly_count == rr.checked) && all;
+    // ★ 番人（セル木を実際に通り、実際に分割した）
+    all = CHECK(ro.used_cells) && all;
+    all = CHECK(ro.cells.splits >= 1) && all;
+    all = CHECK(ro.cells.cells >= 3) && all;
+    all = CHECK(ro.cells.leaves >= 2) && all;
+    all = CHECK(ro.cells.depth_seen >= 1) && all;
+    // ★ 分離戦略（論文の候補）が発火したこと。★ フォールバックだけなら別の道を通っている
+    all = CHECK(ro.cells.split_separating >= 1) && all;
+  }
+  // (2) 積: 互いに素なので空。★ 分割しても空のままであること。
+  {
+    tool_judge::Soup soup;
+    RunOutput ro;
+    if (!CHECK(reg::run_identity_cells(ra, rb, ember::BoolOp::intersect, 12, 4, &soup, &ro)))
+      return;
+    all = CHECK(soup.polys.empty()) && all;
+    const std::vector<tool_regions::Region> none;
+    all = CHECK(tool_regions::judge_regions(soup, none).ok) && all;
+  }
+  // (3) 差: A の 6 面だけ
+  {
+    tool_judge::Soup soup;
+    RunOutput ro;
+    if (!CHECK(reg::run_identity_cells(ra, rb, ember::BoolOp::subtract, 12, 4, &soup, &ro)))
+      return;
+    std::vector<tool_regions::Region> want;
+    reg::box_regions(0, 0, 0, 2, 2, 2, &want);
+    const tool_regions::RegionReport rr = tool_regions::judge_regions(soup, want);
+    if (!rr.ok) std::printf("cells(subtract): %s\n", rr.err.c_str());
+    all = CHECK(rr.ok) && all;
+    all = CHECK(rr.checked >= 12) && all;
+  }
+  if (all) bump("tool_cells_regions");
 }
 
 // ---- TP3: 斜面の有理切断を、期待有理面領域で照合する ---------------------------
@@ -1552,7 +1970,10 @@ const char* const required[] = {
     "tool_quantize_same_point",   "tool_quantize_far_small",
     "tool_explicit_range",        "tool_degenerate_rejected",
     "tool_arena_sizes",           "tool_arena_reserve",
-    "tool_arena_invalidate",      "tool_e2e_union",
+    "tool_arena_invalidate",      "tool_arena_general_sizes",
+    "tool_arena_general_bind",    "tool_arena_output_limit",
+    "tool_arena_general_cell",   "tool_cells_regions",
+    "tool_e2e_union",
     "tool_deterministic",         "tool_e2e_empty_is_success",
     "tool_e2e_subtract",          "tool_dry_run_writes_nothing",
     "tool_export_obj",            "tool_slanted_runs",
@@ -1575,6 +1996,8 @@ int main() {
   t_explicit_transform();
   t_degenerate();
   t_arena();
+  t_arena_general();        // ★ 第 2 段 U2: 一般の境界数での容量導出と所有への接続
+  t_arena_general_cell();   // ★ 一般所有器 → 一般葉の演算まで 1 本に通す
   t_end_to_end();
   t_slanted();
   t_fp_guard();
@@ -1585,6 +2008,7 @@ int main() {
   t_volume_calibration();   // ★ 較正を先に通してから判定器を使う
   t_empty_both_inputs();
   t_regions_three_ops();
+  t_cells_regions();      // ★ ⑦ セル木の通し検証
   t_regions_slanted();
   t_regions_negative();
   t_judge_union();
@@ -1599,9 +2023,9 @@ int main() {
   // ★ 名簿そのものが縮んでいないこと（名簿を空にすれば無検査で緑になる）
   {
     const std::size_t required_n = sizeof(required) / sizeof(required[0]);
-    if (required_n < 33) {
+    if (required_n < 38) {
       ++g_failures;
-      std::printf("ROSTER FAIL: required の件数 %zu < 33\n", required_n);
+      std::printf("ROSTER FAIL: required の件数 %zu < 38\n", required_n);
     }
   }
   for (const char* name : required)

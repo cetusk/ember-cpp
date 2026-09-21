@@ -56,6 +56,9 @@ struct RunOutput {
   std::string exact_text;       // 厳密表現（--dry-run では空）
   std::string obj_text;         // 近似 OBJ（--export-obj を求めたときだけ）
   std::string report_text;
+  // ★★ セル木の診断（★ 番人へ接続するために公開する。★ 器がセル木を持たないときは 0 のまま）
+  ember::CellDiagnostics cells;
+  bool used_cells = false;
 };
 
 // 量子化済みの 2 メッシュを回して、厳密表現の文字列まで作る。
@@ -71,6 +74,8 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
   }
   ro->counts.poly_count = 0;
   ro->counts.bound_count = 0;
+  ember::cell_diag_reset(&ro->cells);
+  ro->used_cells = false;
   ro->exact_text.clear();
   ro->obj_text.clear();
 
@@ -87,9 +92,33 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
   ember::BooleanFailure bf;
   const CandidateBudget budget = budget_fixed_v1();
 
+  // ★★ セル木を持つ器なら【全体演算】へ回す（⑥）。持たない器は第 1 段のままである。
+  ember::CellWork cw;
+  ember::CellDiagnostics cd;
+  ember::CellFailure cf;
+  const bool use_cells = arena->cells();
+
   // 1. bind（第 1 走査用）
   arena->bind(&pools, &work, &out);
+  if (use_cells) arena->bind_cells(&cw);
   // 2. 計数
+  if (use_cells) {
+    Fallible<int, ember::CellError> c0 = ember::whole_execute(
+        A, B, op, ember::BooleanPass::count, arena->cell_limits(), budget, &pools, &work, &cw,
+        &out, &diag, &cd, &cf);
+    if (!c0.ok()) {
+      if (cf.has_bool) adopt(fail, cf.boolean_failure);
+      out.poly_count = 0;
+      out.bound_count = 0;
+      const Exit e = exit_of_cell(c0, cf);
+      if (fail != nullptr) fail->code = e;
+      return e;
+    }
+    ro->counts.poly_count = out.poly_count;
+    ro->counts.bound_count = out.bound_count;
+    ro->cells = cd;              // ★ 計数走査の診断を公開する
+    ro->used_cells = true;
+  } else {
   Fallible<ember::BooleanCounts, ember::BooleanError> c =
       ember::boolean_count(A, B, op, budget, &pools, &work, &diag, &bf);
   if (!c.ok()) {
@@ -99,6 +128,7 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
     return e;
   }
   ro->counts = c.value();
+  }
   if (dry_run) return Exit::ok;  // ★ 何も書かない
 
   // 3. 数えた分だけ確保し直す
@@ -114,9 +144,32 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
   }
   // 4. ★ bind をもう一度（新しいポインタと容量を渡し直す）
   arena->bind(&pools, &work, &out);
+  if (use_cells) arena->bind_cells(&cw);
   out.poly_capacity = ro->counts.poly_count;   // ★ 器は +1、製品へ渡す容量は計数値そのもの
   out.bound_capacity = ro->counts.bound_count;
   // 5. 充填と公開
+  if (use_cells) {
+    Fallible<int, ember::CellError> r0 = ember::whole_execute(
+        A, B, op, ember::BooleanPass::fill, arena->cell_limits(), budget, &pools, &work, &cw,
+        &out, &diag, &cd, &cf);
+    if (!r0.ok()) {
+      if (cf.has_bool) adopt(fail, cf.boolean_failure);
+      // ★ 部分出力を正常な結果として読ませない（boolean.hpp の公開規律と同じ）
+      out.poly_count = 0;
+      out.bound_count = 0;
+      const Exit e = exit_of_cell(r0, cf);
+      if (fail != nullptr) fail->code = e;
+      return e;
+    }
+    // ★ 二走査の件数が一致しなければ公開しない（第 1 段と【同じ終了値】にする）
+    if (out.poly_count != ro->counts.poly_count || out.bound_count != ro->counts.bound_count) {
+      out.poly_count = 0;
+      out.bound_count = 0;
+      BooleanArena::invalidate(&out);
+      if (fail != nullptr) fail->code = Exit::scan_mismatch;
+      return Exit::scan_mismatch;
+    }
+  } else {
   Fallible<ember::BooleanCounts, ember::BooleanError> r = ember::boolean_publish(
       A, B, op, budget, ro->counts, &pools, &work, &out, &diag, &bf);
   if (!r.ok()) {
@@ -124,6 +177,7 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
     const Exit e = exit_of_result(r);
     if (fail != nullptr) fail->code = e;
     return e;
+  }
   }
   // 6. 厳密表現を組む
   if (!build_exact_text(out, pools, tr, A.count, B.count, &ro->exact_text)) {

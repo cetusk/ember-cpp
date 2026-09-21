@@ -3143,6 +3143,10 @@ static void a5_trace() {
   bump("a5_mixed_parallel_predicate");
 
   // ---- soup（箱の 6 面）------------------------------------------------------
+  // ★★ ここの境界の並びは【支持法線に対する向きを合わせていない】（負側の 3 面は逆手）。
+  //   `trace.hpp` は enumerate_vertices を使わず、半空間と支持平面の符号だけで判定するので、
+  //   この固定物では結果に影響しない。★ **向きが要る場面へこの形を写さないこと。**
+  //   （a6_cell_general_leaf は同じ表を写して逆手になり、独立判定で見つかった。）
   static const BoundKind bk[4] = {BoundKind::support, BoundKind::support, BoundKind::support,
                                   BoundKind::support};
   static int bidx[6][4];
@@ -4291,12 +4295,91 @@ static void a6_box_regions(std::int64_t x0, std::int64_t y0, std::int64_t z0, st
   }
 }
 
+// ---- ★ 第 2 段 U2/U3: 【立方体の 1 面 = 四角形 1 枚】の soup を組み直す ------------
+//
+// ★ 前提: boolean_build に a6_box の三角形を A・B とも 12 枚ずつ渡してある
+//   （面順 0:-x 1:+x 2:-y 3:+y 4:-z 5:+z、各面 2 三角形）。
+//   面 k の三角形は 2k / 2k+1 なので、支持平面は 4k / 4k+2、その反転は 4k+1 / 4k+3。
+//
+// ★★ これで U2/U3 が外した前提を【成功経路】で通す:
+//   - 境界が 4 本（3 本ではない）／入力時点から support 境界（edge ではない）
+//   - 支持索引が局所添字の 2 倍ではない（4k / 24+4k を使う）
+//   - 反転参照が index + 1 ではない（★ 兄弟三角形の反転 index + 3 を使う）
+//   - 元面 ID が局所添字と別（A = 50+2k、B = 100+2k）
+//
+// ★★ 境界の巡回順は【支持法線に対して正】でなければならない
+//   （`polygon.hpp` は頂点 i を meet(S, 境界 i, 境界 i+1) で作るので、
+//     境界の並びがそのまま頂点の巡回順になる）。
+//   ★ 同じ軸の 2 面は支持法線が逆向きなので、**負側の面（k が偶数）は並びを反転する**。
+// ★ slot_face が非 nullptr なら、soup の枠 i に【面符号 slot_face[i]（= 6*s2 + k）】を置く。
+//   ★ 相手を挿入する順は o の昇順なので、**どの面を先に入れるか**を変えられる。
+static void a6_make_quad_soup(ember::BooleanWork* w, const ember::PlanePools& p,
+                              int want_sup[12], int want_bnd[12][4], int want_neg[12][4],
+                              const int* slot_face = nullptr) {
+  static const int tbl[3][4] = {{2, 4, 3, 5}, {4, 0, 5, 1}, {0, 2, 1, 3}};
+  const int base[2] = {0, 12};   // ★ A / B の三角形の先頭
+  for (int i = 0; i < 12; ++i) {
+    {
+      const int code = (slot_face != nullptr) ? slot_face[i] : i;
+      const int s2 = code / 6;
+      const int k = code % 6;
+      const int t0 = base[s2] + 2 * k;     // ★ この面の 1 枚目の三角形
+      const int axis = k / 2;
+      want_sup[i] = 2 * t0;   // ★ = 4k（B は +24）。★ 既定の並びでは i = 0 以外 2i と違う
+      for (int j = 0; j < 4; ++j) {
+        const int jj = ((k % 2) == 0) ? (3 - j) : j;   // ★ 負側の面は巡回順を反転
+        const int nb = base[s2] + 2 * tbl[axis][jj];   // 隣接面の 1 枚目の三角形
+        const int bpos = 4 * i + j;
+        want_bnd[i][j] = 2 * nb;               // 境界（そのまま。負側に多角形）
+        want_neg[i][j] = 2 * (nb + 1) + 1;     // ★ 兄弟三角形の反転 ＝ index + 3
+        w->face_kind[bpos] = BoundKind::support;
+        w->face_index[bpos] = 2 * nb;
+        w->face_edge_ref[bpos].kind = BoundKind::support;
+        w->face_edge_ref[bpos].index = 2 * nb;
+        w->face_edge_ref[bpos].index_neg = want_neg[i][j];
+      }
+      w->face_bound_begin[i] = 4 * i;
+      w->face_bounds[i].kind = &w->face_kind[4 * i];
+      w->face_bounds[i].index = &w->face_index[4 * i];
+      w->face_bounds[i].edges = p.edges;
+      w->face_bounds[i].supports = p.supports;
+      w->face_bounds[i].count = 4;
+      w->soup_faces[i].bounds = w->face_bounds[i];
+      w->soup_faces[i].support_index = want_sup[i];
+      w->soup_faces[i].dw = &w->face_dw[2 * t0];   // ★ A なら {1,0}、B なら {0,1}
+      w->soup_faces[i].id = (s2 == 0) ? (50 + 2LL * k) : (100 + 2LL * k);
+    }
+  }
+  w->face_bound_begin[12] = 48;   // ★ 番兵
+}
+
+// ★ 失敗の種別と段を、既存の BooleanError / BooleanFailure だけで印字する。
+//   ★ 「幅が足りない」と断定しないための材料である（原因の特定にはならない）。
+static void a6_print_failure(const char* tag, const Fallible<int, ember::BooleanError>& r,
+                             const ember::BooleanFailure& f) {
+  const char* kind = "ok";
+  if (!r.ok()) {
+    if (r.has_error(ember::BooleanError::invalid_input)) kind = "invalid_input";
+    else if (r.has_error(ember::BooleanError::insufficient_capacity)) kind = "insufficient_capacity";
+    else if (r.has_error(ember::BooleanError::arrangement_failed)) kind = "arrangement_failed";
+    else if (r.has_error(ember::BooleanError::classification_failed)) kind = "classification_failed";
+    else if (r.has_error(ember::BooleanError::exhausted_leaf)) kind = "exhausted_leaf";
+    else if (r.has_error(ember::BooleanError::scan_mismatch)) kind = "scan_mismatch";
+    else kind = "unknown";
+  }
+  std::printf("  [%s] err=%s stage=%d bsp=%s(%d) gen=%s(%d)\n", tag, kind,
+              f.has_stage ? static_cast<int>(f.stage) : -1,
+              f.has_bsp ? "y" : "n", f.has_bsp ? static_cast<int>(f.bsp) : -1,
+              f.has_gen ? "y" : "n", f.has_gen ? static_cast<int>(f.gen) : -1);
+}
+
 // 呼出側所有の記憶域一式（★ 動的確保は試験側の器のみ。製品は確保しない）
 struct A6Env {
   std::vector<SupportPlane> sup;
   std::vector<EdgePlane> edg;
   std::vector<BoundKind> fk, lk, bk;
   std::vector<int> fi, li, bi;
+  std::vector<int> fbb;  // ★ 第 2 段 U2: 面ごとの境界の前置和（F + 1 要素）
   std::vector<CutPlaneRef> fer;
   std::vector<PolygonBounds> fb;
   std::vector<SoupFace> sf;
@@ -4318,6 +4401,9 @@ static void a6_setup(A6Env* e, const SupportPlane& sproto, const EdgePlane& epro
   e->fk.assign(3 * kBoolMaxFaces, BoundKind::support);
   e->fi.assign(3 * kBoolMaxFaces, 0);
   e->fer.assign(3 * kBoolMaxFaces, detail_a5g::support_ref(0));
+  // ★ 第 2 段 U2: 前置和は F + 1 要素。旧配置（面あたり 3 本）で初期化しておく。
+  e->fbb.assign(kBoolMaxFaces + 1, 0);
+  for (int i = 0; i <= kBoolMaxFaces; ++i) e->fbb[static_cast<std::size_t>(i)] = 3 * i;
   e->fb.assign(kBoolMaxFaces, PolygonBounds());
   e->sf.assign(kBoolMaxFaces, SoupFace());
   e->fdw.assign(2 * kBoolMaxFaces, 0);
@@ -4369,6 +4455,8 @@ static void a6_bind(A6Env* e, ember::PlanePools* pools, ember::BooleanWork* w,
   w->face_kind = e->fk.data();
   w->face_index = e->fi.data();
   w->face_edge_ref = e->fer.data();
+  w->face_bound_begin = e->fbb.data();                         // ★ 第 2 段 U2
+  w->bound_capacity = static_cast<int>(e->fk.size());          // ★ 第 2 段 U2
   w->face_bounds = e->fb.data();
   w->soup_faces = e->sf.data();
   w->face_dw = e->fdw.data();
@@ -5045,6 +5133,967 @@ static void a6_boolean() {
       }
       CHECK(rej_overlap);
       if (rej_over && rej_overlap) bump("a6_judge_coverage_controls");
+    }
+  }
+
+  // ---- U1/U3: 呼出側が組んだ ctx が、包みの組立てと一致する ----------------------
+  //
+  // ★★ これは【第 1 段の回帰試験ではない】。U1 の後、boolean_execute は cell_execute を
+  //   呼ぶだけなので、両者を比べても【同じ関数を自分自身と比べている】ことになる。
+  //   ★ 第 1 段の回帰を守っているのは、既存の A6 固定試験の方である。
+  //   ★ ここで検出できるのは「試験側（＝将来のセル駆動層）の ctx 組立てが包みとずれている」ことだけ。
+  // ★ fill 走査まで回して、出力の【全要素】（支持索引・境界の種別と索引）を突き合わせる。
+  //   count 走査だけだと、向きの反転と境界の巡回順反転が 1 行も実行されない。
+  {
+    std::vector<A6Tri> A, B;
+    // ★ 配置は a6_flipped_split と同じ（A を貫く角柱を引く）。★ 理由: この配置は
+    //   flipped_split >= 1 が【既存の固定試験で実測済み】なので、診断の突き合わせが
+    //   「0 == 0」にならない。★ 番人の無い比較は何も言っていない（CLAUDE.md）。
+    a6_box(0, 0, 0, 4, 4, 4, &A);
+    a6_box(1, 1, -1, 3, 3, 5, &B);
+    ember::MeshInput MA, MB;
+    MA.tris = A.data(); MA.count = static_cast<int>(A.size());
+    MB.tris = B.data(); MB.count = static_cast<int>(B.size());
+
+    // ★ 器を先に作り直してから束ねる。★ a6_run は毎回 opolys/obk/obi を
+    //   「直前の出力ちょうど + 1」まで【縮める】（a6_run の assign）ので、
+    //   前のケースの残りに依存すると、この配置では容量不足で必ず落ちる。
+    env.opolys.assign(4096, ember::OutputPolygon());
+    env.obk.assign(65536, BoundKind::support);
+    env.obi.assign(65536, -1);
+
+    // (1) 旧入口
+    ember::PlanePools p1; ember::OutputSoup o1; ember::BooleanWork w1;
+    ember::BooleanDiagnostics d1; ember::BooleanFailure f1;
+    a6_bind(&env, &p1, &w1, &o1);
+    Fallible<int, ember::BooleanError> r1 = ember::boolean_execute(
+        MA, MB, ember::BoolOp::subtract, ember::BooleanPass::count, a6_budget(),
+        &p1, &w1, &o1, &d1, &f1);
+    const bool old_ok = r1.ok() && o1.poly_count > 0;
+    CHECK(old_ok);
+    const int old_poly = o1.poly_count, old_bound = o1.bound_count;
+    const long long old_cross = d1.contact_point_cross, old_fsplit = d1.flipped_split;
+    // ★ 番人: 比べる量が実際に発火していること。★ contact_point_cross はこの配置では
+    //   発火しない（面接触も点接触も無い）ので、下に【別の配置】の対照を置く。
+    CHECK(old_fsplit >= 1);
+
+    // (2) 一般葉入口。★ 同じ材料を boolean_build で組み直してから渡す
+    ember::PlanePools p2; ember::OutputSoup o2; ember::BooleanWork w2;
+    ember::BooleanDiagnostics d2; ember::BooleanFailure f2;
+    a6_bind(&env, &p2, &w2, &o2);
+    ember::Box box2; ember::DefinedPoint ref2;
+    Fallible<int, ember::BooleanError> built =
+        ember::boolean_build(MA, MB, &p2, &w2, &box2, &ref2);
+    const bool built_ok = built.ok() && built.value() == MA.count + MB.count;
+    CHECK(built_ok);
+    if (old_ok && built_ok) {
+      w2.ws.store.planes = p2.supports;
+      w2.ws.store.prefix_count = p2.support_count;
+      w2.ws.store.used = p2.support_count;
+      w2.ws.store.capacity = p2.support_capacity;
+      ember::PlaneArrays pl2; pl2.edges = p2.edges; pl2.supports = p2.supports;
+      ember::Soup sp2; sp2.faces = w2.soup_faces; sp2.count = built.value(); sp2.dim = kBoolDim;
+      std::int64_t wref2[kBoolDim] = {0, 0};
+      ember::LocalContext c2;
+      c2.soup = sp2; c2.pl = pl2; c2.box = box2; c2.reference = ref2;
+      c2.w_ref = wref2; c2.dim = kBoolDim;
+      o2.poly_count = 0; o2.bound_count = 0;   // ★ 追記入口なので呼出側が 0 にする
+      ember::boolean_diag_reset(&d2);
+      ember::boolean_failure_reset(&f2);   // ★ 契約 (14): 失敗器も呼出側が戻す
+      Fallible<int, ember::BooleanError> r2 = ember::cell_execute(
+          c2, MA.count, static_cast<long long>(MA.count + MB.count), ember::BoolOp::subtract,
+          ember::BooleanPass::count, a6_budget(), &p2, &w2, &o2, &d2, &f2);
+      const bool same = r2.ok() && o2.poly_count == old_poly && o2.bound_count == old_bound &&
+                        d2.contact_point_cross == old_cross && d2.flipped_split == old_fsplit;
+      CHECK(same);
+      // ★ fill 走査で【全要素】を比べる（向きの反転と巡回順の反転を実際に通す）
+      bool deep = false;
+      if (same) {
+        ember::PlanePools p3; ember::OutputSoup o3; ember::BooleanWork w3;
+        ember::BooleanDiagnostics d3; ember::BooleanFailure f3;
+        a6_bind(&env, &p3, &w3, &o3);
+        ember::BooleanCounts want; want.poly_count = old_poly; want.bound_count = old_bound;
+        Fallible<ember::BooleanCounts, ember::BooleanError> r3 = ember::boolean_publish(
+            MA, MB, ember::BoolOp::subtract, a6_budget(), want, &p3, &w3, &o3, &d3, &f3);
+        std::vector<int> si(static_cast<std::size_t>(old_poly), 0);
+        std::vector<int> sbb(static_cast<std::size_t>(old_poly), 0);
+        std::vector<int> sbc(static_cast<std::size_t>(old_poly), 0);
+        std::vector<int> bi2(static_cast<std::size_t>(old_bound), 0);
+        std::vector<BoundKind> bk2(static_cast<std::size_t>(old_bound), BoundKind::support);
+        if (r3.ok()) {
+          for (int i = 0; i < old_poly; ++i) {
+            si[static_cast<std::size_t>(i)] = o3.polys[i].support_index;
+            sbb[static_cast<std::size_t>(i)] = o3.polys[i].bounds_begin;
+            sbc[static_cast<std::size_t>(i)] = o3.polys[i].bounds_count;
+          }
+          for (int i = 0; i < old_bound; ++i) {
+            bi2[static_cast<std::size_t>(i)] = o3.bound_index[i];
+            bk2[static_cast<std::size_t>(i)] = o3.bound_kind[i];
+          }
+        }
+        // ★★ 毒を入れる。★ o3（boolean_publish）と o4（cell_execute）は【同じ器】
+        //   （どちらも a6_bind で env.opolys / env.obk / env.obi を指す）なので、
+        //   このままでは o3 が書いた値が残り、**充填の書込みを丸ごと削っても**
+        //   件数の加算だけで一致してしまう（＝ 比較が何も言っていない）。
+        //   ★ 期待値の【反対】を置くので、書かれなかったスロットは必ず一致しない。
+        //   ★ assign は実体を作り直してポインタを失効させるので、大きさを変えずに塗る。
+        if (r3.ok()) {
+          for (int i = 0; i < old_poly; ++i) {
+            env.opolys[static_cast<std::size_t>(i)].support_index = -1;
+            env.opolys[static_cast<std::size_t>(i)].bounds_begin = -1;
+            env.opolys[static_cast<std::size_t>(i)].bounds_count = -1;
+          }
+          for (int i = 0; i < old_bound; ++i) {
+            env.obi[static_cast<std::size_t>(i)] = -1;
+            env.obk[static_cast<std::size_t>(i)] =
+                (bk2[static_cast<std::size_t>(i)] == BoundKind::support) ? BoundKind::edge
+                                                                        : BoundKind::support;
+          }
+        }
+        // ★ 同じ材料を組み直して cell_execute の fill 走査を回す
+        ember::PlanePools p4; ember::OutputSoup o4; ember::BooleanWork w4;
+        ember::BooleanDiagnostics d4; ember::BooleanFailure f4;
+        a6_bind(&env, &p4, &w4, &o4);
+        ember::Box b4; ember::DefinedPoint rf4;
+        Fallible<int, ember::BooleanError> bt4 = ember::boolean_build(MA, MB, &p4, &w4, &b4, &rf4);
+        if (r3.ok() && bt4.ok()) {
+          w4.ws.store.planes = p4.supports;
+          w4.ws.store.prefix_count = p4.support_count;
+          w4.ws.store.used = p4.support_count;
+          w4.ws.store.capacity = p4.support_capacity;
+          ember::PlaneArrays pl4; pl4.edges = p4.edges; pl4.supports = p4.supports;
+          ember::Soup sp4; sp4.faces = w4.soup_faces; sp4.count = bt4.value(); sp4.dim = kBoolDim;
+          std::int64_t wr4[kBoolDim] = {0, 0};
+          ember::LocalContext c4;
+          c4.soup = sp4; c4.pl = pl4; c4.box = b4; c4.reference = rf4;
+          c4.w_ref = wr4; c4.dim = kBoolDim;
+          o4.poly_count = 0; o4.bound_count = 0;
+          ember::boolean_diag_reset(&d4);
+          ember::boolean_failure_reset(&f4);
+          Fallible<int, ember::BooleanError> r4 = ember::cell_execute(
+              c4, MA.count, static_cast<long long>(MA.count + MB.count), ember::BoolOp::subtract,
+              ember::BooleanPass::fill, a6_budget(), &p4, &w4, &o4, &d4, &f4);
+          deep = r4.ok() && o4.poly_count == old_poly && o4.bound_count == old_bound;
+          for (int i = 0; deep && i < old_poly; ++i)
+            deep = (o4.polys[i].support_index == si[static_cast<std::size_t>(i)] &&
+                    o4.polys[i].bounds_begin == sbb[static_cast<std::size_t>(i)] &&
+                    o4.polys[i].bounds_count == sbc[static_cast<std::size_t>(i)]);
+          for (int i = 0; deep && i < old_bound; ++i)
+            deep = (o4.bound_index[i] == bi2[static_cast<std::size_t>(i)] &&
+                    o4.bound_kind[i] == bk2[static_cast<std::size_t>(i)]);
+        }
+        CHECK(deep);
+      }
+      if (same && deep && old_fsplit >= 1) bump("a6_cell_execute_compat");
+    }
+  }
+
+  // ---- U3: contact_point_cross の所属判定（id < faces_a）を実際に通す対照 --------
+  //
+  // ★ U3 で (t < a.count) を (faces[t].id < faces_a) へ置き換えた行は、
+  //   一点接触が起きる配置でしか通らない。上の互換対照では 0 == 0 になってしまう。
+  // ★ 配置は a6_contact_point（B3）と同じ。★ そちらで cross >= 1 が実測済み。
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(0, 0, 0, 2, 2, 2, &A);
+    a6_box(2, 2, 2, 4, 4, 4, &B);
+    ember::MeshInput MA, MB;
+    MA.tris = A.data(); MA.count = static_cast<int>(A.size());
+    MB.tris = B.data(); MB.count = static_cast<int>(B.size());
+    env.opolys.assign(4096, ember::OutputPolygon());
+    env.obk.assign(65536, BoundKind::support);
+    env.obi.assign(65536, -1);
+    ember::PlanePools p5; ember::OutputSoup o5; ember::BooleanWork w5;
+    ember::BooleanDiagnostics d5; ember::BooleanFailure f5;
+    a6_bind(&env, &p5, &w5, &o5);
+    ember::boolean_diag_reset(&d5);
+    Fallible<int, ember::BooleanError> r5 = ember::boolean_execute(
+        MA, MB, ember::BoolOp::unite, ember::BooleanPass::count, a6_budget(),
+        &p5, &w5, &o5, &d5, &f5);
+    const bool ok5 = r5.ok();
+    CHECK(ok5);
+    CHECK(d5.contact_point_cross >= 1);  // ★ 番人: 所属判定の行を実際に通している
+    const long long cross5 = d5.contact_point_cross;
+    const int poly5 = o5.poly_count, bound5 = o5.bound_count;
+
+    ember::PlanePools p6; ember::OutputSoup o6; ember::BooleanWork w6;
+    ember::BooleanDiagnostics d6t; ember::BooleanFailure f6;
+    a6_bind(&env, &p6, &w6, &o6);
+    ember::Box bx6; ember::DefinedPoint rf6;
+    Fallible<int, ember::BooleanError> bt6 = ember::boolean_build(MA, MB, &p6, &w6, &bx6, &rf6);
+    bool cross_same = false;
+    if (ok5 && bt6.ok()) {
+      w6.ws.store.planes = p6.supports;
+      w6.ws.store.prefix_count = p6.support_count;
+      w6.ws.store.used = p6.support_count;
+      w6.ws.store.capacity = p6.support_capacity;
+      ember::PlaneArrays pl6; pl6.edges = p6.edges; pl6.supports = p6.supports;
+      ember::Soup sp6; sp6.faces = w6.soup_faces; sp6.count = bt6.value(); sp6.dim = kBoolDim;
+      std::int64_t wr6[kBoolDim] = {0, 0};
+      ember::LocalContext c6;
+      c6.soup = sp6; c6.pl = pl6; c6.box = bx6; c6.reference = rf6;
+      c6.w_ref = wr6; c6.dim = kBoolDim;
+      // ★★ 所属判定（A 由来か）を【局所添字と分離】する。
+      //   boolean_build は id = 局所添字を入れるので、そのままでは
+      //   「id < faces_a」を「t < faces_a」へ戻す変異を検出できない。
+      //   → A を 50 + 2i、B を 100 + 2i、faces_a = 100、faces_total = 200 にする。
+      //   ★ 所属（A か B か）は保つ。★ 一意性も保つ（偶数の等差列）。
+      for (int i = 0; i < bt6.value(); ++i)
+        w6.soup_faces[i].id = (i < MA.count) ? (50 + 2LL * i) : (100 + 2LL * (i - MA.count));
+      o6.poly_count = 0; o6.bound_count = 0;
+      ember::boolean_diag_reset(&d6t);
+      ember::boolean_failure_reset(&f6);
+      Fallible<int, ember::BooleanError> r6 = ember::cell_execute(
+          c6, 100, 200, ember::BoolOp::unite,
+          ember::BooleanPass::count, a6_budget(), &p6, &w6, &o6, &d6t, &f6);
+      cross_same = r6.ok() && d6t.contact_point_cross == cross5 &&
+                   o6.poly_count == poly5 && o6.bound_count == bound5;
+    }
+    CHECK(cross_same);
+    if (ok5 && cross5 >= 1 && cross_same) bump("a6_cell_contact_owner");
+  }
+
+  // ---- U1〜U3: ★【一般の葉】の成功対照（4 辺・入力時点の support 境界・非連続の反転参照）--
+  //
+  // ★★ ここまでの新しい対照は、すべて boolean_build 由来の【三角形】だった。
+  //   拒否の対照は一般葉の成功対照ではない。U2/U3 で外した前提を実際に通す。
+  //
+  // 配置: A = [0,8]^3 の中に B = [2,6]^3 が【厳密に入っている】。演算は subtract。
+  //   ★ この配置では【切断が起きない】。理由は「平面が交わらない」からでは【ない】
+  //     （平面どうしは交わる。例: B の y=2 は A の x=0 の平面と交わる）。
+  //     (a) 相手の平面を入れるとき、交線は【相手の多角形の境界でクリップ】される
+  //         （bsp.hpp の非共平面枝）ので、範囲外なら空になる。
+  //     (b) 辺で接するだけの隣接面は crossing にならないので葉を作らない（bsp.hpp）。
+  //     期待は「A の 6 面はそのまま・B の 6 面は反転」＝ 12 枚・48 境界。
+  //   ★ これで「入力時点から support 境界を持つ面が反転して出ても flipped_split は増えない」
+  //     という、U3 で書き換えた計数条件の対照になる（旧定義なら 6 になってしまう）。
+  //
+  // 面の作り方: boolean_build に三角形として渡して平面を積ませ、そのうえで
+  //   【四角形 1 枚 = 立方体の 1 面】の soup を組み直す。
+  //   - 立方体の面 k の三角形は 2k / 2k+1（a6_box の並び）。支持平面は 4k / 4k+2。
+  //   - 四角形の支持索引は 4k を使う ⇒ 局所添字 i に対して 2i とは【一致しない】。
+  //   - 境界は隣接 4 面の支持平面（そのまま。多角形は負側にある）。
+  //   - 反転参照は【兄弟三角形の反転】4k+3 を使う ⇒ index + 1 では【ない】。
+  //   - 元面 ID は A = 50 + 2k、B = 100 + 2k（k は立方体の面番号 0..5）。
+  //     faces_a = 100 / faces_total = 200。★ 局所添字 i（0..11）とは別物である。
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(0, 0, 0, 8, 8, 8, &A);
+    a6_box(2, 2, 2, 6, 6, 6, &B);
+    ember::MeshInput MA, MB;
+    MA.tris = A.data(); MA.count = static_cast<int>(A.size());
+    MB.tris = B.data(); MB.count = static_cast<int>(B.size());
+    env.opolys.assign(4096, ember::OutputPolygon());
+    env.obk.assign(65536, BoundKind::support);
+    env.obi.assign(65536, -1);
+    ember::PlanePools p; ember::OutputSoup o; ember::BooleanWork w;
+    ember::BooleanDiagnostics d; ember::BooleanFailure f;
+    a6_bind(&env, &p, &w, &o);
+    ember::Box bx; ember::DefinedPoint rf;
+    Fallible<int, ember::BooleanError> built = ember::boolean_build(MA, MB, &p, &w, &bx, &rf);
+    CHECK(built.ok() && built.value() == 24);
+    if (built.ok() && built.value() == 24) {
+      int want_sup[12] = {0};
+      int want_bnd[12][4] = {{0}};
+      int want_neg[12][4] = {{0}};
+      a6_make_quad_soup(&w, p, want_sup, want_bnd, want_neg);
+
+      w.ws.store.planes = p.supports;
+      w.ws.store.prefix_count = p.support_count;
+      w.ws.store.used = p.support_count;
+      w.ws.store.capacity = p.support_capacity;
+      ember::PlaneArrays pl; pl.edges = p.edges; pl.supports = p.supports;
+      ember::Soup sp; sp.faces = w.soup_faces; sp.count = 12; sp.dim = kBoolDim;
+      std::int64_t wr[kBoolDim] = {0, 0};
+      ember::LocalContext c;
+      c.soup = sp; c.pl = pl; c.box = bx; c.reference = rf; c.w_ref = wr; c.dim = kBoolDim;
+
+      // (1) count 走査
+      o.poly_count = 0; o.bound_count = 0;
+      ember::boolean_diag_reset(&d);
+      ember::boolean_failure_reset(&f);
+      Fallible<int, ember::BooleanError> rc = ember::cell_execute(
+          c, 100, 200, ember::BoolOp::subtract, ember::BooleanPass::count, a6_budget(),
+          &p, &w, &o, &d, &f);
+      const bool cok = rc.ok() && o.poly_count == 12 && o.bound_count == 48;
+      CHECK(cok);
+      if (!cok) {
+        std::printf("  [general leaf] count: poly=%d bound=%d\n", o.poly_count, o.bound_count);
+        a6_print_failure("general leaf count", rc, f);
+      }
+      // ★ 番人: 反転が実際に起きていること（起きなければ下の対照が何も言わない）
+      const bool flip_seen = d.flipped == 6 && d.kept == 6 && d.dropped == 0;
+      CHECK(flip_seen);
+      // ★★ 入力時点の support 境界だけでは flipped_split は増えない（U3 の計数条件）
+      const bool nosplit = d.flipped_split == 0;
+      CHECK(nosplit);
+      if (!nosplit) std::printf("  [general leaf] flipped_split=%lld\n",
+                                static_cast<long long>(d.flipped_split));
+
+      // (2) fill 走査。★ 既存の追記を壊さないことも同時に見る
+      bool deep = false;
+      if (cok) {
+        for (int i = 0; i < 2; ++i) {
+          env.opolys[static_cast<std::size_t>(i)].support_index = 777 + i;
+          env.opolys[static_cast<std::size_t>(i)].bounds_begin = 100 + i;
+          env.opolys[static_cast<std::size_t>(i)].bounds_count = 9;
+        }
+        for (int i = 0; i < 5; ++i) {
+          env.obi[static_cast<std::size_t>(i)] = 555 + i;
+          env.obk[static_cast<std::size_t>(i)] = BoundKind::edge;
+        }
+        o.poly_count = 2; o.bound_count = 5;   // ★ 非空の追記
+        ember::boolean_diag_reset(&d);
+        ember::boolean_failure_reset(&f);
+        Fallible<int, ember::BooleanError> rf2 = ember::cell_execute(
+            c, 100, 200, ember::BoolOp::subtract, ember::BooleanPass::fill, a6_budget(),
+            &p, &w, &o, &d, &f);
+        deep = rf2.ok() && rf2.value() == 14 && o.poly_count == 14 && o.bound_count == 53;
+        // ★ 既存の 2 枚・5 本が保たれていること
+        for (int i = 0; deep && i < 2; ++i)
+          deep = (o.polys[i].support_index == 777 + i && o.polys[i].bounds_begin == 100 + i &&
+                  o.polys[i].bounds_count == 9);
+        for (int i = 0; deep && i < 5; ++i)
+          deep = (o.bound_index[i] == 555 + i && o.bound_kind[i] == BoundKind::edge);
+        // ★ 追記された 12 枚: 支持索引・境界区間・境界の集合・種別
+        for (int i = 0; deep && i < 12; ++i) {
+          const ember::OutputPolygon& q = o.polys[2 + i];
+          const bool flipped = (q.support_index % 2) != 0;
+          const int own = flipped ? (q.support_index - 1) : q.support_index;
+          // 支持索引は入力のどれかに一致し、A なら非反転・B なら反転であること
+          const bool is_b = (i >= 6);
+          if (own != want_sup[i] || flipped != is_b) { deep = false; break; }
+          if (q.bounds_count != 4) { deep = false; break; }
+          if (q.bounds_begin != (i == 0 ? 5 : o.polys[2 + i - 1].bounds_begin + 4)) {
+            deep = false; break;
+          }
+          // 境界の集合が入力の 4 本と一致すること（★ 巡回順は反転し得るので集合で見る）
+          bool used[4] = {false, false, false, false};
+          for (int j = 0; j < 4; ++j) {
+            if (o.bound_kind[q.bounds_begin + j] != BoundKind::support) { deep = false; break; }
+            bool hit = false;
+            for (int k = 0; k < 4; ++k)
+              if (!used[k] && o.bound_index[q.bounds_begin + j] == want_bnd[i][k]) {
+                used[k] = true; hit = true; break;
+              }
+            if (!hit) { deep = false; break; }
+          }
+        }
+        CHECK(deep);
+        if (!deep) {
+          std::printf("  [general leaf] fill: poly=%d bound=%d\n", o.poly_count, o.bound_count);
+          a6_print_failure("general leaf fill", rf2, f);
+        }
+      }
+      // (3) ★★ 独立判定（V5-B）に掛ける。★ 【体積は測っていない】。
+      //   見るのは「期待平面への所属・期待外向き・巡回順の符号・面積による被覆・
+      //   片どうしの重複 0」である（a6_judge の実体）。★ 体積判定と書かない。
+      //   ★ 巡回順の取り違えは、集合の比較では検出できない。ここが本当の検査である。
+      bool judged = false;
+      if (cok) {
+        std::vector<A6Region> reg;
+        a6_box_regions(0, 0, 0, 8, 8, 8, 0, false, &reg);   // A の 6 面（外向き）
+        a6_box_regions(2, 2, 2, 6, 6, 6, 6, true, &reg);    // B の 6 面（★ 反転）
+        o.poly_count = 0; o.bound_count = 0;                // ★ 判定用にゼロから詰め直す
+        ember::boolean_diag_reset(&d);
+        ember::boolean_failure_reset(&f);
+        Fallible<int, ember::BooleanError> rj = ember::cell_execute(
+            c, 100, 200, ember::BoolOp::subtract, ember::BooleanPass::fill, a6_budget(),
+            &p, &w, &o, &d, &f);
+        judged = rj.ok() && o.poly_count == 12 && a6_judge(o, p, reg, &env.jwork);
+        CHECK(judged);
+        if (!judged) {
+          std::printf("  [general leaf] judge: poly=%d\n", o.poly_count);
+          a6_print_failure("general leaf judge", rj, f);
+        }
+      }
+
+      // ★★ 番人: 狙った【入力の特性】が実際に成立していること。
+      //   ★ 成功しただけでは、一般葉の前提を通したことにならない。
+      bool shape = true;
+      int nonmatch = 0, nonplus1 = 0;
+      // ★ 集計は打ち切らずに最後まで回す（途中で止めると印字が部分集計になる）
+      for (int i = 0; i < 12; ++i) {
+        if (w.soup_faces[i].bounds.count != 4) shape = false;   // ★ 4 辺
+        if (want_sup[i] != 2 * i) ++nonmatch;                   // ★ 支持索引 != 2i
+        for (int j = 0; j < 4; ++j) {
+          const ember::CutPlaneRef& r = w.face_edge_ref[4 * i + j];
+          if (r.kind != BoundKind::support) shape = false;       // ★ 入力時点の support 境界
+          if (r.index_neg != r.index + 1) ++nonplus1;            // ★ 反転参照が +1 でない
+        }
+      }
+      shape = shape && nonmatch == 11 && nonplus1 == 48;
+      CHECK(shape);
+      if (!shape) std::printf("  [general leaf] shape: nonmatch=%d nonplus1=%d\n",
+                              nonmatch, nonplus1);
+      if (cok && flip_seen && nosplit && deep && shape && judged)
+        bump("a6_cell_general_leaf");
+    }
+  }
+
+  // ---- U2: ★ 指定した【反転参照索引】が、実際の分割で正側の境界として使われる ---------
+  //
+  // ★★ 内包 2 箱の対照（上）では、境界の反転参照を使う経路を【通らない】。
+  //   `bsp_insert_other` の非共平面枝は相手の【支持平面】を使い、
+  //   境界の反転参照列を使うのは【共平面枝】だけである（bsp.hpp）。
+  //   ★ さらに「同じ平面の別の索引」を指定しても、幾何だけを見れば区別できない。
+  //     **索引そのものを照合する。**
+  //
+  // 配置: A = [0,8]x[0,8]x[0,4] の上に B = [2,6]x[2,6]x[4,8] を載せる。
+  //   A の +z 面（8x8）と B の -z 面（4x4）が【共平面】で、B の 4 辺が A の面を切る。
+  //
+  // ★★ 2 つの仕掛けが要る（どちらも「静的に辿って分かった」ことである）:
+  //  (1) **順序**: 相手は o の昇順に入る。B の側面（非共平面）は、閉半空間クリップのため
+  //      z=4 に接するだけでも【正長の線分として残り】、同じ平面を先に節へ入れてしまう。
+  //      そうなると共平面枝の線分は s0=s1=0 で分割せず、指定した反転索引が書かれない。
+  //      → soup の並びを変えて、**B の -z 面を B の側面より前**に置く。
+  //  (2) **別索引**: B の -z 面の境界に、同じ平面の【複製】をプールへ積んで使う。
+  //      複製 S_j の直後に -S_j を置く（＝ S_j + 1 が正しい反転平面になる）。
+  //      指定する反転索引 N_j は【さらに別の場所】へ積んだ -S_j である。
+  //      ★ これで「+1 へ戻す誤り」は幾何では区別できず、**索引でだけ**露出する。
+  //      ★ S_j / S_j+1 / N_j はこの面の境界以外どこからも参照されない。
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(0, 0, 0, 8, 8, 4, &A);
+    a6_box(2, 2, 4, 6, 6, 8, &B);
+    ember::MeshInput MA, MB;
+    MA.tris = A.data(); MA.count = static_cast<int>(A.size());
+    MB.tris = B.data(); MB.count = static_cast<int>(B.size());
+    env.opolys.assign(4096, ember::OutputPolygon());
+    env.obk.assign(65536, BoundKind::support);
+    env.obi.assign(65536, -1);
+    ember::PlanePools p; ember::OutputSoup o; ember::BooleanWork w;
+    ember::BooleanDiagnostics d; ember::BooleanFailure f;
+    a6_bind(&env, &p, &w, &o);
+    ember::Box bx; ember::DefinedPoint rf;
+    Fallible<int, ember::BooleanError> built = ember::boolean_build(MA, MB, &p, &w, &bx, &rf);
+    CHECK(built.ok() && built.value() == 24);
+    if (built.ok() && built.value() == 24) {
+      // ★ 枠 5 = A の +z 面、枠 6 = B の -z 面（★ B の側面より前）
+      static const int slot_face[12] = {0, 1, 2, 3, 4, 5, 10, 6, 7, 8, 9, 11};
+      int want_sup[12] = {0};
+      int want_bnd[12][4] = {{0}};
+      int want_neg[12][4] = {{0}};
+      a6_make_quad_soup(&w, p, want_sup, want_bnd, want_neg, slot_face);
+
+      // ★ 枠 6（B の -z 面）の境界を【複製した平面】へ差し替える
+      int Sd[4] = {0, 0, 0, 0}, Nd[4] = {0, 0, 0, 0};
+      int cnt = p.support_count;
+      // ★ 複製 12 枚ぶん、A5 の補助枠（kAuxReserve = 200 相当）を食う。
+      //   ★ 余白が減るので、将来 A5 の消費が増えたらここを思い出すこと。
+      const bool room = (cnt + 12) <= p.support_capacity;
+      CHECK(room);
+      if (room) {
+        for (int j = 0; j < 4; ++j) {
+          const int src = w.face_index[4 * 6 + j];
+          env.sup[static_cast<std::size_t>(cnt)] = p.supports[src];              // S_j
+          Sd[j] = cnt; ++cnt;
+          env.sup[static_cast<std::size_t>(cnt)] =
+              ember::negate_plane(p.supports[src]);                              // S_j + 1
+          ++cnt;
+        }
+        for (int j = 0; j < 4; ++j) {
+          env.sup[static_cast<std::size_t>(cnt)] =
+              ember::negate_plane(env.sup[static_cast<std::size_t>(Sd[j])]);      // N_j
+          Nd[j] = cnt; ++cnt;
+        }
+        p.support_count = cnt;
+        for (int j = 0; j < 4; ++j) {
+          w.face_index[4 * 6 + j] = Sd[j];
+          w.face_edge_ref[4 * 6 + j].index = Sd[j];
+          w.face_edge_ref[4 * 6 + j].index_neg = Nd[j];
+        }
+      }
+
+      w.ws.store.planes = p.supports;
+      w.ws.store.prefix_count = p.support_count;   // ★ 複製を積んだ【後】の件数
+      w.ws.store.used = p.support_count;
+      w.ws.store.capacity = p.support_capacity;
+      ember::PlaneArrays pl; pl.edges = p.edges; pl.supports = p.supports;
+      ember::Soup sp; sp.faces = w.soup_faces; sp.count = 12; sp.dim = kBoolDim;
+      std::int64_t wr[kBoolDim] = {0, 0};
+      ember::LocalContext c;
+      c.soup = sp; c.pl = pl; c.box = bx; c.reference = rf; c.w_ref = wr; c.dim = kBoolDim;
+
+      o.poly_count = 0; o.bound_count = 0;
+      ember::boolean_diag_reset(&d);
+      ember::boolean_failure_reset(&f);
+      Fallible<int, ember::BooleanError> rc = ember::cell_execute(
+          c, 100, 200, ember::BoolOp::unite, ember::BooleanPass::count, a6_budget(),
+          &p, &w, &o, &d, &f);
+      const int want_poly = o.poly_count, want_bound = o.bound_count;
+      const bool cok = room && rc.ok() && want_poly > 0;
+      CHECK(cok);
+      if (!cok) a6_print_failure("edge ref count", rc, f);
+      // ★ 番人（★ room が偽のときは soup が未改変なので、成立しても意味が無い）
+      //   1: 共平面の経路を実際に通っていること
+      //   2: 実際に切断が起きていること（分割が無ければ反転参照は書かれない）
+      const bool cop = room && d.coplanar_area >= 1;
+      const bool split_seen = room && d.leaf_splits >= 1;
+      CHECK(cop);
+      CHECK(split_seen);
+      if (!cop || !split_seen)
+        std::printf("  [edge ref] room=%d coplanar_area=%lld leaf_splits=%lld poly=%d\n",
+                    room ? 1 : 0, static_cast<long long>(d.coplanar_area),
+                    static_cast<long long>(d.leaf_splits), want_poly);
+      // ★ 並べ替えた soup でも、狙った入力の特性が保たれていること
+      bool shape = true;
+      for (int i = 0; i < 12; ++i) {
+        if ((want_sup[i] % 2) != 0) shape = false;             // ★ 支持は偶数
+        for (int j = 0; j < 4; ++j)
+          if (i != 6 && want_neg[i][j] != want_bnd[i][j] + 3) shape = false;  // ★ +1 ではない
+      }
+      for (int j = 0; j < 4; ++j)
+        if (Nd[j] == Sd[j] + 1) shape = false;                  // ★ 枠 6 も +1 ではない
+      CHECK(shape);
+
+      bool used_ok = false;
+      if (cok) {
+        o.poly_count = 0; o.bound_count = 0;
+        ember::boolean_diag_reset(&d);
+        ember::boolean_failure_reset(&f);
+        Fallible<int, ember::BooleanError> rfl = ember::cell_execute(
+            c, 100, 200, ember::BoolOp::unite, ember::BooleanPass::fill, a6_budget(),
+            &p, &w, &o, &d, &f);
+        int hit_neg = 0, hit_plus1 = 0;
+        if (rfl.ok() && o.poly_count == want_poly && o.bound_count == want_bound) {
+          for (int b = 0; b < o.bound_count; ++b) {
+            if (o.bound_kind[b] != BoundKind::support) continue;
+            const int idx = o.bound_index[b];
+            for (int j = 0; j < 4; ++j) {
+              if (idx == Nd[j]) ++hit_neg;        // ★ 指定した反転索引が使われた
+              if (idx == Sd[j] + 1) ++hit_plus1;  // ★ +1 へ戻した誤り（同じ平面・別索引）
+            }
+          }
+          // ★ 期待は【指定した索引の集合 N の出現合計が 4】であること［導出］。
+          //   ★ 各 N_j が 1 回ずつであることは見ていない（集合への一致を合算している）。
+          //   ★ `>= 1` だと「4 本のうち 1 本だけ正しい」変異を見逃すので等号にする。
+          //   ★ 外れたら印字した数から入る（期待の導出を疑う余地も残す）。
+          used_ok = (hit_neg == 4 && hit_plus1 == 0);
+        }
+        CHECK(used_ok);
+        if (!used_ok) {
+          std::printf("  [edge ref] fill: poly=%d bound=%d hit_neg=%d hit_plus1=%d\n",
+                      o.poly_count, o.bound_count, hit_neg, hit_plus1);
+          a6_print_failure("edge ref fill", rfl, f);
+        }
+      }
+      // ★★ この対照が【検出しないもの】:
+      //   - 負側と正側の索引を【入れ替える】変異（N_j は負側に書かれるので数は合う）。
+      //     ★ 側の取り違えは、向き・被覆を見る独立判定の側が受け持つ。
+      //   - 共平面【以外】の経路の索引（この対照は共平面枝だけを見る）。
+      if (cok && cop && split_seen && shape && used_ok) bump("a6_cell_edge_ref_used");
+    }
+  }
+
+  // ---- U3: 追記の【累計上限】を、小さい非空入力の count 走査で実際に踏む ------------
+  //
+  // ★ 1 セルでゼロから数える限り到達しないが、【追記入口】なので開始件数は呼出側が持つ。
+  //   巨大な確保もセル木も要らない: 開始件数を上限の際に置けばよい。
+  // ★ 失敗の段は output（材料の不備 ＝ build ではない）。加算前の件数が保たれること。
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(0, 0, 0, 2, 2, 2, &A);
+    a6_box(4, 4, 4, 6, 6, 6, &B);   // ★ 互いに素（確実に成功し、出力が正になる配置）
+    ember::MeshInput MA, MB;
+    MA.tris = A.data(); MA.count = static_cast<int>(A.size());
+    MB.tris = B.data(); MB.count = static_cast<int>(B.size());
+    env.opolys.assign(4096, ember::OutputPolygon());
+    env.obk.assign(65536, BoundKind::support);
+    env.obi.assign(65536, -1);
+    ember::PlanePools p; ember::OutputSoup o; ember::BooleanWork w;
+    ember::BooleanDiagnostics d; ember::BooleanFailure f;
+    a6_bind(&env, &p, &w, &o);
+    ember::Box bx; ember::DefinedPoint rf;
+    Fallible<int, ember::BooleanError> built = ember::boolean_build(MA, MB, &p, &w, &bx, &rf);
+    CHECK(built.ok());
+    if (built.ok()) {
+      w.ws.store.planes = p.supports;
+      w.ws.store.prefix_count = p.support_count;
+      w.ws.store.used = p.support_count;
+      w.ws.store.capacity = p.support_capacity;
+      ember::PlaneArrays pl; pl.edges = p.edges; pl.supports = p.supports;
+      ember::Soup sp; sp.faces = w.soup_faces; sp.count = built.value(); sp.dim = kBoolDim;
+      std::int64_t wr[kBoolDim] = {0, 0};
+      ember::LocalContext c;
+      c.soup = sp; c.pl = pl; c.box = bx; c.reference = rf; c.w_ref = wr; c.dim = kBoolDim;
+      const long long ftot = static_cast<long long>(built.value());
+      const auto run = [&](int p0, int b0) {
+        o.poly_count = p0; o.bound_count = b0;
+        ember::boolean_diag_reset(&d);
+        ember::boolean_failure_reset(&f);
+        return ember::cell_execute(c, MA.count, ftot, ember::BoolOp::unite,
+                                   ember::BooleanPass::count, a6_budget(), &p, &w, &o, &d, &f);
+      };
+      // ★ 失敗の段まで見る（入口契約の build 段の判定を流用しない）
+      const auto over = [&](const Fallible<int, ember::BooleanError>& r) {
+        return !r.ok() && r.has_error(ember::BooleanError::insufficient_capacity) &&
+               f.has_stage && f.stage == ember::BooleanStage::output;
+      };
+      bool all = true;
+      const auto note = [&](bool ok_) { all = all && ok_; return ok_; };
+      // ★ 番人: 同じ入力がゼロ開始では成功し、出力が正であること
+      {
+        Fallible<int, ember::BooleanError> r = run(0, 0);
+        const bool v = r.ok() && o.poly_count > 0 && o.bound_count > 0;
+        CHECK(v); note(v);
+      }
+      // (p1) 多角形の累計が上限
+      {
+        Fallible<int, ember::BooleanError> r = run(2147483647, 0);
+        const bool v = over(r) && o.poly_count == 2147483647 && o.bound_count == 0;
+        CHECK(v); note(v);
+      }
+      // (p2) 境界の累計が上限（★ 葉の境界は 3 本以上なので、残り 2 では必ず溢れる）
+      {
+        Fallible<int, ember::BooleanError> r = run(0, 2147483645);
+        const bool v = over(r) && o.poly_count == 0 && o.bound_count == 2147483645;
+        CHECK(v); note(v);
+      }
+      if (all) bump("a6_cell_append_limits");
+    }
+  }
+
+  // ---- U1/U3: 一般葉入口の【入口契約】が破れていれば invalid_input で拒否する ----
+  //
+  // ★ 索引の意味が違うと、失敗せずに幾何が壊れる。だから入口で落とす。
+  {
+    std::vector<A6Tri> A, B;
+    a6_box(0, 0, 0, 2, 2, 2, &A);
+    a6_box(4, 4, 4, 6, 6, 6, &B);
+    ember::MeshInput MA, MB;
+    MA.tris = A.data(); MA.count = static_cast<int>(A.size());
+    MB.tris = B.data(); MB.count = static_cast<int>(B.size());
+    env.opolys.assign(4096, ember::OutputPolygon());
+    env.obk.assign(65536, BoundKind::support);
+    env.obi.assign(65536, -1);
+    ember::PlanePools p; ember::OutputSoup o; ember::BooleanWork w;
+    ember::BooleanDiagnostics d; ember::BooleanFailure f;
+    a6_bind(&env, &p, &w, &o);
+    ember::Box bx; ember::DefinedPoint rf;
+    Fallible<int, ember::BooleanError> built = ember::boolean_build(MA, MB, &p, &w, &bx, &rf);
+    CHECK(built.ok());
+    if (built.ok()) {
+      w.ws.store.planes = p.supports;
+      w.ws.store.prefix_count = p.support_count;
+      w.ws.store.used = p.support_count;
+      w.ws.store.capacity = p.support_capacity;
+      ember::PlaneArrays pl; pl.edges = p.edges; pl.supports = p.supports;
+      ember::Soup sp; sp.faces = w.soup_faces; sp.count = built.value(); sp.dim = kBoolDim;
+      std::int64_t wr[kBoolDim] = {0, 0};
+      ember::LocalContext c;
+      c.soup = sp; c.pl = pl; c.box = bx; c.reference = rf; c.w_ref = wr; c.dim = kBoolDim;
+
+      // ★ faces_total は【大域の総面数】。この試験は 1 セル＝全面なので sp.count と同値になる。
+      const long long ftot = static_cast<long long>(sp.count);
+      const auto call_ft = [&](const ember::LocalContext& cc, int fa, long long ft) {
+        o.poly_count = 0; o.bound_count = 0;
+        // ★ 契約 (14): diag / fail を戻すのは呼出側である。
+        //   ★ cell_execute は戻さないので、ここで戻さないと【不定値を加算する】。
+        ember::boolean_diag_reset(&d);
+        ember::boolean_failure_reset(&f);
+        return ember::cell_execute(cc, fa, ft, ember::BoolOp::unite, ember::BooleanPass::count,
+                                   a6_budget(), &p, &w, &o, &d, &f);
+      };
+      const auto call = [&](const ember::LocalContext& cc, int fa) { return call_ft(cc, fa, ftot); };
+      // ★ 契約違反は invalid_input で、しかも段は build（＝ 材料の不備）であること。
+      //   ★ 段まで見ないと「別の理由で落ちた」を見逃す。
+      const auto bad = [&](const Fallible<int, ember::BooleanError>& r) {
+        return !r.ok() && r.has_error(ember::BooleanError::invalid_input) && f.has_stage &&
+               f.stage == ember::BooleanStage::build;
+      };
+      const auto cap = [&](const Fallible<int, ember::BooleanError>& r) {
+        return !r.ok() && r.has_error(ember::BooleanError::insufficient_capacity) && f.has_stage &&
+               f.stage == ember::BooleanStage::build;
+      };
+      bool all = true;
+      // ★★ 下の各検出器に付けた「削っても緑のまま」「単独の検出器になっている」という注は、
+      //   すべて【導出】である（発火順をコードで辿った結果）。★ 変異は【流していない】。
+      //   ★ ビルド・試験が承認されたら、実際に変異を流して確かめること。
+      // ★ この試験主体の CHECK は【文マクロ】である（値を持たない）。
+      //   ★ 判定を先に取ってから CHECK を文として呼ぶ（test_tool.cpp の式マクロと形が違う）。
+      const auto note = [&](bool ok_) { all = all && ok_; return ok_; };
+      // (a) 正の基準: 契約を満たせば成功する
+      { const bool v = call(c, MA.count).ok(); CHECK(v); note(v); }
+      // (b) dim != 2（★ 多入力への読み替えを拒む）
+      { ember::LocalContext x = c; x.dim = 3; const bool v = bad(call(x, MA.count)); CHECK(v); note(v); }
+      // (c) faces_a が範囲外（★ 上限は【大域の総面数】であって、セルの面片数ではない）
+      { const bool v = bad(call(c, -1)); CHECK(v); note(v); }
+      { const bool v = bad(call_ft(c, sp.count + 1, ftot)); CHECK(v); note(v); }
+      // (c3) faces_total が faces_a を下回る
+      //   ★ これは【冗長な対照】である。この検査を外しても、続く id の範囲検査が
+      //     同じ invalid_input を返す。(c) の 2 本目が単独の検出器になっている［導出］。
+      { const bool v = bad(call_ft(c, MA.count, static_cast<long long>(MA.count) - 1));
+        CHECK(v); note(v); }
+      // (d) support_index が奇数（★ 反転が +1 にある、という契約が崩れる）
+      {
+        const int keep = w.soup_faces[0].support_index;
+        w.soup_faces[0].support_index = keep + 1;
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        w.soup_faces[0].support_index = keep;
+      }
+      // (d0) support_index が【負】（★ 範囲外読みへ進む形。奇数の対照では殺せない）
+      {
+        const int keep = w.soup_faces[0].support_index;
+        w.soup_faces[0].support_index = -2;   // ★ 偶数なので (d) では落ちない
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        w.soup_faces[0].support_index = keep;
+      }
+      // (d2) support_index の反転がプールの外
+      {
+        const int keep = w.soup_faces[0].support_index;
+        // ★ 【偶数】にしておく。奇数だと (d) の検査で落ちてしまい、範囲の検査を殺せない。
+        w.soup_faces[0].support_index = p.support_count + (p.support_count % 2);
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        w.soup_faces[0].support_index = keep;
+      }
+      // (e) 前置和と境界数が合わない
+      //   ★【末尾の番兵】を動かす。★ 途中を動かすと、後続の面で反転参照列の
+      //     【内容照合】が先に発火し、本数の検査を製品から削っても緑のままになる。
+      //     末尾なら後続が無いので、本数の検査だけが発火する。
+      {
+        const int keep = w.face_bound_begin[sp.count];
+        w.face_bound_begin[sp.count] = keep + 1;   // ★ 最後の面だけ 4 本になる
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        w.face_bound_begin[sp.count] = keep;
+      }
+      // (e2) 前置和が境界配列の外
+      //   ★ 前置和は正しいまま【容量の側】を 1 つ縮める。★ 前置和をずらすと、
+      //     容量の検査を削ったときに配列外を読む（＝ 緑赤がメモリ内容次第になる）。
+      {
+        const int keep = w.bound_capacity;
+        w.bound_capacity = 3 * sp.count - 1;   // ★ 最後の面の終端だけが外に出る
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        w.bound_capacity = keep;
+      }
+      // (e4) 反転参照列の中身が、その面の境界とずれている（★ 本数だけでは検出できない）
+      {
+        const int keep = w.face_edge_ref[0].index;
+        w.face_edge_ref[0].index = keep + 2;   // ★ 別の辺平面を指す（範囲内のまま）
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        w.face_edge_ref[0].index = keep;
+      }
+      // (e7) 反転参照列の【種別】が、その面の境界とずれている
+      {
+        const BoundKind keep = w.face_edge_ref[0].kind;
+        w.face_edge_ref[0].kind = BoundKind::support;   // ★ 実際の境界は edge
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        w.face_edge_ref[0].kind = keep;
+      }
+      // (e5) 反転参照列の反転索引がプールの外
+      {
+        const int keep = w.face_edge_ref[0].index_neg;
+        w.face_edge_ref[0].index_neg = p.edge_count;
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        w.face_edge_ref[0].index_neg = keep;
+      }
+      // (e6) 反転参照列の配列が無い
+      {
+        ember::CutPlaneRef* keep = w.face_edge_ref;
+        w.face_edge_ref = nullptr;
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        w.face_edge_ref = keep;
+      }
+      // (f) 元面 ID が範囲外（★ 上限は faces_total）
+      {
+        const long long keep = w.soup_faces[0].id;
+        w.soup_faces[0].id = ftot;
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        w.soup_faces[0].id = keep;
+      }
+      // (f2) ★ 元面 ID が【重複】する（bsp.hpp:596 の t_id > other_id が壊れる）
+      {
+        const long long keep = w.soup_faces[1].id;
+        w.soup_faces[1].id = w.soup_faces[0].id;
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        w.soup_faces[1].id = keep;
+      }
+      // (g) 境界が 3 本未満
+      //   ★【最後の面】を 2 本にする。番兵を 1 つ詰めれば本数は整合するので、
+      //     本数の検査でも内容照合でもなく「3 本未満」の検査だけが発火する。
+      //     ★ この検査を削ると bsp_init が arrangement_failed を返す（invalid_input ではない）ので、
+      //       bad() が偽になって試験が赤くなる ＝ 単独の検出器になっている［導出］。
+      {
+        const int last = sp.count - 1;
+        const int keep = w.soup_faces[last].bounds.count;
+        const int ks = w.face_bound_begin[sp.count];
+        w.soup_faces[last].bounds.count = 2;
+        w.face_bound_begin[sp.count] = ks - 1;
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        w.soup_faces[last].bounds.count = keep;
+        w.face_bound_begin[sp.count] = ks;
+      }
+      // (h) 面数が作業域の上限を超える（★ 容量不足であることまで見る）
+      {
+        const int keep = w.face_capacity;
+        w.face_capacity = sp.count - 1;
+        const bool v = cap(call(c, MA.count)); CHECK(v); note(v);
+        w.face_capacity = keep;
+      }
+      // (i) 前置和の配列が無い
+      {
+        int* keep = w.face_bound_begin;
+        w.face_bound_begin = nullptr;
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        w.face_bound_begin = keep;
+      }
+      // (j) 契約 (11): ctx の平面配列が pools と別物（★ 索引の意味がずれる）
+      {
+        std::vector<SupportPlane> other(static_cast<std::size_t>(p.support_capacity),
+                                        env.sup[0]);
+        ember::LocalContext x = c;
+        x.pl.supports = other.data();
+        // ★ 平面ストアも一緒に移す。★ そうしないと、契約 (11) の検査を製品から削ったとき、
+        //   後ろにある契約 (10)（ストアが ctx.pl.supports を指すこと）が代わりに発火し、
+        //   この検出器が死ぬ（＝ 削っても緑のまま）。
+        SupportPlane* keep = w.ws.store.planes;
+        w.ws.store.planes = other.data();
+        const bool v = bad(call(x, MA.count)); CHECK(v); note(v);
+        w.ws.store.planes = keep;
+      }
+      // (k) 契約 (10): 平面ストアが ctx.pl.supports を指していない
+      {
+        SupportPlane* keep = w.ws.store.planes;
+        w.ws.store.planes = nullptr;
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        w.ws.store.planes = keep;
+      }
+      // (k2) 平面ストアの使用数が容量を超えている
+      {
+        const int keep = w.ws.store.used;
+        w.ws.store.used = w.ws.store.capacity + 1;
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        w.ws.store.used = keep;
+      }
+      // (n) boolean_build の【演算前】の境界容量検査（★ cell_execute ではなく組立て側）
+      //   ★ 3 * total 本ぶんの境界が要る。容量を 1 つ減らせばそこだけが発火する。
+      {
+        const int keep = w.bound_capacity;
+        w.bound_capacity = 3 * sp.count - 1;
+        ember::Box bx2; ember::DefinedPoint rf2;
+        Fallible<int, ember::BooleanError> rb = ember::boolean_build(MA, MB, &p, &w, &bx2, &rf2);
+        const bool v = !rb.ok() && rb.has_error(ember::BooleanError::insufficient_capacity);
+        CHECK(v); note(v);
+        w.bound_capacity = keep;
+      }
+      // ---- ★ R2: 固定前置（巻戻し先）と追記開始状態の対照 ------------------------
+      // (q1) 巻戻し先が不変前置とずれている（★ 入力の支持平面が補助平面に上書きされ得る）
+      {
+        const int kp = w.ws.store.prefix_count, ku = w.ws.store.used;
+        w.ws.store.prefix_count = p.support_count - 1;
+        w.ws.store.used = p.support_count - 1;
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        w.ws.store.prefix_count = kp; w.ws.store.used = ku;
+      }
+      // (q2) 同じ配列なのに store だけが過大な容量を主張する（★ 配列の外へ書く）
+      {
+        const int kc = w.ws.store.capacity;
+        w.ws.store.capacity = p.support_capacity + 1;
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        w.ws.store.capacity = kc;
+      }
+      // (q3) 箱の面が不変前置の外（★ 巻戻し後に無効になる索引）
+      {
+        ember::LocalContext x = c;
+        x.box.face[0] = p.support_count;
+        const bool v = bad(call(x, MA.count)); CHECK(v); note(v);
+      }
+      // (q4) 参照点の定義平面が不変前置の外
+      {
+        ember::LocalContext x = c;
+        x.reference.def[0] = p.support_count;
+        const bool v = bad(call(x, MA.count)); CHECK(v); note(v);
+      }
+      // (q5) 契約 (15): 辺プールの件数が容量を超えている（★ 索引の算術より先に見る）
+      {
+        const int kc = p.edge_capacity;
+        p.edge_capacity = p.edge_count - 1;
+        const bool v = bad(call(c, MA.count)); CHECK(v); note(v);
+        p.edge_capacity = kc;
+      }
+      // (q6) 契約 (16): 追記の開始件数が負（★ 空セルの早期 return より前に落ちること）
+      {
+        ember::LocalContext x = c;
+        x.soup.count = 0;   // ★ 空セルでも落ちる ＝ 検査が早期 return より前にある証拠
+        o.poly_count = -1; o.bound_count = 0;
+        ember::boolean_diag_reset(&d);
+        ember::boolean_failure_reset(&f);
+        Fallible<int, ember::BooleanError> r = ember::cell_execute(
+            x, MA.count, ftot, ember::BoolOp::unite, ember::BooleanPass::count, a6_budget(),
+            &p, &w, &o, &d, &f);
+        const bool v = bad(r); CHECK(v); note(v);
+        o.poly_count = 0; o.bound_count = 0;
+      }
+      // (q7) 契約 (16): fill 走査の開始件数が容量を超えている
+      //   ★ count 走査は容量 0 でも数えるので、この関係を count へ強制しないこと
+      {
+        o.poly_count = o.poly_capacity + 1; o.bound_count = 0;
+        ember::boolean_diag_reset(&d);
+        ember::boolean_failure_reset(&f);
+        Fallible<int, ember::BooleanError> rfill = ember::cell_execute(
+            c, MA.count, ftot, ember::BoolOp::unite, ember::BooleanPass::fill, a6_budget(),
+            &p, &w, &o, &d, &f);
+        const bool v1 = bad(rfill);
+        // ★ 同じ開始件数でも count 走査は入口で落ちない（★ 対照）
+        o.poly_count = o.poly_capacity + 1; o.bound_count = 0;
+        ember::boolean_diag_reset(&d);
+        ember::boolean_failure_reset(&f);
+        Fallible<int, ember::BooleanError> rcnt = ember::cell_execute(
+            c, MA.count, ftot, ember::BoolOp::unite, ember::BooleanPass::count, a6_budget(),
+            &p, &w, &o, &d, &f);
+        const bool v2 = rcnt.ok();
+        const bool v = v1 && v2; CHECK(v); note(v);
+        o.poly_count = 0; o.bound_count = 0;
+      }
+      // (q8) 契約 (16): fill 走査の開始【境界数】が容量を超えている
+      {
+        o.poly_count = 0; o.bound_count = o.bound_capacity + 1;
+        ember::boolean_diag_reset(&d);
+        ember::boolean_failure_reset(&f);
+        Fallible<int, ember::BooleanError> r = ember::cell_execute(
+            c, MA.count, ftot, ember::BoolOp::unite, ember::BooleanPass::fill, a6_budget(),
+            &p, &w, &o, &d, &f);
+        const bool v = bad(r); CHECK(v); note(v);
+        o.poly_count = 0; o.bound_count = 0;
+      }
+      // (q9) 契約 (16): 追記の開始【境界数】が負
+      {
+        ember::LocalContext x = c;
+        x.soup.count = 0;
+        o.poly_count = 0; o.bound_count = -1;
+        ember::boolean_diag_reset(&d);
+        ember::boolean_failure_reset(&f);
+        Fallible<int, ember::BooleanError> r = ember::cell_execute(
+            x, MA.count, ftot, ember::BoolOp::unite, ember::BooleanPass::count, a6_budget(),
+            &p, &w, &o, &d, &f);
+        const bool v = bad(r); CHECK(v); note(v);
+        o.poly_count = 0; o.bound_count = 0;
+      }
+      // ★★ ここまでで【単独の検出器を作れなかった】枝:
+      //   契約 (15) の support 側 3 項（契約 (10) の store 容量検査と同じ誤りを返すため）、
+      //   `poly_capacity < 0` / `bound_capacity < 0`（負容量は他の検査が先に拾う）、
+      //   `b1 < b0` と前置和が負（外すと配列外読みになるので検出器に適さない）。
+      //   ★ 「多重防護」であって「検査されている」ではない。docs/IMPL.md に一覧を置く。
+      // (m) 契約 (13): ctx.w_ref が無い
+      {
+        ember::LocalContext x = c;
+        x.w_ref = nullptr;
+        const bool v = bad(call(x, MA.count)); CHECK(v); note(v);
+      }
+      // (l) 空のセルは【累計】を返す（★ 0 を返すとセルをまたいだ集計が壊れる）
+      {
+        ember::LocalContext x = c;
+        x.soup.count = 0;
+        o.poly_count = 7; o.bound_count = 21;   // ★ 追記の途中を模す
+        ember::boolean_diag_reset(&d);
+        ember::boolean_failure_reset(&f);
+        Fallible<int, ember::BooleanError> r = ember::cell_execute(
+            x, MA.count, ftot, ember::BoolOp::unite, ember::BooleanPass::count, a6_budget(),
+            &p, &w, &o, &d, &f);
+        const bool v = r.ok() && r.value() == 7 && o.poly_count == 7 && o.bound_count == 21;
+        CHECK(v); note(v);
+      }
+      if (all) bump("a6_cell_entry_contract");
     }
   }
 
@@ -8145,6 +9194,8 @@ int main(int argc, char** argv) {
       "a6_negative_winding", "a6_judge_spans_pieces", "a6_judge_negative_controls",
       "a6_fail_bound_capacity", "a6_flipped_split", "a6_judge_coverage_controls",
       "a6_scan_mismatch", "a6_fail_generation_cause",
+      "a6_cell_execute_compat", "a6_cell_contact_owner", "a6_cell_entry_contract",
+      "a6_cell_general_leaf", "a6_cell_edge_ref_used", "a6_cell_append_limits",
   };
   std::printf("---- 経路の発火件数（*_case は固定ケースの実行回数）と到達幅 ----\n");
   for (const auto& kv : g_count) std::printf("%-32s %ld\n", kv.first.c_str(), kv.second);
@@ -8152,9 +9203,9 @@ int main(int argc, char** argv) {
   //   「発火 0 なら落ちる」はずの門が【無検査のまま緑】になる。名簿の長さも門にする。
   {
     const std::size_t required_n = sizeof(required) / sizeof(required[0]);
-    if (required_n < 265) {
+    if (required_n < 271) {
       ++g_failures;
-      std::printf("ROSTER FAIL: required の件数 %zu < 265\n", required_n);
+      std::printf("ROSTER FAIL: required の件数 %zu < 271\n", required_n);
     }
   }
   for (const char* name : required)

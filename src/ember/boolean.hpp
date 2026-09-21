@@ -28,6 +28,7 @@
 //   出力領域やプールを次の呼出しで上書きする場合、前の結果は失効する。arena の寿命とは切り離す。
 
 #include <cstdint>
+#include <limits>
 
 #include "ember/bsp.hpp"
 #include "ember/generate.hpp"
@@ -154,15 +155,27 @@ inline void boolean_diag_reset(BooleanDiagnostics* d) {
 //         support_capacity は前置ぶんに加えてこの補助枠を含む大きさが要る。
 //   - 参照を取得した後に再配置しないこと（A4 の BspArena・A5 の Workspace と同じ）。
 //   - 列挙子は有効値のみ。無効な BoolOp / BooleanPass は入口で invalid_input にする。
+//   - ★ 第 2 段（U2）で増えた前提: BooleanWork::face_bound_begin は
+//     【F + 1 要素】で、bound_capacity は face_kind / face_index / face_edge_ref の要素数。
+//     ★ これらの配列が【非 nullptr であること】は boolean_build では検査しない
+//       （face_kind などと同じ流儀で、呼出側の保証に残す）。
+//       ★ cell_execute の側は入口で検査する（契約 (13)）。検査する側と残す側を分ける。
+//     ★ boolean_build は【入力が空でも】末尾の番兵 face_bound_begin[0] を書く。
+//     すなわち「空入力なら作業域の配列を 1 つも触らない」という旧来の性質は【無くなった】。
 
 // ---- 作業域（呼出側所有）------------------------------------------------------
 struct BooleanWork {
   BspArena arena;   // ★ branch_counts は面ごとに 0 へ戻す（bsp_init は初期化しない）
   Workspace ws;     // ★ ws.store.planes は PlanePools::supports と同一でなければならない
-  // M1 が組む面ごとの不変データ
-  BoundKind* face_kind;        // >= 3F
-  int* face_index;             // >= 3F
-  CutPlaneRef* face_edge_ref;  // >= 3F
+  // 面ごとの不変データ。★ 第 2 段（U2）で【面あたり 3 本の固定】をやめ、可変長にした。
+  //   面 i の境界は [face_bound_begin[i], face_bound_begin[i+1]) を占める。
+  //   ★ boolean_build は 3 本ずつ詰めるので、face_bound_begin[i] == 3i になる（旧と同じ配置）。
+  BoundKind* face_kind;        // >= 境界の総数
+  int* face_index;             // >= 境界の総数
+  CutPlaneRef* face_edge_ref;  // >= 境界の総数。★ 境界ごとの【実際の反転索引】を持つ
+  int* face_bound_begin;       // >= F + 1。前置和（★ 第 2 段で追加）
+                               // ★ 入力が空（F = 0）でも [0] に番兵を書く
+  int bound_capacity;          // 上の 3 配列の要素数（★ 第 2 段で追加）
   PolygonBounds* face_bounds;  // >= F
   SoupFace* soup_faces;        // >= F
   std::int64_t* face_dw;       // >= 2F
@@ -268,6 +281,12 @@ inline Fallible<int, BooleanError> boolean_build(const MeshInput& a, const MeshI
   const int total = fa + fb;
   if (total > kBoolMaxFaces) return F::failure(BooleanError::invalid_input);
   if (total > work->face_capacity) return F::failure(BooleanError::insufficient_capacity);
+  // ★ U2: 面あたり 3 本ぶんの境界と、前置和の番兵 1 つが要る（演算の前に検査する）
+  //   ★ いまは直前の kBoolMaxFaces（32）の門で先に落ちるので【到達しない】。
+  //     一般化（面数上限を外す段）で効くように、先に置いておく。
+  if (total > (std::numeric_limits<int>::max() - 1) / 3)
+    return F::failure(BooleanError::invalid_input);
+  if (3 * total > work->bound_capacity) return F::failure(BooleanError::insufficient_capacity);
 
   pools->support_count = 0;
   pools->edge_count = 0;
@@ -320,6 +339,7 @@ inline Fallible<int, BooleanError> boolean_build(const MeshInput& a, const MeshI
       work->face_edge_ref[3 * f + e].index = ei;
       work->face_edge_ref[3 * f + e].index_neg = eni;
     }
+    work->face_bound_begin[f] = 3 * f;  // ★ U2: 三角形なので 3 本ずつ（旧と同じ配置）
     work->face_bounds[f].kind = &work->face_kind[3 * f];
     work->face_bounds[f].index = &work->face_index[3 * f];
     work->face_bounds[f].edges = pools->edges;
@@ -335,6 +355,8 @@ inline Fallible<int, BooleanError> boolean_build(const MeshInput& a, const MeshI
     work->soup_faces[f].dw = &work->face_dw[2 * f];
     work->soup_faces[f].id = static_cast<long long>(f);  // ★ A の入力順 → B の入力順の通番
   }
+
+  work->face_bound_begin[total] = 3 * total;  // ★ U2: 末尾の番兵
 
   if (!any) {  // F = 0（空入力）。★ AABB も m の計算にも入らない
     out_box->lo[0] = out_box->lo[1] = out_box->lo[2] = 0;
@@ -373,9 +395,349 @@ inline Fallible<int, BooleanError> boolean_build(const MeshInput& a, const MeshI
   return F::success(total);
 }
 
-// ---- M3〜M5: arrangement・分類・選別・出力 -------------------------------------
+// ---- 一般の葉（＝ 1 セル）の入口（★ 第 2 段 U1）----------------------------------
 //
-// 戻り値: 出力多角形の数（count 走査でも同じ数を返す）
+// M3〜M5（arrangement・分類・選別・出力）を、1 セルぶん実行する。
+//
+// 戻り値: 【この呼出しの後の】out->poly_count（＝ 追記後の累計）。
+//   ★ 「この呼出しが足した数」ではない。★ count 走査と fill 走査で同じ値になること。
+//
+// ★★ 入口契約（呼出側が守ること）:
+//  (1) ctx.soup の各面は【一般の凸多角形】でよい。境界は support と edge の混在でよい。
+//      ★ bounds.kind / bounds.index は非 nullptr で、count 本ぶん有効であること。
+//      ★ bounds.count >= 3（多角形なので）。★ 入口で検査する。
+//  (2) ctx.soup.faces[i].support_index は【偶数】で、その反転は support_index + 1 にあること。
+//      ★ boolean_build の配置（2i / 2i+1）と同じ。★ 入口で検査する。
+//  (3) work->face_bound_begin[i+1] - work->face_bound_begin[i] == ctx.soup.faces[i].bounds.count。
+//      その範囲の work->face_edge_ref[] は、面 i の境界 j に対応する
+//      【実際の平面索引と、その反転の索引】を持つこと。★ 常に index+1 とは限らない。
+//  (4) ctx.w_ref は【非零でよい】。ctx.dim == kBoolDim（＝ 2。★ 二入力に限る）。
+//      ★ 可変次元を受けることを「多入力 Boolean 対応」と読み替えない。
+//  (5) faces_a は【大域の A の面数】、faces_total は【大域の総面数】。
+//      0 <= faces_a <= faces_total であること。
+//      faces[i].id < faces_a なら A 由来。0 <= faces[i].id < faces_total であること。
+//      ★ セルの面片数（ctx.soup.count）とは【別の量】である（分割で増減する）。
+//  (6) out は【追記】する。走査の開始時に poly_count / bound_count を 0 にするのは呼出側。
+//      ★ この関数は 0 に戻さない（セルをまたいで積むため）。
+//  (7) diag は【走査別】に集計する（count 走査と fill 走査を混ぜない）。★ 呼出側が分ける。
+//  (8) pools / work / ctx が指す平面は、出力を使い終わるまで生きていること（再確保しない）。
+//  (9) faces[i].id は【この soup の中で相異なる】こと。
+//      ★ bsp.hpp:50-53 の契約で、bsp.hpp:596 の t_id > other_id が共平面の対称性を破る。
+//      重複すると両方向で偽になり、共平面の面片が【二重出力】になる（失敗せずに壊れる）。
+// (10) work->ws.store の planes / prefix_count / used / capacity は呼出側が設定すること。
+//      planes == ctx.pl.supports、0 <= prefix_count <= used <= capacity。
+//      ★ prefix_count は葉ごとの巻戻し先である（cell_execute が used をそこへ戻す）。
+//      ★★【固定前置の契約（★ 今回はここを可変にしない）】
+//        prefix_count == pools->support_count、かつ store.capacity <= pools->support_capacity。
+//        ★ 前者が崩れると、巻戻しの先が不変前置の外になり、
+//          【入力の支持平面が補助平面に上書きされる】（失敗せずに幾何が壊れる）。
+//        ★ 後者が崩れると、同じ配列なのに store 側だけが過大な容量を主張でき、
+//          store_push が配列の外へ書く。
+//        ★ したがって、索引に使うすべての支持平面（面の支持とその反転・境界の支持・
+//          箱の 6 面・参照点の定義 3 枚）は【prefix_count 未満】でなければならない。
+// (11) ctx.pl.supports == pools->supports、ctx.pl.edges == pools->edges であること。
+// (12) 作業域の大きさ: ctx.soup.count <= work->face_capacity、
+//      work->face_bound_begin は【ctx.soup.count + 1 要素】、
+//      work->face_edge_ref / face_kind / face_index は work->bound_capacity 要素。
+//      ★ これは【このセルの面片数】に対する要求であって、大域の F ではない（契約 (5) と別）。
+// (13) pools / work / out / ctx.soup.faces / ctx.w_ref / work->face_bound_begin /
+//      work->face_edge_ref は非 nullptr。op / pass は有効な列挙子。
+//      ★ work->leaf_kind / leaf_index / face_bounds / soup_faces / arena の各配列と、
+//        fill 走査での out->polys / bound_kind / bound_index も非 nullptr であること。
+//        ★ これらは【入口では検査しない】（容量だけを見る。呼出側の保証に残す）。
+//      ★ ただし ctx.soup.count == 0 は先に成功で返すので、そこでは配列を見ない。
+//      ★ 支持索引・辺索引の有効長は pools->support_count / pools->edge_count である。
+// (14) diag / fail を走査の開始時に戻すのは【呼出側】である（★ この関数は戻さない）。
+//      ★ 契約違反で返すときも fail->stage は build（＝ 材料の不備）にする。
+//      ★ 誤りの種別は、作業域の大きさ (12) が insufficient_capacity、他は invalid_input。
+//      ★ 新しい段の列挙子は今回の範囲外なので足さない。
+// (15) pools の件数は 0 <= count <= capacity であること。★ 索引の算術より【先に】見る。
+//      ★ 負の件数は負添字へ、過大な件数は配列外へ進む。
+// (16) 追記の開始状態: out->poly_count >= 0、out->bound_count >= 0、
+//      out->poly_capacity >= 0、out->bound_capacity >= 0。
+//      ★ fill 走査ではさらに poly_count <= poly_capacity、bound_count <= bound_capacity。
+//      ★ count 走査は容量 0 でも数えるので、fill の上限関係を count へ強制しない。
+//
+// ★★ この関数は【空間分割をしない】。セル木・分割の選択は呼出側が持つ（★ まだ実装していない）。
+inline Fallible<int, BooleanError> cell_execute(const LocalContext& ctx, int faces_a,
+                                                long long faces_total, BoolOp op,
+                                                BooleanPass pass, const CandidateBudget& budget,
+                                                PlanePools* pools, BooleanWork* work,
+                                                OutputSoup* out, BooleanDiagnostics* diag,
+                                                BooleanFailure* fail) {
+  using F = Fallible<int, BooleanError>;
+  namespace d6 = detail_a6;
+  // ★ 契約 (14): 入口契約の違反は【build 段の材料の不備】として報告する。
+  //   ★ 直呼びでは直前に boolean_failure_reset されないので、ここで必ず立てる。
+  const auto entry_fail = [&](BooleanError e) {
+    if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::build; }
+    return F::failure(e);
+  };
+  if (pools == nullptr || work == nullptr || out == nullptr)
+    return entry_fail(BooleanError::invalid_input);
+  if (op != BoolOp::unite && op != BoolOp::intersect && op != BoolOp::subtract)
+    return entry_fail(BooleanError::invalid_input);
+  if (pass != BooleanPass::count && pass != BooleanPass::fill)
+    return entry_fail(BooleanError::invalid_input);
+  if (ctx.dim != kBoolDim) return entry_fail(BooleanError::invalid_input);  // ★ 二入力に限る
+  if (ctx.w_ref == nullptr) return entry_fail(BooleanError::invalid_input);  // ★ 契約 (13)
+  // ★ 契約 (15): プールの件数を【索引の算術より先に】見る。
+  if (pools->support_count < 0 || pools->support_capacity < 0 ||
+      pools->support_count > pools->support_capacity)
+    return entry_fail(BooleanError::invalid_input);
+  if (pools->edge_count < 0 || pools->edge_capacity < 0 ||
+      pools->edge_count > pools->edge_capacity)
+    return entry_fail(BooleanError::invalid_input);
+  // ★ 契約 (16): 追記の開始状態。★ 空セルの早期 return より【前】に見る。
+  //   ★ 負の poly_count は書込みで負添字へ、負の bound_count は上限検査の符号付き溢れへ進む。
+  if (out->poly_count < 0 || out->bound_count < 0 || out->poly_capacity < 0 ||
+      out->bound_capacity < 0)
+    return entry_fail(BooleanError::invalid_input);
+  if (pass == BooleanPass::fill &&
+      (out->poly_count > out->poly_capacity || out->bound_count > out->bound_capacity))
+    return entry_fail(BooleanError::invalid_input);
+  const int total = ctx.soup.count;
+  if (total < 0 || (total > 0 && ctx.soup.faces == nullptr))
+    return entry_fail(BooleanError::invalid_input);
+  // ★ faces_a / faces_total は【大域】の量。セルの面片数 total とは別（契約 (5)）。
+  if (faces_a < 0 || faces_total < faces_a) return entry_fail(BooleanError::invalid_input);
+  // ★ 空セルでも【累計】を返す（契約の戻り値。0 を返すとセルをまたいだ集計が壊れる）
+  if (total == 0) return F::success(out->poly_count);
+  if (total > work->face_capacity) return entry_fail(BooleanError::insufficient_capacity);
+  if (work->face_bound_begin == nullptr || work->face_edge_ref == nullptr)
+    return entry_fail(BooleanError::invalid_input);
+  // ★ 入口契約 (2)(3)(5) を検査する。★ 索引の意味が違うと、失敗せずに幾何が壊れる。
+  for (int i = 0; i < total; ++i) {
+    const SoupFace& f = ctx.soup.faces[i];
+    if (f.support_index < 0 || (f.support_index % 2) != 0)
+      return entry_fail(BooleanError::invalid_input);
+    if (f.support_index >= pools->support_count - 1)  // ★ +1 を作らずに見る（溢れない）
+      return entry_fail(BooleanError::invalid_input);
+    if (f.bounds.count < 3) return entry_fail(BooleanError::invalid_input);
+    if (f.id < 0 || f.id >= faces_total) return entry_fail(BooleanError::invalid_input);
+    const int b0 = work->face_bound_begin[i];
+    const int b1 = work->face_bound_begin[i + 1];
+    if (b0 < 0 || b1 < b0 || b1 > work->bound_capacity)
+      return entry_fail(BooleanError::invalid_input);
+    if (b1 - b0 != f.bounds.count) return entry_fail(BooleanError::invalid_input);
+    // ★ 契約 (1): 境界の列そのもの
+    if (f.bounds.kind == nullptr || f.bounds.index == nullptr)
+      return entry_fail(BooleanError::invalid_input);
+    // ★ 契約 (3): 反転参照列が【その面の境界と同じ平面】を指していること。
+    //   ★ 本数だけ合っていても、中身がずれていれば失敗せずに幾何が壊れる。
+    //   ★ 支持の索引は【不変前置の中】でなければならない（＝ 巻戻し後も有効）。
+    for (int j = 0; j < f.bounds.count; ++j) {
+      const CutPlaneRef& r = work->face_edge_ref[b0 + j];
+      if (r.kind != f.bounds.kind[j] || r.index != f.bounds.index[j])
+        return entry_fail(BooleanError::invalid_input);
+      const int lim = (r.kind == BoundKind::edge) ? pools->edge_count : pools->support_count;
+      if (r.index < 0 || r.index >= lim) return entry_fail(BooleanError::invalid_input);
+      if (r.index_neg < 0 || r.index_neg >= lim) return entry_fail(BooleanError::invalid_input);
+    }
+  }
+  // ★ 契約 (9): 元面 ID の【一意性】。
+  //   ★ 費用は O(total^2)。total は直前の検査で work->face_capacity 以下に抑えてある。
+  //   ★ 32 という上限は【旧 CLI（boolean_build）の門】であって、この入口にはない。
+  //     呼出側が大きな face_capacity を渡せば、その二乗ぶん掛かる。
+  //     ★ 一般化の段で、並べ替えや走査済み集合に置き換えることを検討する（未着手）。
+  for (int i = 0; i < total; ++i)
+    for (int j = i + 1; j < total; ++j)
+      if (ctx.soup.faces[i].id == ctx.soup.faces[j].id)
+        return entry_fail(BooleanError::invalid_input);
+  // ★ 契約 (11): 平面配列が同一であること（索引の意味が同じであることの前提）
+  if (ctx.pl.supports != pools->supports || ctx.pl.edges != pools->edges)
+    return entry_fail(BooleanError::invalid_input);
+  // ★ 契約 (10): 平面ストア。★ 奥（generate.hpp の context_sane）でも見るが、入口で落とす。
+  if (work->ws.store.planes != ctx.pl.supports) return entry_fail(BooleanError::invalid_input);
+  if (work->ws.store.prefix_count < 0 || work->ws.store.used < work->ws.store.prefix_count ||
+      work->ws.store.used > work->ws.store.capacity)
+    return entry_fail(BooleanError::invalid_input);
+  // ★ 固定前置の契約（契約 (10)）。★ 巻戻し先とプールの不変前置を一致させる。
+  if (work->ws.store.prefix_count != pools->support_count)
+    return entry_fail(BooleanError::invalid_input);
+  if (work->ws.store.capacity > pools->support_capacity)
+    return entry_fail(BooleanError::invalid_input);
+  // ★ 箱の 6 面と参照点の定義 3 枚も【不変前置の中】にあること（巻戻し後も有効であること）。
+  for (int i = 0; i < 6; ++i)
+    if (ctx.box.face[i] < 0 || ctx.box.face[i] >= pools->support_count)
+      return entry_fail(BooleanError::invalid_input);
+  for (int i = 0; i < 3; ++i)
+    if (ctx.reference.def[i] < 0 || ctx.reference.def[i] >= pools->support_count)
+      return entry_fail(BooleanError::invalid_input);
+
+  for (int t = 0; t < total; ++t) {
+    // ★ bsp_init は branch_counts を初期化しない（bsp.hpp:38）。面ごとに戻す。
+    for (int i = 0; i < 5; ++i) work->arena.branch_counts[i] = 0;
+    Fallible<int, BspError> bi = bsp_init(&work->arena, ctx.soup.faces[t].bounds);
+    if (!bi.ok()) {
+      if (fail != nullptr) {
+        fail->has_stage = true;
+        fail->stage = BooleanStage::arrangement;
+        fail->has_bsp = true;
+        fail->bsp = error_of(bi);
+      }
+      return F::failure(BooleanError::arrangement_failed);
+    }
+
+    for (int o = 0; o < total; ++o) {
+      if (o == t) continue;  // ★ 自己面は挿入対象から除く
+      CutPlaneRef osup;
+      osup.kind = BoundKind::support;
+      osup.index = ctx.soup.faces[o].support_index;          // ★ U3: 並び順ではなく大域索引
+      osup.index_neg = ctx.soup.faces[o].support_index + 1;  // ★ 入口契約 (2)
+      Fallible<CutDim, BspError> ins = bsp_insert_other_auto(
+          &work->arena, ctx.pl.supports[ctx.soup.faces[t].support_index], ctx.pl,
+          ctx.soup.faces[t].bounds, ctx.soup.faces[o].bounds, osup,
+          &work->face_edge_ref[work->face_bound_begin[o]],   // ★ U2: 面ごとの可変長
+          ctx.soup.faces[t].id, ctx.soup.faces[o].id);       // ★ U3: 元面 ID を一意 ID に
+      if (!ins.ok()) {
+        if (fail != nullptr) {
+          fail->has_stage = true;
+          fail->stage = BooleanStage::arrangement;
+          fail->has_bsp = true;
+          fail->bsp = d6::bsp_error_of_cut(ins);  // ★ 元の原因を保持する
+        }
+        return F::failure(BooleanError::arrangement_failed);
+      }
+      if (diag != nullptr) {
+        if (ins.value() == CutDim::area) diag->coplanar_area += 1;
+        if (ins.value() == CutDim::point) {
+          diag->contact_point += 1;
+          // ★ 異なるメッシュの面対だけを別に数える（同一メッシュ内の接触は証拠にならない）
+          // ★ U3: メッシュ所属は【元面の属性】で見る（局所添字と a.count を使わない）
+          if ((ctx.soup.faces[t].id < faces_a) != (ctx.soup.faces[o].id < faces_a))
+            diag->contact_point_cross += 1;
+        }
+      }
+    }
+    if (diag != nullptr) {
+      diag->faces += 1;
+      diag->leaf_splits += work->arena.branch_counts[4];
+    }
+
+    for (int n = 0; n < work->arena.node_count; ++n) {
+      const BspNode& node = work->arena.nodes[n];
+      if (node.left >= 0) continue;  // 内側ノード
+      if (node.bounds_count < 3) continue;
+      if (diag != nullptr) diag->leaves += 1;
+      if (node.bounds_count > work->leaf_capacity) {
+        if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::arrangement; }
+        return F::failure(BooleanError::insufficient_capacity);
+      }
+      // ★ アリーナと重ならない別実体へ複製する
+      for (int i = 0; i < node.bounds_count; ++i) {
+        work->leaf_kind[i] = work->arena.bound_kind[node.bounds_begin + i];
+        work->leaf_index[i] = work->arena.bound_index[node.bounds_begin + i];
+      }
+      PolygonBounds lb;
+      lb.kind = work->leaf_kind;
+      lb.index = work->leaf_index;
+      lb.edges = ctx.pl.edges;
+      lb.supports = ctx.pl.supports;
+      lb.count = node.bounds_count;
+      if (node.valid && diag != nullptr) diag->leaves_valid += 1;
+
+      GenerationDiagnostics gd;
+      LeafOutcome outcome;
+      std::int64_t wf[kBoolDim] = {0, 0};
+      std::int64_t wb[kBoolDim] = {0, 0};
+      work->ws.store.used = work->ws.store.prefix_count;  // ★ 巻戻し先は呼出開始時 used
+      Fallible<Completion, GenerationError> r =
+          classify_leaf(ctx, budget, ctx.soup.faces[t].support_index, lb, node.valid, &work->ws,
+                        &outcome, wf, wb, nullptr, nullptr, &gd);
+      if (!r.ok()) {
+        if (fail != nullptr) {
+          fail->has_stage = true;
+          fail->stage = BooleanStage::classification;
+          fail->has_gen = true;
+          fail->gen = d6::gen_error_of_completion(r);  // ★ 元の原因を保持する
+        }
+        return F::failure(BooleanError::classification_failed);
+      }
+      if (r.value() == Completion::exhausted) {
+        if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::classification; }
+        return F::failure(BooleanError::exhausted_leaf);  // ★ A6 の方針で失敗
+      }
+      if (diag != nullptr) diag->invalid_excluded += gd.invalid_excluded;  // ★ 葉ごとに加算
+      // ★ 完了状態だけで WNV を読まない（無効葉は classified・published=false で戻る）
+      if (!outcome.published) continue;
+      if (diag != nullptr) diag->published += 1;
+
+      const bool in_f = d6::indicator(wf, op);
+      const bool in_b = d6::indicator(wb, op);
+      if (in_f == in_b) {
+        if (diag != nullptr) diag->dropped += 1;
+        continue;
+      }
+      const bool flip = in_f;  // (in, out) なら反転して出す
+      if (diag != nullptr) {
+        if (flip) {
+          diag->flipped += 1;
+          // ★ 数えるのは【元の面片の境界に無い support 境界を持つ、反転出力の葉】である。
+          //   ★★ U3: 「非共平面の相手に切られた葉」とは【言わない】。
+          //     共平面の相手でも境界の挿入で support 境界は増え得る（bsp.hpp:546）ので、
+          //     この計数条件は「非共平面に切られた」より【広い】。
+          //   ★★ 「support 境界があれば切られた」とも【断定しない】。
+          //     一般の葉では、面片が最初から support 境界を持ち得るためである。
+          //     そこで「その面【自身の境界に無い】support 境界」があるかを見る。
+          //     ★ 旧入口（boolean_build 由来）では面の境界は edge だけなので、
+          //       どの support 境界も「自身に無い」ことになり、【旧と同じ意味】になる。
+          bool split = false;
+          const PolygonBounds& own = ctx.soup.faces[t].bounds;
+          for (int i = 0; i < node.bounds_count && !split; ++i) {
+            if (work->leaf_kind[i] != BoundKind::support) continue;
+            bool is_own = false;
+            for (int j = 0; j < own.count && !is_own; ++j)
+              if (own.kind[j] == BoundKind::support && own.index[j] == work->leaf_index[i])
+                is_own = true;
+            if (!is_own) split = true;
+          }
+          if (split) diag->flipped_split += 1;
+        } else {
+          diag->kept += 1;
+        }
+      }
+
+      if (pass == BooleanPass::fill) {
+        // ★ 書込みの前に残容量を検査する
+        if (out->poly_count >= out->poly_capacity) {
+          if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::output; }
+          return F::failure(BooleanError::insufficient_capacity);
+        }
+        if (node.bounds_count > out->bound_capacity - out->bound_count) {
+          if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::output; }
+          return F::failure(BooleanError::insufficient_capacity);
+        }
+        OutputPolygon& p = out->polys[out->poly_count];
+        // ★ U3: 向きは支持索引の偶奇で決まる（入口契約 (2) より、反転は +1）
+        p.support_index = flip ? (ctx.soup.faces[t].support_index + 1)
+                               : ctx.soup.faces[t].support_index;
+        p.bounds_begin = out->bound_count;
+        p.bounds_count = node.bounds_count;
+        for (int i = 0; i < node.bounds_count; ++i) {
+          // ★ 反転では巡回順も反転する（境界の半空間は維持する）
+          const int src = flip ? (node.bounds_count - 1 - i) : i;
+          out->bound_kind[out->bound_count + i] = work->leaf_kind[src];
+          out->bound_index[out->bound_count + i] = work->leaf_index[src];
+        }
+        out->bound_count += node.bounds_count;
+        out->poly_count += 1;
+      } else {
+        // ★ 追記入口なので、計数走査の加算にも上限検査を置く（設計 §2.2）。
+        //   ★ 第 1 段（単一セル・F <= 32）では溢れないが、セルをまたいで積むと別問題になる。
+        const int kIntMax = std::numeric_limits<int>::max();
+        if (out->poly_count == kIntMax || node.bounds_count > kIntMax - out->bound_count) {
+          if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::output; }
+          return F::failure(BooleanError::insufficient_capacity);
+        }
+        out->poly_count += 1;
+        out->bound_count += node.bounds_count;
+      }
+    }
+  }
+  return F::success(out->poly_count);
+}
+
 inline Fallible<int, BooleanError> boolean_execute(const MeshInput& a, const MeshInput& b,
                                                    BoolOp op, BooleanPass pass,
                                                    const CandidateBudget& budget,
@@ -428,152 +790,9 @@ inline Fallible<int, BooleanError> boolean_execute(const MeshInput& a, const Mes
   ctx.w_ref = w_ref;
   ctx.dim = kBoolDim;
 
-  for (int t = 0; t < total; ++t) {
-    // ★ bsp_init は branch_counts を初期化しない（bsp.hpp:38）。面ごとに戻す。
-    for (int i = 0; i < 5; ++i) work->arena.branch_counts[i] = 0;
-    Fallible<int, BspError> bi = bsp_init(&work->arena, work->face_bounds[t]);
-    if (!bi.ok()) {
-      if (fail != nullptr) {
-        fail->has_stage = true;
-        fail->stage = BooleanStage::arrangement;
-        fail->has_bsp = true;
-        fail->bsp = error_of(bi);
-      }
-      return F::failure(BooleanError::arrangement_failed);
-    }
-
-    for (int o = 0; o < total; ++o) {
-      if (o == t) continue;  // ★ 自己面は挿入対象から除く
-      CutPlaneRef osup;
-      osup.kind = BoundKind::support;
-      osup.index = 2 * o;
-      osup.index_neg = 2 * o + 1;
-      Fallible<CutDim, BspError> ins = bsp_insert_other_auto(
-          &work->arena, pools->supports[2 * t], pl, work->face_bounds[t], work->face_bounds[o],
-          osup, &work->face_edge_ref[3 * o], static_cast<long long>(t),
-          static_cast<long long>(o));
-      if (!ins.ok()) {
-        if (fail != nullptr) {
-          fail->has_stage = true;
-          fail->stage = BooleanStage::arrangement;
-          fail->has_bsp = true;
-          fail->bsp = d6::bsp_error_of_cut(ins);  // ★ 元の原因を保持する
-        }
-        return F::failure(BooleanError::arrangement_failed);
-      }
-      if (diag != nullptr) {
-        if (ins.value() == CutDim::area) diag->coplanar_area += 1;
-        if (ins.value() == CutDim::point) {
-          diag->contact_point += 1;
-          // ★ 異なるメッシュの面対だけを別に数える（同一メッシュ内の接触は証拠にならない）
-          if ((t < a.count) != (o < a.count)) diag->contact_point_cross += 1;
-        }
-      }
-    }
-    if (diag != nullptr) {
-      diag->faces += 1;
-      diag->leaf_splits += work->arena.branch_counts[4];
-    }
-
-    for (int n = 0; n < work->arena.node_count; ++n) {
-      const BspNode& node = work->arena.nodes[n];
-      if (node.left >= 0) continue;  // 内側ノード
-      if (node.bounds_count < 3) continue;
-      if (diag != nullptr) diag->leaves += 1;
-      if (node.bounds_count > work->leaf_capacity) {
-        if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::arrangement; }
-        return F::failure(BooleanError::insufficient_capacity);
-      }
-      // ★ アリーナと重ならない別実体へ複製する
-      for (int i = 0; i < node.bounds_count; ++i) {
-        work->leaf_kind[i] = work->arena.bound_kind[node.bounds_begin + i];
-        work->leaf_index[i] = work->arena.bound_index[node.bounds_begin + i];
-      }
-      PolygonBounds lb;
-      lb.kind = work->leaf_kind;
-      lb.index = work->leaf_index;
-      lb.edges = pools->edges;
-      lb.supports = pools->supports;
-      lb.count = node.bounds_count;
-      if (node.valid && diag != nullptr) diag->leaves_valid += 1;
-
-      GenerationDiagnostics gd;
-      LeafOutcome outcome;
-      std::int64_t wf[kBoolDim] = {0, 0};
-      std::int64_t wb[kBoolDim] = {0, 0};
-      work->ws.store.used = work->ws.store.prefix_count;  // ★ 巻戻し先は呼出開始時 used
-      Fallible<Completion, GenerationError> r =
-          classify_leaf(ctx, budget, 2 * t, lb, node.valid, &work->ws, &outcome, wf, wb, nullptr,
-                        nullptr, &gd);
-      if (!r.ok()) {
-        if (fail != nullptr) {
-          fail->has_stage = true;
-          fail->stage = BooleanStage::classification;
-          fail->has_gen = true;
-          fail->gen = d6::gen_error_of_completion(r);  // ★ 元の原因を保持する
-        }
-        return F::failure(BooleanError::classification_failed);
-      }
-      if (r.value() == Completion::exhausted) {
-        if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::classification; }
-        return F::failure(BooleanError::exhausted_leaf);  // ★ A6 の方針で失敗
-      }
-      if (diag != nullptr) diag->invalid_excluded += gd.invalid_excluded;  // ★ 葉ごとに加算
-      // ★ 完了状態だけで WNV を読まない（無効葉は classified・published=false で戻る）
-      if (!outcome.published) continue;
-      if (diag != nullptr) diag->published += 1;
-
-      const bool in_f = d6::indicator(wf, op);
-      const bool in_b = d6::indicator(wb, op);
-      if (in_f == in_b) {
-        if (diag != nullptr) diag->dropped += 1;
-        continue;
-      }
-      const bool flip = in_f;  // (in, out) なら反転して出す
-      if (diag != nullptr) {
-        if (flip) {
-          diag->flipped += 1;
-          // ★ 【support 平面で】切られた葉か。元の面の境界は edge だけなので、
-          //   support があれば非共平面の相手に切られている。
-          //   ★ 共平面の相手による切断は edge 平面で行われるので、ここには入らない。
-          bool split = false;
-          for (int i = 0; i < node.bounds_count; ++i)
-            if (work->leaf_kind[i] == BoundKind::support) split = true;
-          if (split) diag->flipped_split += 1;
-        } else {
-          diag->kept += 1;
-        }
-      }
-
-      if (pass == BooleanPass::fill) {
-        // ★ 書込みの前に残容量を検査する
-        if (out->poly_count >= out->poly_capacity) {
-          if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::output; }
-          return F::failure(BooleanError::insufficient_capacity);
-        }
-        if (node.bounds_count > out->bound_capacity - out->bound_count) {
-          if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::output; }
-          return F::failure(BooleanError::insufficient_capacity);
-        }
-        OutputPolygon& p = out->polys[out->poly_count];
-        p.support_index = flip ? (2 * t + 1) : (2 * t);
-        p.bounds_begin = out->bound_count;
-        p.bounds_count = node.bounds_count;
-        for (int i = 0; i < node.bounds_count; ++i) {
-          // ★ 反転では巡回順も反転する（境界の半空間は維持する）
-          const int src = flip ? (node.bounds_count - 1 - i) : i;
-          out->bound_kind[out->bound_count + i] = work->leaf_kind[src];
-          out->bound_index[out->bound_count + i] = work->leaf_index[src];
-        }
-        out->bound_count += node.bounds_count;
-        out->poly_count += 1;
-      } else {
-        out->poly_count += 1;
-        out->bound_count += node.bounds_count;
-      }
-    }
-  }
-  return F::success(out->poly_count);
+  // ★ U1: ここから先は一般の葉の入口へ委譲する（★ 振る舞いは変えない）
+  return cell_execute(ctx, a.count, static_cast<long long>(total), op, pass, budget, pools, work,
+                      out, diag, fail);
 }
 
 // ---- ★ 二走査の公開手順（R1。公開の責任を API 側へ置く）----------------------

@@ -11,12 +11,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <vector>
 
 #include "ember_tool/core_types.hpp"
 #include "ember/boolean.hpp"
+#include "ember/cells.hpp"
 #include "ember/geometry.hpp"
 
 namespace ember_tool {
@@ -30,39 +32,113 @@ enum class ArenaError : unsigned char {
 };
 
 struct ArenaLimits {
-  int max_faces;  // 初版は ember::kBoolMaxFaces（32）
+  int max_faces;                 // 初版は ember::kBoolMaxFaces（32）
+  // ★★ 第 2 段（セル木）の器。★ max_cells が 0 なら【作らない】（第 1 段と同じ器になる）。
+  //   ★ D は予約域の大きさを決めるので、確保の前に確定していること（設計案 §6-18）。
+  int max_depth = 0;                  // D
+  int max_cells = 0;                  // N（総セル数 = 2S + 1）
+  int max_leaf_fragments = 0;         // L
+  long long max_fragments_total = 0;  // 累積の面片数
+  long long max_bounds_total = 0;     // 累積の境界数
+  // ★ 第 2 段 U2: 面片あたりの境界数の上限 b。三角形だけなら 3。
+  //   ★ 既定を 3 にしてあるので、旧来の `ArenaLimits lim; lim.max_faces = N;` は
+  //     【従来と同じ器】を作る（三角形専用経路の互換）。
+  int max_bounds_per_face = 3;
 };
 
-// ★ 版8 §3.3 の導出（元三角形の辺数 3 に依存する。第 2 段で作り直す）
+// ★ セル木を使うかどうか（★ 0 件の上限は「作らない」の意味）
+inline bool cells_enabled(const ArenaLimits& lim) {
+  return lim.max_cells > 0 && lim.max_leaf_fragments > 0 && lim.max_fragments_total > 0 &&
+         lim.max_bounds_total > 0;
+}
+
+// ★★ 注意: ここで一般化したのは【容量の導出】だけである。
+//   平面プール（`sup_` / `edg_`）は大域の元三角形の数に由来する大きさのままなので、
+//   **b > 3 の器はまだ「一般の凸多角形セルを実際に流せる器」ではない**。
+//   ★ 幾何を流す対照は `ember_a0_tests` 側（`a6_cell_general_leaf`）が持つ。
+//
+// ★ 第 2 段 U2 で【一般の凸多角形】へ拡げた導出。
+//   ★ 元の版8 §3.3 は辺数 3 に固定だった。b = 3 を入れると【同じ値】になる
+//     （m = 3(f-1)、leaf_bounds = 3+m、arena_bounds = 3+(leaves-1)(m+7)）。
+//
+// 記号（設計案 §2.2）:
+//   f … このセルの面片数の上限        b … 面片あたりの境界数の上限
+//   m … 1 つの面へ入り得る切断線の上限。m_t <= Σ_{o != t} b_o <= (f-1)·b
+//   葉 <= 1 + m(m+1)/2、葉あたりの境界 <= b + m
+//   アリーナの境界 <= b + (葉-1)(m + b + 4)
+//   出力 <= f · 葉、出力の境界 <= (f · 葉)(b + m)
 struct DerivedSizes {
-  int m;             // 3(F-1)
+  int f;             // 面片数の上限
+  int b;             // 面あたりの境界数の上限
+  int m;             // (f-1)b
   int leaves;        // 1 + m(m+1)/2
   int nodes;         // 1 + 2(leaves-1)
-  int arena_bounds;  // 3 + (leaves-1)(m+7)
-  int leaf_bounds;   // 3 + m
-  long long poly_ub;   // F * leaves
-  long long bound_ub;  // poly_ub * (3 + m)
+  int arena_bounds;  // b + (leaves-1)(m + b + 4)
+  int leaf_bounds;   // b + m
+  int face_bounds;   // f·b（面ごとの境界配列の総長。★ 第 2 段 U2 で追加）
+  long long poly_ub;   // f · leaves
+  long long bound_ub;  // poly_ub · (b + m)
 };
 
-inline bool derive_sizes(int f, DerivedSizes* out) {
+// ★ 一般版。★ 積と和は【すべて long long で作り、int へ落とす前に検査する】。
+inline bool derive_sizes_general(int f, int b, DerivedSizes* out) {
   if (out == nullptr) return false;
   if (f < 1 || f > ember::kBoolMaxFaces) return false;
-  const int m = 3 * (f - 1);
-  const long long leaves = 1 + static_cast<long long>(m) * (m + 1) / 2;
+  if (b < 3) return false;  // ★ 多角形なので 3 未満は無い
+  const long long kIntMax = 0x7fffffffLL;
+  const long long lf = f, lb = b;
+  if (lb > kIntMax / lf) return false;             // f·b の溢れ
+  const long long face_bounds = lf * lb;
+  const long long m = (lf - 1) * lb;                // <= f·b なので溢れない
+  if (m > kIntMax) return false;                   // ★ 直前の f·b 検査より弱いので【到達しない】
+  // 1 + m(m+1)/2
+  if (m > 0 && (m + 1) > (2 * kIntMax) / m) return false;
+  const long long leaves = 1 + m * (m + 1) / 2;
+  if (leaves > kIntMax) return false;
   const long long nodes = 1 + 2 * (leaves - 1);
-  const long long ab = 3 + (leaves - 1) * (static_cast<long long>(m) + 7);
-  const long long poly_ub = static_cast<long long>(f) * leaves;
-  const long long bound_ub = poly_ub * (3 + m);
-  // ★ 器の索引は int なので、int へ収まることを確かめてから落とす
-  if (leaves > 0x7fffffffLL || nodes > 0x7fffffffLL || ab > 0x7fffffffLL) return false;
-  out->m = m;
+  if (nodes > kIntMax) return false;
+  // ★ leaf_bounds = b + (f-1)b = f·b なので face_bounds と【恒等的に同じ】。
+  //   ★ 別々に名前を持たせているのは意味が違うから（葉の境界／面ごとの境界配列）。
+  //     ★ 試験でこの 2 つを比べても独立な 2 件にはならない。
+  const long long leaf_bounds = lb + m;
+  if (leaf_bounds > kIntMax) return false;          // ★ 上と同じ理由で【到達しない】
+  const long long per = m + lb + 4;
+  if (leaves > 1 && per > (kIntMax - lb) / (leaves - 1)) return false;
+  const long long ab = lb + (leaves - 1) * per;
+  if (ab > kIntMax) return false;
+  // ★ 出力上界は long long のまま持つ（int へは落とさない）。溢れだけ見る。
+  const long long kLLMax = 0x7fffffffffffffffLL;
+  if (leaves > kLLMax / lf) return false;
+  const long long poly_ub = lf * leaves;
+  if (leaf_bounds > 0 && poly_ub > kLLMax / leaf_bounds) return false;
+  const long long bound_ub = poly_ub * leaf_bounds;
+  out->f = f;
+  out->b = b;
+  out->m = static_cast<int>(m);
   out->leaves = static_cast<int>(leaves);
   out->nodes = static_cast<int>(nodes);
   out->arena_bounds = static_cast<int>(ab);
-  out->leaf_bounds = 3 + m;
+  out->leaf_bounds = static_cast<int>(leaf_bounds);
+  out->face_bounds = static_cast<int>(face_bounds);
   out->poly_ub = poly_ub;
   out->bound_ub = bound_ub;
   return true;
+}
+
+// ★ 三角形専用の旧入口。★ 値は一般版の b = 3 と【同じ】である（互換の特殊化）。
+inline bool derive_sizes(int f, DerivedSizes* out) { return derive_sizes_general(f, 3, out); }
+
+// ★★ 出力の器は「件数 + 1」要素で確保し、**その大きさを int の容量として公開する**
+//   （空出力でも data() が非 null であるため。boolean.hpp の公開配列の前提）。
+//   したがって件数は **INT_MAX - 1 以下**でなければならない。
+//   ★ これを見ないと、件数が INT_MAX のとき「件数 + 1」が int へ戻せず、
+//     容量が処理系定義の値（典型的には負）になる。巨大確保が失敗することを安全条件にしない。
+//   ★ 導出上界（poly_ub / bound_ub）とは【別の門】である。小さい器では上界の方が先に落ちるので、
+//     この関数を直接呼ぶ対照で検査する（巨大な確保をしないで済む）。
+inline bool output_counts_fit_capacity(const ember::BooleanCounts& c) {
+  const int kMax = std::numeric_limits<int>::max();
+  if (c.poly_count < 0 || c.bound_count < 0) return false;
+  return c.poly_count <= kMax - 1 && c.bound_count <= kMax - 1;
 }
 
 #ifdef EMBER_TOOL_TEST_FAULTS
@@ -88,13 +164,19 @@ class BooleanArena {
   // 器を製品の構造体へ束ねる。★ reserve_output の【後】にもう一度呼ぶこと（版8 §3.4 の手順 4）。
   void bind(ember::PlanePools* pools, ember::BooleanWork* work, ember::OutputSoup* out);
 
-  // 計数した分だけ確保し直す。★ 器の論理サイズは count+1、製品へ渡す容量は count そのもの。
+  // 計数した分だけ確保し直す。★ 器の論理サイズは count+1（空出力でも data() が非 null）。
+  // ★ bind が公開する容量も count+1 である。**count そのものへ絞るのは呼出側**
+  //   （`run.hpp` の手順 4）。★ 絞らないと 1 枚ぶんの余白が残る。
   bool reserve_output(const ember::BooleanCounts& c, ArenaError* err);
 
   // ★ 確保に失敗したら、借用出力を無効化してから失敗を返すための後始末（版8 §3.4）。
   static void invalidate(ember::OutputSoup* out);
 
   const DerivedSizes& sizes() const { return sz_; }
+  bool cells() const { return cells_; }
+  const ember::CellLimits& cell_limits() const { return climits_; }
+  // ★ セル木の作業域を束ねる（★ reserve_output の後にも呼び直すこと）
+  void bind_cells(ember::CellWork* cw);
   int max_faces() const { return max_faces_; }
   std::uint64_t generation() const { return generation_; }
   bool reserved() const { return reserved_; }
@@ -112,6 +194,7 @@ class BooleanArena {
   std::vector<BoundKind> fk_;
   std::vector<int> fi_;
   std::vector<CutPlaneRef> fer_;
+  std::vector<int> fbb_;   // ★ 第 2 段 U2: 面ごとの境界の前置和（F + 1 要素）
   std::vector<PolygonBounds> fb_;
   std::vector<SoupFace> sf_;
   std::vector<std::int64_t> fdw_;
@@ -129,6 +212,20 @@ class BooleanArena {
   std::vector<VertexSlot> verts_;
   std::vector<PathSegment> segs_;
   std::vector<std::int64_t> wbuf_;
+  // ★ 第 2 段（セル木）の器。★ cells_ が false なら空のまま
+  bool cells_ = false;
+  ember::CellLimits climits_ = {};
+  std::vector<SoupFace> cfrag_;
+  std::vector<BoundKind> cbk_;
+  std::vector<int> cbi_;
+  std::vector<CutPlaneRef> cbref_;
+  std::vector<int> cleaf_;
+  std::vector<ember::CellFrame> cframes_;
+  std::vector<VertexSlot> csplit_v_;
+  std::vector<signed char> csplit_s_;
+  std::vector<VertexSlot> csel_v_;
+  int cperm_base_ = 0;
+  int cperm_slots_ = 0;
   // 出力
   std::vector<ember::OutputPolygon> opolys_;
   std::vector<BoundKind> obk_;
@@ -172,8 +269,22 @@ inline bool BooleanArena::create(const ArenaLimits& lim, BooleanArena* out, Aren
   };
   if (out == nullptr) return fail(ArenaError::bad_limits);
   if (lim.max_faces < 1 || lim.max_faces > ember::kBoolMaxFaces) return fail(ArenaError::bad_limits);
+  if (lim.max_bounds_per_face < 3) return fail(ArenaError::bad_limits);
+  // ★★ セル木を使うなら、面あたりの境界は分割で増える（b <= 3 + D。設計案 §2.2）。
+  //   葉の作業域は「葉の面片数 L」と「b = 3 + D」で決まる。
+  const bool with_cells = cells_enabled(lim);
+  int f_for_sizes = lim.max_faces;
+  int b_for_sizes = lim.max_bounds_per_face;
+  if (with_cells) {
+    if (lim.max_depth < 0 || lim.max_depth > 60) return fail(ArenaError::bad_limits);
+    if (lim.max_leaf_fragments > lim.max_faces) return fail(ArenaError::bad_limits);
+    if (lim.max_cells < 1) return fail(ArenaError::bad_limits);
+    f_for_sizes = lim.max_leaf_fragments;
+    b_for_sizes = 3 + lim.max_depth;
+  }
   DerivedSizes sz;
-  if (!derive_sizes(lim.max_faces, &sz)) return fail(ArenaError::too_large);
+  if (!derive_sizes_general(f_for_sizes, b_for_sizes, &sz))
+    return fail(ArenaError::too_large);
 
   // ★ SupportPlane / EdgePlane は既定構築できないので、先に原型を作る
   Fallible<SupportPlane, PlaneEntryError> sp = detail::proto_support();
@@ -186,16 +297,37 @@ inline bool BooleanArena::create(const ArenaLimits& lim, BooleanArena* out, Aren
   const int f = lim.max_faces;
   try {
     // 平面プール（★ +6 は箱の面、+kAuxReserve は A5 の補助枠。boolean.hpp:93 / SPEC 版0.10）
-    out->sup_.assign(static_cast<std::size_t>(2 * f + 6 + kAuxReserve), sproto);
+    // ★★ ここの 2f / 6f は【大域の元三角形の数】に由来する量である。
+    //   U2 で一般化したのは【セルの面片数 f と境界数 b】であって、この 2 つとは別物なので、
+    //   機械的に b 倍しない（セル木・予約域の段で作り直す。設計案 §2.2）。
+    // ★★ セル木を使うなら supports = 2F + 6 + 6(D+1) + 2·S_max + kAuxReserve（§2.2）。
+    //   ★ S_max は緩い上界として N − 1 を使う（★ 「葉が N 個だから」ではない）。
+    long long sup_need = 2LL * f + 6 + kAuxReserve;
+    if (with_cells) {
+      const long long reserve = 6LL * (static_cast<long long>(lim.max_depth) + 1);
+      const long long perm = 2LL * (static_cast<long long>(lim.max_cells) - 1);
+      sup_need = 2LL * f + 6 + reserve + perm + kAuxReserve;
+      if (sup_need > 0x7fffffffLL) return fail(ArenaError::too_large);
+    }
+    out->sup_.assign(static_cast<std::size_t>(sup_need), sproto);
     out->edg_.assign(static_cast<std::size_t>(6 * f), eproto);
-    // 面ごとの不変データ
-    out->fk_.assign(static_cast<std::size_t>(3 * f), BoundKind::support);
-    out->fi_.assign(static_cast<std::size_t>(3 * f), 0);
+    // 面ごとの不変データ（★ U2: 3f ではなく【f·b】。b = 3 なら従来と同じ）
+    // ★★ セル木を使うときは、根の組立て（boolean_build）が【3·max_faces】を要求する。
+    //   ★ 葉の f·b だけで確保すると、根が入らない（f は葉の面片数であって F ではない）。
+    long long face_bounds_need = sz.face_bounds;
+    if (with_cells && 3LL * f > face_bounds_need) face_bounds_need = 3LL * f;
+    if (face_bounds_need > 0x7fffffffLL) return fail(ArenaError::too_large);
+    out->fk_.assign(static_cast<std::size_t>(face_bounds_need), BoundKind::support);
+    out->fi_.assign(static_cast<std::size_t>(face_bounds_need), 0);
     CutPlaneRef ref0;
     ref0.kind = BoundKind::support;
     ref0.index = 0;
     ref0.index_neg = -1;  // ★ 誤用が見えるように -1（M1 が必ず上書きする原型）
-    out->fer_.assign(static_cast<std::size_t>(3 * f), ref0);
+    out->fer_.assign(static_cast<std::size_t>(face_bounds_need), ref0);
+    // ★ 第 2 段 U2: 前置和は f + 1 要素。★ 面あたり b 本の等間隔で初期化する
+    //   （boolean_build は三角形なら 3i で書き直す。未初期化の値を読ませないための原型）。
+    out->fbb_.assign(static_cast<std::size_t>(f) + 1, 0);
+    for (int i = 0; i <= f; ++i) out->fbb_[static_cast<std::size_t>(i)] = sz.b * i;
     out->fb_.assign(static_cast<std::size_t>(f), PolygonBounds());
     out->sf_.assign(static_cast<std::size_t>(f), SoupFace());
     out->fdw_.assign(static_cast<std::size_t>(2 * f), 0);
@@ -213,6 +345,28 @@ inline bool BooleanArena::create(const ArenaLimits& lim, BooleanArena* out, Aren
     out->verts_.assign(static_cast<std::size_t>(sz.leaf_bounds), VertexSlot());
     out->segs_.assign(static_cast<std::size_t>(kSegsMin), PathSegment());
     out->wbuf_.assign(static_cast<std::size_t>(3 * ember::kBoolDim), 0);
+    // ★★ セル木の器
+    if (with_cells) {
+      const long long ft = lim.max_fragments_total;
+      const long long bt = lim.max_bounds_total;
+      if (ft < 1 || bt < 1 || ft > 0x7fffffffLL || bt > 0x7fffffffLL)
+        return fail(ArenaError::too_large);
+      out->cfrag_.assign(static_cast<std::size_t>(ft), SoupFace());
+      out->cbk_.assign(static_cast<std::size_t>(bt), BoundKind::support);
+      out->cbi_.assign(static_cast<std::size_t>(bt), 0);
+      CutPlaneRef cref0;
+      cref0.kind = BoundKind::support;
+      cref0.index = 0;
+      cref0.index_neg = -1;
+      out->cbref_.assign(static_cast<std::size_t>(bt), cref0);
+      out->cleaf_.assign(static_cast<std::size_t>(lim.max_leaf_fragments) + 1, 0);
+      out->cframes_.assign(static_cast<std::size_t>(lim.max_depth) + 2, ember::CellFrame());
+      // ★ 分割・選択器の作業域は【面片の境界数】ぶん（b <= 3 + D）。葉の b + m と混同しない。
+      const std::size_t bmax = static_cast<std::size_t>(b_for_sizes);
+      out->csplit_v_.assign(bmax, VertexSlot());
+      out->csplit_s_.assign(bmax, 0);
+      out->csel_v_.assign(bmax, VertexSlot());
+    }
     // 出力（★ 最初は空。reserve_output で数えた分に置き換える）
     out->opolys_.assign(1, ember::OutputPolygon());
     out->obk_.assign(1, BoundKind::support);
@@ -224,6 +378,16 @@ inline bool BooleanArena::create(const ArenaLimits& lim, BooleanArena* out, Aren
   }
   out->max_faces_ = f;
   out->sz_ = sz;
+  out->cells_ = with_cells;
+  if (with_cells) {
+    out->climits_.max_depth = lim.max_depth;
+    out->climits_.max_cells = lim.max_cells;
+    out->climits_.max_leaf_fragments = lim.max_leaf_fragments;
+    out->climits_.max_fragments_total = lim.max_fragments_total;
+    out->climits_.max_bounds_total = lim.max_bounds_total;
+    out->cperm_base_ = 2 * f + 6 + 6 * (lim.max_depth + 1);
+    out->cperm_slots_ = 2 * (lim.max_cells - 1);
+  }
   out->reserved_ = false;
   out->generation_ = 1;
   return true;
@@ -266,6 +430,8 @@ inline void BooleanArena::bind(ember::PlanePools* pools, ember::BooleanWork* wor
     work->face_kind = self->fk_.data();
     work->face_index = self->fi_.data();
     work->face_edge_ref = self->fer_.data();
+    work->face_bound_begin = self->fbb_.data();                         // ★ U2
+    work->bound_capacity = static_cast<int>(self->fk_.size());          // ★ U2（＝ f·b）
     work->face_bounds = self->fb_.data();
     work->soup_faces = self->sf_.data();
     work->face_dw = self->fdw_.data();
@@ -285,12 +451,39 @@ inline void BooleanArena::bind(ember::PlanePools* pools, ember::BooleanWork* wor
   }
 }
 
+inline void BooleanArena::bind_cells(ember::CellWork* cw) {
+  if (cw == nullptr) return;
+  BooleanArena* self = this;
+  cw->frag = self->cfrag_.empty() ? nullptr : self->cfrag_.data();
+  cw->frag_capacity = static_cast<int>(self->cfrag_.size());
+  cw->bkind = self->cbk_.empty() ? nullptr : self->cbk_.data();
+  cw->bindex = self->cbi_.empty() ? nullptr : self->cbi_.data();
+  cw->bref = self->cbref_.empty() ? nullptr : self->cbref_.data();
+  cw->bound_capacity = static_cast<int>(self->cbk_.size());
+  cw->leaf_begin = self->cleaf_.empty() ? nullptr : self->cleaf_.data();
+  cw->leaf_begin_capacity = static_cast<int>(self->cleaf_.size());
+  cw->frames = self->cframes_.empty() ? nullptr : self->cframes_.data();
+  cw->frame_capacity = static_cast<int>(self->cframes_.size());
+  cw->split_vertices = self->csplit_v_.empty() ? nullptr : self->csplit_v_.data();
+  cw->split_signs = self->csplit_s_.empty() ? nullptr : self->csplit_s_.data();
+  cw->split_capacity = static_cast<int>(self->csplit_v_.size());
+  cw->sel_vertices = self->csel_v_.empty() ? nullptr : self->csel_v_.data();
+  cw->sel_capacity = static_cast<int>(self->csel_v_.size());
+  // ★ 平面プールの配置は whole_execute が自分で決めるが、永久域の上限だけ渡す
+  cw->reserve_base = 0;
+  cw->reserve_slots = 0;
+  cw->permanent_base = self->cperm_base_;
+  cw->permanent_slots = self->cperm_slots_;
+}
+
 inline bool BooleanArena::reserve_output(const ember::BooleanCounts& c, ArenaError* err) {
   const auto fail = [err](ArenaError e) {
     if (err != nullptr) *err = e;
     return false;
   };
   if (c.poly_count < 0 || c.bound_count < 0) return fail(ArenaError::too_large);
+  // ★ 「件数 + 1」が int の容量へ戻せること（★ 確保の【前】に見る）
+  if (!output_counts_fit_capacity(c)) return fail(ArenaError::too_large);
   // ★ 導出上界を超えたら、製品か導出のどちらかが壊れている
   if (static_cast<long long>(c.poly_count) > sz_.poly_ub ||
       static_cast<long long>(c.bound_count) > sz_.bound_ub)
