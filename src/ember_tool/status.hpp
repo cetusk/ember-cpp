@@ -54,6 +54,13 @@ struct Failure {
   BspError bsp;
   bool has_gen;
   GenerationError gen;
+  // ★★ セル木（第 2 段）の元原因（★ 呼出側まで落とさずに運ぶ。★ CLI の表示・保存書式には出さない）
+  bool has_cell;
+  ember::CellError cell;
+  int cell_depth;       // 落ちたセルの深さ（不明なら -1）
+  int cell_fragments;   // 落ちたセルの面片数（不明なら -1）
+  bool has_vertex;
+  VertexEnumError vertex;
 };
 
 inline void failure_reset(Failure* f) {
@@ -66,6 +73,12 @@ inline void failure_reset(Failure* f) {
   f->bsp = BspError::invalid_input;
   f->has_gen = false;
   f->gen = GenerationError::invalid_input;
+  f->has_cell = false;
+  f->cell = ember::CellError::invalid_input;
+  f->cell_depth = -1;
+  f->cell_fragments = -1;
+  f->has_vertex = false;
+  f->vertex = VertexEnumError::too_few_bounds;
 }
 
 // BooleanError → 終了値。★ 6 値を網羅する（既定節を置かず、増えたらコンパイルで気づく形にする）。
@@ -96,7 +109,12 @@ inline Exit exit_of_result(const Fallible<T, ember::BooleanError>& r) {
 
 // ★★ セル木（第 2 段）の失敗を終了値へ写す（★ 終了値の意味を増やさない）。
 //   ★ 葉の失敗は、葉が返した BooleanError の意味をそのまま使う。
-//   ★ 資源上限は capacity（5）、参照の伝播失敗は budget（6）へ写す。
+//   ★ 資源上限は capacity（5）。
+//   ★★ 参照更新は【枯渇と異常を分ける】（仕様担当の裁定 §6）。第 1 段の葉の分類と同じ意味で写す:
+//     - 候補の枯渇（Completion::exhausted）→ budget（6）＝ exhausted_leaf と同じ意味
+//     - 生成層のエラー（GenerationError）  → classification（8）＝ 第 1 段で classify_leaf の
+//       エラーを classification_failed にしているのと同じ意味（元の原因は Failure::gen に残す）
+//     - それ以外の完了値（propagated でも exhausted でもない）→ internal_contract（10）
 template <class T>
 inline Exit exit_of_cell(const Fallible<T, ember::CellError>& r, const ember::CellFailure& cf) {
   if (r.ok()) return Exit::ok;
@@ -124,9 +142,48 @@ inline Exit exit_of_cell(const Fallible<T, ember::CellError>& r, const ember::Ce
   if (r.has_error(ember::CellError::limit_planes)) return Exit::capacity;
   if (r.has_error(ember::CellError::split_failed)) return Exit::arrangement;
   if (r.has_error(ember::CellError::vertex_failed)) return Exit::arrangement;
-  if (r.has_error(ember::CellError::reference_failed)) return Exit::budget;
+  if (r.has_error(ember::CellError::reference_exhausted)) return Exit::budget;
+  if (r.has_error(ember::CellError::reference_failed))
+    return cf.has_gen ? Exit::classification : Exit::internal_contract;
   if (r.has_error(ember::CellError::leaf_failed)) return Exit::classification;
   return Exit::internal_contract;   // ★ ここに来たら列挙が増えている
+}
+
+// ★ CellFailure の中身を Failure へ写す（★ セル側の元原因を落とさない）。
+//   ★ 葉・根の組立ての失敗なら、保持した BooleanFailure（段・BSP・生成層）も写す。
+inline void adopt_cell(Failure* f, ember::CellError e, const ember::CellFailure& cf) {
+  if (f == nullptr) return;
+  f->has_cell = true;
+  f->cell = e;
+  f->cell_depth = cf.has_cell ? cf.depth : -1;
+  f->cell_fragments = cf.has_cell ? cf.fragments : -1;
+  f->has_vertex = cf.has_vertex;
+  f->vertex = cf.vertex;
+  if (cf.has_bool) {
+    f->has_stage = cf.boolean_failure.has_stage;
+    f->stage = cf.boolean_failure.stage;
+    f->has_bsp = cf.boolean_failure.has_bsp;
+    f->bsp = cf.boolean_failure.bsp;
+    f->has_gen = cf.boolean_failure.has_gen;
+    f->gen = cf.boolean_failure.gen;
+  } else if (cf.has_gen) {
+    f->has_gen = true;      // ★ 参照更新の生成層エラー
+    f->gen = cf.gen;
+  }
+}
+
+// ★ Fallible<.., CellError> から理由を取り出す（★ Fallible は照合でしか理由を返さない）
+template <class T>
+inline ember::CellError cell_error_of(const Fallible<T, ember::CellError>& r) {
+  using E = ember::CellError;
+  const E all[] = {E::invalid_input,   E::build_failed,        E::insufficient_capacity,
+                   E::limit_depth,     E::limit_cells,         E::limit_fragments,
+                   E::limit_bounds,    E::limit_planes,        E::split_failed,
+                   E::reference_exhausted, E::reference_failed, E::leaf_failed,
+                   E::vertex_failed};
+  for (E e : all)
+    if (r.has_error(e)) return e;
+  return E::invalid_input;
 }
 
 // BooleanFailure の中身を Failure へ写す（★ 段と元の原因を落とさない）

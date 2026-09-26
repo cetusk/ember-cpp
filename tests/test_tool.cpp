@@ -934,6 +934,7 @@ bool run_identity_cells(const std::vector<RawTri>& ra, const std::vector<RawTri>
   lim.max_faces = 32;
   lim.max_depth = depth;
   lim.max_cells = 2 * (1 << depth);              // ★ 緩い上界（S_max = N − 1 を使う）
+  lim.leaf_threshold = leaf_fragments;          // ★ 葉閾値 L と葉の資源上限を同じ値にする
   lim.max_leaf_fragments = leaf_fragments;
   lim.max_fragments_total = 64LL * lim.max_cells;
   lim.max_bounds_total = lim.max_fragments_total * (3 + depth);
@@ -1160,84 +1161,323 @@ void t_cells_limits() {
   A.tris = qa.data(); A.count = static_cast<int>(qa.size());
   B.tris = qb.data(); B.count = static_cast<int>(qb.size());
 
-  ArenaLimits lim;
-  lim.max_faces = 32;
-  lim.max_depth = 4;
-  lim.max_cells = 32;
-  lim.max_leaf_fragments = 12;
-  lim.max_fragments_total = 4096;
-  lim.max_bounds_total = 16384;
-  BooleanArena arena;
-  ArenaError ae = ArenaError::bad_limits;
-  if (!CHECK(BooleanArena::create(lim, &arena, &ae))) return;
+  // ★ 器は 2 つ: 葉の作業域 12（base）と 24（big）。★ 上限の判定は【器の大きさと独立】に見る。
+  const auto make = [&](int leaf_cap, BooleanArena* arena) {
+    ArenaLimits lim;
+    lim.max_faces = 32;
+    lim.max_depth = 4;
+    lim.max_cells = 32;
+    lim.leaf_threshold = 12;
+    lim.max_leaf_fragments = leaf_cap;
+    lim.max_fragments_total = 4096;
+    lim.max_bounds_total = 16384;
+    ArenaError ae = ArenaError::bad_limits;
+    return BooleanArena::create(lim, arena, &ae);
+  };
+  BooleanArena arena, big;
+  if (!CHECK(make(12, &arena))) return;
+  if (!CHECK(make(24, &big))) return;
 
-  // ★ 器は大きいまま、上限だけを絞って呼ぶ（★ 器の不足と上限の発火を分ける）
-  const auto call = [&](const ember::CellLimits& cl, bool with_diag,
-                        ember::CellFailure* cf) {
+  // ★ 上限だけを絞って呼ぶ（★ 器の不足と上限の発火を分ける）。
+  //   frag_cap >= 0 なら、面片アリーナの容量を【わざと小さく】見せる（順序の検出器）。
+  const auto call = [&](BooleanArena& ar, const ember::CellLimits& cl, bool with_diag,
+                        ember::CellFailure* cf, ember::CellDiagnostics* cd_out = nullptr,
+                        int frag_cap = -1) {
     ember::PlanePools pools;
     ember::BooleanWork work;
     ember::OutputSoup out;
     ember::CellWork cw;
-    arena.bind(&pools, &work, &out);
-    arena.bind_cells(&cw);
+    ar.bind(&pools, &work, &out);
+    ar.bind_cells(&cw);
+    if (frag_cap >= 0) cw.frag_capacity = frag_cap;
     ember::BooleanDiagnostics bd;
     ember::CellDiagnostics cd;
     ember::cell_failure_reset(cf);
-    return ember::whole_execute(A, B, ember::BoolOp::unite, ember::BooleanPass::count, cl,
-                                budget_fixed_v1(), &pools, &work, &cw, &out, &bd,
-                                with_diag ? &cd : nullptr, cf);
+    const auto r = ember::whole_execute(A, B, ember::BoolOp::unite, ember::BooleanPass::count, cl,
+                                        budget_fixed_v1(), &pools, &work, &cw, &out, &bd,
+                                        with_diag ? &cd : nullptr, cf);
+    if (cd_out != nullptr) *cd_out = cd;
+    return r;
   };
-  ember::CellLimits base = arena.cell_limits();
+  const ember::CellLimits base = arena.cell_limits();
+  const ember::CellLimits base24 = big.cell_limits();
+  all = CHECK(base.leaf_threshold == 12 && base.max_leaf_fragments == 12) && all;
+  all = CHECK(base24.leaf_threshold == 12 && base24.max_leaf_fragments == 24) && all;
 
-  // (a) 正の基準: この上限なら通る
+  // (a) 正の基準: この上限なら通る（24 面片の根を 12 面片以下へ分ける）
   {
     ember::CellFailure cf;
-    all = CHECK(call(base, true, &cf).ok()) && all;
+    ember::CellDiagnostics cd;
+    all = CHECK(call(arena, base, true, &cf, &cd).ok()) && all;
+    all = CHECK(cd.splits >= 1) && all;
   }
-  // (b) 葉の上限（★ 深さ 0 で分割できないので、根がそのまま葉になる）
+  // (b) ★★ S1 の検出器: 葉閾値 L と葉の資源上限は【別の制御】である。
+  //   同じ上限 24 のまま、L = 12 なら分割し、L = 24 なら根を葉にする。
+  //   ★ 両者を 1 つの値で兼ねる実装では、この 2 つを同時に表せない。
+  {
+    ember::CellFailure cf;
+    ember::CellDiagnostics cd;
+    all = CHECK(call(big, base24, true, &cf, &cd).ok()) && all;
+    all = CHECK(cd.splits >= 1 && cd.leaves >= 2) && all;
+    ember::CellLimits cl = base24;
+    cl.leaf_threshold = 24;
+    ember::CellFailure cf2;
+    ember::CellDiagnostics cd2;
+    all = CHECK(call(big, cl, true, &cf2, &cd2).ok()) && all;
+    all = CHECK(cd2.splits == 0 && cd2.leaves == 1 && cd2.cells == 1) && all;
+  }
+  // (c) 葉の資源上限（★ L = 24 で根を葉にすると決めた後、上限 6 を超えるので失敗）
   {
     ember::CellLimits cl = base;
-    cl.max_depth = 0;
+    cl.leaf_threshold = 24;
     cl.max_leaf_fragments = 6;
     ember::CellFailure cf;
-    const auto r = call(cl, true, &cf);
+    const auto r = call(arena, cl, true, &cf);
     all = CHECK(r.has_error(ember::CellError::limit_fragments)) && all;
     all = CHECK(cf.has_cell && cf.fragments == 24 && cf.depth == 0) && all;
   }
-  // (c) セル数の上限（★ 分割しようとした時点で落ちる）
+  // (d) ★★ S3 の検出器: 深さの上限は【分割すると決めた後】に検査し、葉へ戻らず失敗する。
+  //   24 面片・L = 12・D = 0 → 分割を決めた時点で limit_depth（★ 深さで葉にしない）。
+  {
+    ember::CellLimits cl = base;
+    cl.max_depth = 0;
+    ember::CellFailure cf;
+    const auto r = call(arena, cl, true, &cf);
+    all = CHECK(r.has_error(ember::CellError::limit_depth)) && all;
+    all = CHECK(cf.has_cell && cf.depth == 0 && cf.fragments == 24) && all;
+    // ★ 葉の上限を十分に大きくしても（器 24）、深さで葉にはならない
+    ember::CellLimits cl2 = base24;
+    cl2.max_depth = 0;
+    ember::CellFailure cf2;
+    all = CHECK(call(big, cl2, true, &cf2).has_error(ember::CellError::limit_depth)) && all;
+  }
+  // (e) セル数の上限（★ 分割しようとした時点で落ちる）
   {
     ember::CellLimits cl = base;
     cl.max_cells = 1;
     ember::CellFailure cf;
-    all = CHECK(call(cl, true, &cf).has_error(ember::CellError::limit_cells)) && all;
+    all = CHECK(call(arena, cl, true, &cf).has_error(ember::CellError::limit_cells)) && all;
+    all = CHECK(cf.has_cell && cf.depth == 0) && all;
   }
-  // (d) 累積の面片数（★ 根 24 ＋ 子 24 = 48 なので 30 では足りない）
+  // (f) 累積の面片数（★ 根 24 ＋ 子 24 = 48 なので 30 では足りない。分割の時点で落ちる）
   {
     ember::CellLimits cl = base;
     cl.max_fragments_total = 30;
     ember::CellFailure cf;
-    all = CHECK(call(cl, true, &cf).has_error(ember::CellError::limit_fragments)) && all;
+    all = CHECK(call(arena, cl, true, &cf).has_error(ember::CellError::limit_fragments)) && all;
+    all = CHECK(cf.has_cell && cf.depth == 0 && cf.fragments == 24) && all;
     // ★★ R5 の検出器: 診断ポインタが無くても【同じ上限】が効くこと
     ember::CellFailure cf2;
-    all = CHECK(call(cl, false, &cf2).has_error(ember::CellError::limit_fragments)) && all;
+    all = CHECK(call(arena, cl, false, &cf2).has_error(ember::CellError::limit_fragments)) && all;
   }
-  // (e) 累積の境界数
+  // (g) 累積の境界数（★ 根だけで 72、子で +72）
   {
     ember::CellLimits cl = base;
-    cl.max_bounds_total = 100;   // ★ 根だけで 72、子で +72
+    cl.max_bounds_total = 100;
     ember::CellFailure cf;
-    all = CHECK(call(cl, true, &cf).has_error(ember::CellError::limit_bounds)) && all;
+    all = CHECK(call(arena, cl, true, &cf).has_error(ember::CellError::limit_bounds)) && all;
     ember::CellFailure cf2;
-    all = CHECK(call(cl, false, &cf2).has_error(ember::CellError::limit_bounds)) && all;
+    all = CHECK(call(arena, cl, false, &cf2).has_error(ember::CellError::limit_bounds)) && all;
   }
-  // (f) 契約違反（★ 上限そのものが不正）
+  // (h) ★★ S4 の検出器: 根の累積量も【生成の前に】上限と照合する。
+  //   根は 24 面片 / 72 境界。上限 23 / 71 なら根で落ちる（★ 分割時だけの検査では通ってしまう）。
+  //   ★ 根を葉にする設定（L = 24・器 24）にして、分割の検査に頼れないようにする。
   {
-    ember::CellLimits cl = base;
-    cl.max_leaf_fragments = 0;
+    ember::CellLimits cl = base24;
+    cl.leaf_threshold = 24;
+    cl.max_fragments_total = 23;
     ember::CellFailure cf;
-    all = CHECK(call(cl, true, &cf).has_error(ember::CellError::invalid_input)) && all;
+    all = CHECK(call(big, cl, true, &cf).has_error(ember::CellError::limit_fragments)) && all;
+    all = CHECK(cf.has_cell && cf.depth == 0 && cf.fragments == 24) && all;
+    ember::CellFailure cf2;
+    all = CHECK(call(big, cl, false, &cf2).has_error(ember::CellError::limit_fragments)) && all;
+    // ★ 上限ちょうど（24）は通す（追加の要らない根）
+    cl.max_fragments_total = 24;
+    cl.max_bounds_total = 72;
+    ember::CellFailure cf3;
+    all = CHECK(call(big, cl, true, &cf3).ok()) && all;
+    // 境界
+    ember::CellLimits cb = base24;
+    cb.leaf_threshold = 24;
+    cb.max_bounds_total = 71;
+    ember::CellFailure cf4;
+    all = CHECK(call(big, cb, true, &cf4).has_error(ember::CellError::limit_bounds)) && all;
+    ember::CellFailure cf5;
+    all = CHECK(call(big, cb, false, &cf5).has_error(ember::CellError::limit_bounds)) && all;
+    // ★ 器の容量と独立であること: 面片アリーナを 10 に見せても、上限の理由が先に出る
+    ember::CellLimits c23 = cl;
+    c23.max_fragments_total = 23;
+    ember::CellFailure cf6;
+    all = CHECK(call(big, c23, true, &cf6, nullptr, 10)
+                    .has_error(ember::CellError::limit_fragments)) && all;
+    // ★ 対照: 上限が足りていれば、同じ小さな器は容量不足で落ちる（★ 上の検査が器を見ていない証拠）
+    ember::CellFailure cf7;
+    all = CHECK(call(big, cl, true, &cf7, nullptr, 10)
+                    .has_error(ember::CellError::insufficient_capacity)) && all;
+  }
+  // (j) ★★ S2 の検出器: 分割位置が入力面の平面と一致しても【避けない】。
+  //   重なる 2 箱 A = [-1,1]^3 / B = [0,2]^3。根箱は各軸 1 広げた [-2,3]^3 で、
+  //   内部の整数 -1 / 0 / 1 / 2 は【全部】入力面の平面に一致する。
+  //   近似重心は互いに相手の AABB の内側（0 と 1）にあるので分離候補は出ず、フォールバックになる。
+  //   ★ 一致を避ける実装では no_position → 根がそのまま葉（splits == 0）になる。
+  //   ★ 仕様担当の静的対照 [-1,0]^3 / [0,1]^3 は、実装の規則では【分離候補が採用される】
+  //     （x=0 で A の全面片が負側だけへ出る）ので、この検出器には使えなかった（実測）。
+  //   ★ ここで見るのは【分割が採用されたこと】だけ。★ その後の分類の成否は §7 の残件で、この試験は問わない。
+  {
+    std::vector<RawTri> sa, sb;
+    box_tris(-1, -1, -1, 1, 1, 1, &sa);
+    box_tris(0, 0, 0, 2, 2, 2, &sb);
+    std::vector<ember::TriangleInput> pa, pb;
+    int bad2 = -1;
+    all = CHECK(quantize_mesh(tr, sa, &pa, &bad2) == QuantizeError::ok) && all;
+    all = CHECK(quantize_mesh(tr, sb, &pb, &bad2) == QuantizeError::ok) && all;
+    ember::MeshInput SA, SB;
+    SA.tris = pa.data(); SA.count = static_cast<int>(pa.size());
+    SB.tris = pb.data(); SB.count = static_cast<int>(pb.size());
+    ember::PlanePools pools;
+    ember::BooleanWork work;
+    ember::OutputSoup out;
+    ember::CellWork cw;
+    big.bind(&pools, &work, &out);
+    big.bind_cells(&cw);
+    ember::BooleanDiagnostics bd;
+    ember::CellDiagnostics cd;
+    ember::CellFailure cf;
+    const auto r = ember::whole_execute(SA, SB, ember::BoolOp::unite, ember::BooleanPass::count,
+                                        base24, budget_fixed_v1(), &pools, &work, &cw, &out, &bd,
+                                        &cd, &cf);
+    all = CHECK(cd.splits >= 1 && cd.split_fallback >= 1) && all;
+    std::printf("cells_limits(j): overlapping boxes ok=%d splits=%lld fallback=%lld\n",
+                r.ok() ? 1 : 0, cd.splits, cd.split_fallback);
+  }
+  // (i) 契約違反（★ 上限そのものが不正）。★ 器の作成と同じ判定（cell_limits_valid）
+  {
+    const auto bad = [&](ember::CellLimits cl) {
+      ember::CellFailure cf;
+      return call(arena, cl, true, &cf).has_error(ember::CellError::invalid_input);
+    };
+    ember::CellLimits c1 = base; c1.max_leaf_fragments = 0;   all = CHECK(bad(c1)) && all;
+    ember::CellLimits c2 = base; c2.leaf_threshold = -1;      all = CHECK(bad(c2)) && all;
+    ember::CellLimits c3 = base; c3.max_fragments_total = 0;  all = CHECK(bad(c3)) && all;
+    ember::CellLimits c4 = base; c4.max_bounds_total = -5;    all = CHECK(bad(c4)) && all;
+    ember::CellLimits c5 = base; c5.max_depth = ember::kCellMaxDepth + 1;
+    all = CHECK(bad(c5)) && all;
+    ember::CellLimits c6 = base; c6.max_cells = 0;            all = CHECK(bad(c6)) && all;
+    // ★ 器の側も同じ値を拒む
+    ArenaLimits lim;
+    lim.max_faces = 32; lim.max_depth = 4; lim.max_cells = 32;
+    lim.leaf_threshold = -1; lim.max_leaf_fragments = 12;
+    lim.max_fragments_total = 4096; lim.max_bounds_total = 16384;
+    BooleanArena bad_arena;
+    ArenaError ae = ArenaError::proto_failed;
+    all = CHECK(!BooleanArena::create(lim, &bad_arena, &ae) && ae == ArenaError::bad_limits) && all;
   }
   if (all) bump("tool_cells_limits");
+}
+
+// ---- ⑤⑥ セル木の失敗 → 終了値の写しと、元原因の引継ぎ ----------------------------
+//
+// ★★ `exit_of_cell` の全分岐を【直接】照合する（★ 版 1 では試験から 1 度も呼んでいなかった）。
+// ★★ 仕様担当の裁定 §6: 参照更新の【枯渇】（budget 6）と【生成層の異常】（classification 8）を分ける。
+// ★ 後半は `compute` を通し、セル側の元原因（理由・深さ・面片数）が Failure まで届くこと、
+//   失敗時に件数が 0 で本文が作られないことを見る。
+void t_cells_exit_map() {
+  bool all = true;
+  using E = ember::CellError;
+  using F = Fallible<int, E>;
+  ember::CellFailure cf;
+  ember::cell_failure_reset(&cf);
+  const auto ex = [&](E e) { return exit_of_cell(F::failure(e), cf); };
+  all = CHECK(exit_of_cell(F::success(0), cf) == Exit::ok) && all;
+  all = CHECK(ex(E::invalid_input) == Exit::internal_contract) && all;
+  all = CHECK(ex(E::build_failed) == Exit::internal_contract) && all;   // ★ 原因を持たないとき
+  all = CHECK(ex(E::insufficient_capacity) == Exit::capacity) && all;
+  all = CHECK(ex(E::limit_depth) == Exit::capacity) && all;
+  all = CHECK(ex(E::limit_cells) == Exit::capacity) && all;
+  all = CHECK(ex(E::limit_fragments) == Exit::capacity) && all;
+  all = CHECK(ex(E::limit_bounds) == Exit::capacity) && all;
+  all = CHECK(ex(E::limit_planes) == Exit::capacity) && all;
+  all = CHECK(ex(E::split_failed) == Exit::arrangement) && all;
+  all = CHECK(ex(E::vertex_failed) == Exit::arrangement) && all;
+  all = CHECK(ex(E::reference_exhausted) == Exit::budget) && all;
+  all = CHECK(ex(E::reference_failed) == Exit::internal_contract) && all;   // ★ 原因なし
+  all = CHECK(ex(E::leaf_failed) == Exit::classification) && all;          // ★ 原因なし
+  // ★ 参照更新の生成層エラー → classification（第 1 段の classify_leaf のエラーと同じ意味）
+  {
+    ember::CellFailure g;
+    ember::cell_failure_reset(&g);
+    g.has_gen = true;
+    g.gen = GenerationError::insufficient_capacity;
+    all = CHECK(exit_of_cell(F::failure(E::reference_failed), g) == Exit::classification) && all;
+    // ★ 枯渇は原因の有無によらず budget
+    all = CHECK(exit_of_cell(F::failure(E::reference_exhausted), g) == Exit::budget) && all;
+  }
+  // ★ 葉・根の失敗は、保持した BooleanError の意味をそのまま使う（6 値すべて）
+  {
+    const ember::BooleanError be[] = {
+        ember::BooleanError::invalid_input,        ember::BooleanError::insufficient_capacity,
+        ember::BooleanError::arrangement_failed,   ember::BooleanError::classification_failed,
+        ember::BooleanError::exhausted_leaf,       ember::BooleanError::scan_mismatch};
+    for (ember::BooleanError b : be) {
+      ember::CellFailure g;
+      ember::cell_failure_reset(&g);
+      g.has_bool = true;
+      g.boolean_error = b;
+      all = CHECK(exit_of_cell(F::failure(E::leaf_failed), g) == exit_of(b)) && all;
+      all = CHECK(exit_of_cell(F::failure(E::build_failed), g) == exit_of(b)) && all;
+    }
+  }
+  // ★ 理由の取り出しが全値で往復すること（★ 列挙が増えて取り出し表に無いと、ここで落ちる）
+  {
+    const E es[] = {E::invalid_input,   E::build_failed,        E::insufficient_capacity,
+                    E::limit_depth,     E::limit_cells,         E::limit_fragments,
+                    E::limit_bounds,    E::limit_planes,        E::split_failed,
+                    E::reference_exhausted, E::reference_failed, E::leaf_failed,
+                    E::vertex_failed};
+    for (E e : es) all = CHECK(cell_error_of(F::failure(e)) == e) && all;
+  }
+  // ★ adopt_cell: セル側の元原因が Failure へ写ること
+  {
+    ember::CellFailure g;
+    ember::cell_failure_reset(&g);
+    g.has_cell = true; g.depth = 3; g.fragments = 17;
+    g.has_gen = true; g.gen = GenerationError::winding_overflow;
+    g.has_vertex = true; g.vertex = VertexEnumError::no_unique_intersection;
+    Failure f;
+    failure_reset(&f);
+    adopt_cell(&f, E::reference_failed, g);
+    all = CHECK(f.has_cell && f.cell == E::reference_failed && f.cell_depth == 3 &&
+                f.cell_fragments == 17) && all;
+    all = CHECK(f.has_gen && f.gen == GenerationError::winding_overflow) && all;
+    all = CHECK(f.has_vertex && f.vertex == VertexEnumError::no_unique_intersection) && all;
+  }
+  // ★ compute を通す: 深さの上限で落ちる設定（24 面片・L = 12・D = 0）
+  {
+    std::vector<RawTri> ra, rb;
+    box_tris(0, 0, 0, 2, 2, 2, &ra);
+    box_tris(4, 4, 4, 6, 6, 6, &rb);
+    const Transform tr = reg::identity();
+    std::vector<ember::TriangleInput> qa, qb;
+    int bad = -1;
+    all = CHECK(quantize_mesh(tr, ra, &qa, &bad) == QuantizeError::ok) && all;
+    all = CHECK(quantize_mesh(tr, rb, &qb, &bad) == QuantizeError::ok) && all;
+    ArenaLimits lim;
+    lim.max_faces = 32; lim.max_depth = 0; lim.max_cells = 32;
+    lim.leaf_threshold = 12; lim.max_leaf_fragments = 12;
+    lim.max_fragments_total = 4096; lim.max_bounds_total = 16384;
+    BooleanArena arena;
+    ArenaError ae = ArenaError::bad_limits;
+    if (!CHECK(BooleanArena::create(lim, &arena, &ae))) return;
+    Failure f;
+    RunOutput ro;
+    const Exit e = compute(qa, qb, ember::BoolOp::unite, false, tr, &arena, &f, &ro, false);
+    all = CHECK(e == Exit::capacity && f.code == Exit::capacity) && all;
+    all = CHECK(f.has_cell && f.cell == E::limit_depth && f.cell_depth == 0 &&
+                f.cell_fragments == 24) && all;
+    all = CHECK(ro.counts.poly_count == 0 && ro.counts.bound_count == 0) && all;
+    all = CHECK(ro.exact_text.empty()) && all;
+  }
+  if (all) bump("tool_cells_exit_map");
 }
 
 // ---- TP3: 斜面の有理切断を、期待有理面領域で照合する ---------------------------
@@ -2077,7 +2317,7 @@ const char* const required[] = {
     "tool_arena_invalidate",      "tool_arena_general_sizes",
     "tool_arena_general_bind",    "tool_arena_output_limit",
     "tool_arena_general_cell",   "tool_cells_regions",
-    "tool_cells_limits",
+    "tool_cells_limits",          "tool_cells_exit_map",
     "tool_e2e_union",
     "tool_deterministic",         "tool_e2e_empty_is_success",
     "tool_e2e_subtract",          "tool_dry_run_writes_nothing",
@@ -2115,6 +2355,7 @@ int main() {
   t_regions_three_ops();
   t_cells_regions();      // ★ ⑦ セル木の通し検証
   t_cells_limits();       // ★ ⑤ 資源上限の負の対照
+  t_cells_exit_map();     // ★ ⑤⑥ 失敗 → 終了値の写しと元原因の引継ぎ
   t_regions_slanted();
   t_regions_negative();
   t_judge_union();
@@ -2129,9 +2370,9 @@ int main() {
   // ★ 名簿そのものが縮んでいないこと（名簿を空にすれば無検査で緑になる）
   {
     const std::size_t required_n = sizeof(required) / sizeof(required[0]);
-    if (required_n < 39) {
+    if (required_n < 40) {
       ++g_failures;
-      std::printf("ROSTER FAIL: required の件数 %zu < 39\n", required_n);
+      std::printf("ROSTER FAIL: required の件数 %zu < 40\n", required_n);
     }
   }
   for (const char* name : required)

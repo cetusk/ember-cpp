@@ -107,7 +107,7 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
         A, B, op, ember::BooleanPass::count, arena->cell_limits(), budget, &pools, &work, &cw,
         &out, &diag, &cd, &cf);
     if (!c0.ok()) {
-      if (cf.has_bool) adopt(fail, cf.boolean_failure);
+      adopt_cell(fail, cell_error_of(c0), cf);   // ★ セル側の元原因（深さ・面片数・生成層）も運ぶ
       out.poly_count = 0;
       out.bound_count = 0;
       const Exit e = exit_of_cell(c0, cf);
@@ -153,7 +153,7 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
         A, B, op, ember::BooleanPass::fill, arena->cell_limits(), budget, &pools, &work, &cw,
         &out, &diag, &cd, &cf);
     if (!r0.ok()) {
-      if (cf.has_bool) adopt(fail, cf.boolean_failure);
+      adopt_cell(fail, cell_error_of(r0), cf);
       // ★ 部分出力を正常な結果として読ませない（boolean.hpp の公開規律と同じ）
       out.poly_count = 0;
       out.bound_count = 0;
@@ -161,12 +161,18 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
       if (fail != nullptr) fail->code = e;
       return e;
     }
-    // ★ 二走査の件数が一致しなければ公開しない（第 1 段と【同じ終了値】にする）
+    // ★ 二走査の件数が一致しなければ公開しない（第 1 段と【同じ終了値・同じ段】にする）
+    // ★★ この比較は【fill が成功した後】に限る。fill が計数を超えると、先に葉の出力容量で
+    //   insufficient_capacity（5）が返る。★ 「件数の不一致は必ず 9」とは言えない（第 1 段も同じ）。
     if (out.poly_count != ro->counts.poly_count || out.bound_count != ro->counts.bound_count) {
       out.poly_count = 0;
       out.bound_count = 0;
       BooleanArena::invalidate(&out);
-      if (fail != nullptr) fail->code = Exit::scan_mismatch;
+      if (fail != nullptr) {
+        fail->code = Exit::scan_mismatch;
+        fail->has_stage = true;
+        fail->stage = ember::BooleanStage::finalize;   // ★ 第 1 段（boolean.hpp の finalize）に揃える
+      }
       return Exit::scan_mismatch;
     }
   } else {

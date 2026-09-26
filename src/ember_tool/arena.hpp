@@ -37,7 +37,8 @@ struct ArenaLimits {
   //   ★ D は予約域の大きさを決めるので、確保の前に確定していること（設計案 §6-18）。
   int max_depth = 0;                  // D
   int max_cells = 0;                  // N（総セル数 = 2S + 1）
-  int max_leaf_fragments = 0;         // L
+  int leaf_threshold = 0;             // L（葉の停止閾値。f <= L なら分割しない）
+  int max_leaf_fragments = 0;         // 葉にしてよい面片数の上限（★ 作業域はこれで確保する）
   long long max_fragments_total = 0;  // 累積の面片数
   long long max_bounds_total = 0;     // 累積の境界数
   // ★ 第 2 段 U2: 面片あたりの境界数の上限 b。三角形だけなら 3。
@@ -271,14 +272,22 @@ inline bool BooleanArena::create(const ArenaLimits& lim, BooleanArena* out, Aren
   if (lim.max_faces < 1 || lim.max_faces > ember::kBoolMaxFaces) return fail(ArenaError::bad_limits);
   if (lim.max_bounds_per_face < 3) return fail(ArenaError::bad_limits);
   // ★★ セル木を使うなら、面あたりの境界は分割で増える（b <= 3 + D。設計案 §2.2）。
-  //   葉の作業域は「葉の面片数 L」と「b = 3 + D」で決まる。
+  //   葉の作業域は「葉の面片数の上限 max_leaf_fragments」と「b = 3 + D」で決まる
+  //   （★ 葉閾値 L ではない。L は分割するかどうかの判断にだけ使う）。
   const bool with_cells = cells_enabled(lim);
   int f_for_sizes = lim.max_faces;
   int b_for_sizes = lim.max_bounds_per_face;
   if (with_cells) {
-    if (lim.max_depth < 0 || lim.max_depth > 60) return fail(ArenaError::bad_limits);
+    // ★ 上限値の契約は `whole_execute` の入口と【同じ判定】を使う（ember::cell_limits_valid）
+    ember::CellLimits cl;
+    cl.max_depth = lim.max_depth;
+    cl.max_cells = lim.max_cells;
+    cl.leaf_threshold = lim.leaf_threshold;
+    cl.max_leaf_fragments = lim.max_leaf_fragments;
+    cl.max_fragments_total = lim.max_fragments_total;
+    cl.max_bounds_total = lim.max_bounds_total;
+    if (!ember::cell_limits_valid(cl)) return fail(ArenaError::bad_limits);
     if (lim.max_leaf_fragments > lim.max_faces) return fail(ArenaError::bad_limits);
-    if (lim.max_cells < 1) return fail(ArenaError::bad_limits);
     f_for_sizes = lim.max_leaf_fragments;
     b_for_sizes = 3 + lim.max_depth;
   }
@@ -382,6 +391,7 @@ inline bool BooleanArena::create(const ArenaLimits& lim, BooleanArena* out, Aren
   if (with_cells) {
     out->climits_.max_depth = lim.max_depth;
     out->climits_.max_cells = lim.max_cells;
+    out->climits_.leaf_threshold = lim.leaf_threshold;
     out->climits_.max_leaf_fragments = lim.max_leaf_fragments;
     out->climits_.max_fragments_total = lim.max_fragments_total;
     out->climits_.max_bounds_total = lim.max_bounds_total;

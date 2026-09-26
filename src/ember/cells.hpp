@@ -36,10 +36,25 @@ namespace ember {
 struct CellLimits {
   int max_depth;                  // D。★ 予約域の大きさを決めるので【確保の前】に確定する
   int max_cells;                  // N。総セル数（= 2S + 1）の上限
-  int max_leaf_fragments;         // L。葉にしてよい面片数の上限（運用上限。§2.2）
+  int leaf_threshold;             // L。**葉の停止閾値**（f <= L なら分割をやめる。§2.4 の条件 1）
+  int max_leaf_fragments;         // 葉にしてよい面片数の上限（**資源上限**。作業域はこれで確保）
   long long max_fragments_total;  // 累積生成量（面片の延べ数）
   long long max_bounds_total;     // 累積生成量（境界の延べ数）
 };
+// ★★ L と max_leaf_fragments は【別の制御】である（設計案 §2.1 / §2.2 / §2.4）。
+//   L は「これ以下なら分割しない」、max_leaf_fragments は「葉にすると決めたセルがこれを超えたら失敗」。
+//   ★ 版 1 の実装は両者を 1 つの値で兼ねていたので、「L = 12・上限 24」を表せなかった。
+//   ★ L > max_leaf_fragments も契約違反にはしない（L 以下でも上限を超える葉は失敗するだけ）。
+
+// ★ D の上限（★ 器の側 `ember_tool/arena.hpp` と同じ値。予約域 6(D+1) の大きさを縛る）
+constexpr int kCellMaxDepth = 60;
+
+// ★ 上限値の入口契約（★ 器の作成と `whole_execute` の入口が【同じ判定】を使う）
+inline bool cell_limits_valid(const CellLimits& l) {
+  return l.max_depth >= 0 && l.max_depth <= kCellMaxDepth && l.max_cells >= 1 &&
+         l.leaf_threshold >= 0 && l.max_leaf_fragments >= 1 && l.max_fragments_total >= 1 &&
+         l.max_bounds_total >= 1;
+}
 
 // ---- 走査の診断（★ 走査別に集計する。呼出側が分ける）---------------------------
 struct CellDiagnostics {
@@ -201,14 +216,16 @@ enum class CellError : unsigned char {
   limit_bounds,           // 累積の境界数の上限
   limit_planes,           // 永久域（分割平面）の容量
   split_failed,           // 分割そのものが失敗した
-  reference_failed,       // 参照点の伝播が propagated を返さなかった
+  reference_exhausted,    // ★ 参照点の更新が予算内で候補を使い切った（Completion::exhausted）
+  reference_failed,       // ★ 参照点の更新が生成層のエラーを返した（原因は CellFailure::gen）、
+                          //   または propagated / exhausted 以外の完了を返した（has_gen = false）
   leaf_failed,            // 葉（cell_execute）が失敗した
   vertex_failed,          // 頂点列挙が失敗した（部分点は使えない）
 };
 
 // ★ 失敗の詳細（★ 「どのセルで」「どの段で」を持ち帰る）
 struct CellFailure {
-  bool has_cell;
+  bool has_cell;          // ★ どのセルで落ちたか（depth / fragments）を持つ
   int depth;
   int fragments;
   bool has_bool;          // 葉の失敗なら BooleanError を保持する
@@ -238,7 +255,8 @@ inline void cell_failure_reset(CellFailure* f) {
 // ★ 候補の生成と順位づけは【近似】、採否は【厳密】。境目はここ 1 本だけである。
 enum class SplitPick : unsigned char {
   adopted,        // 軸と q が決まった
-  no_position,    // ★ 3 軸とも箱の内部に整数位置が無い（→ 葉。§2.4 の停止条件 2）
+  no_position,    // ★ 3 軸とも箱の内部に整数位置が無い（→ 葉。§2.4 の停止条件 2）。
+                  //   ★ 【それ以外の理由では返さない】（候補の棄却や探索範囲の打切りと混ぜない）
   failed,         // ★ 候補の棄却ではない失敗（頂点列挙など）。全体未公開へ
 };
 
@@ -332,30 +350,6 @@ inline bool group_sides(const SoupFace* frag, int count, const PlaneArrays& pl, 
   return true;
 }
 
-// ★★ 分割平面が【入力面の平面と一致する】かどうか（★ 版 13 で追加した棄却規則）。
-//   ★ 一致させると、子セルの箱の面が入力面と重なり、
-//     その角に置かれた参照点が入力面の【平面の上】に載る。
-//     そこから引いた経路はどれも辺・頂点へ接触して trace_ineligible になり、
-//     葉の分類が候補を使い切る（実測でそうなった）。
-//   ★ これは「候補の棄却」であって失敗ではない（§2.3b の (i)）。
-inline bool axis_plane_coincides(const SupportPlane& s, int axis, std::int64_t q) {
-  const NormalComp* n[3] = {&s.a(), &s.b(), &s.c()};
-  for (int i = 0; i < 3; ++i)
-    if (i != axis && n[i]->sign() != 0) return false;   // ★ 軸に平行でなければ一致しない
-  if (n[axis]->sign() == 0) return false;               // ★ 退化（法線が零）は対象外
-  Coord qc;
-  if (!Coord::try_from_i64(q, qc)) return false;
-  // ★ n_axis * q + d == 0 なら同じ平面（向きは問わない）
-  return add(mul(*n[axis], qc), s.d()).sign() == 0;
-}
-
-inline bool any_face_on_axis_plane(const SoupFace* frag, int count, const PlaneArrays& pl,
-                                   int axis, std::int64_t q) {
-  for (int i = 0; i < count; ++i)
-    if (axis_plane_coincides(pl.supports[frag[i].support_index], axis, q)) return true;
-  return false;
-}
-
 // ★ 箱の内部に整数位置があるか（§2.3-4 の (ii)）
 inline bool has_interior_position(const Box& box, int a) {
   return box.lo[a] + 1 <= box.hi[a] - 1;
@@ -424,9 +418,6 @@ inline SplitPick select_split(const SoupFace* frag, int count, const PlaneArrays
       std::int64_t q = 0;
       if (!d::to_position(cand[i].v, pass == 1, &q)) continue;
       if (!(box.lo[cand[i].axis] < q && q < box.hi[cand[i].axis])) continue;
-      // ★★ ここ（分離候補）では一致を棄却【しない】。
-      //   AABB 端は箱入力では面の平面そのものであり、これを捨てると
-      //   論文の分離戦略が 1 度も動かなくなる（実測でそうなった）。
       if (tried != nullptr) *tried += 1;
       const int mark = detail_a5g::store_mark(*ws);
       const int qi = detail_a5g::push_axis_plane(ws, cand[i].axis, q, 1);
@@ -472,7 +463,6 @@ inline SplitPick select_split(const SoupFace* frag, int count, const PlaneArrays
       std::int64_t q = 0;
       if (!d::to_position(m, pass == 1, &q)) continue;
       if (!(box.lo[a] < q && q < box.hi[a])) continue;
-      if (d::any_face_on_axis_plane(frag, count, pl, a, q)) continue;   // ★ 同上
       out->axis = a; out->q = q; out->separating = false;
 #ifdef EMBER_CELLS_TRACE
       std::printf("  [sel] fallback2 axis=%d m=%f q=%lld n=%lld g0=%d g1=%d\n", a, m,
@@ -492,27 +482,17 @@ inline SplitPick select_split(const SoupFace* frag, int count, const PlaneArrays
     std::int64_t mid = (sum >= 0) ? (sum / 2) : ((sum - 1) / 2);
     if (mid <= lo) mid = lo + 1;
     if (mid >= hi) mid = hi - 1;
-    // ★ 中央が入力面の平面と一致するなら、内側へ 1 つずつずらして避ける
-    if (d::any_face_on_axis_plane(frag, count, pl, a, mid)) {
-      bool found = false;
-      // ★ 歩数は打ち切る（箱は量子化後に広いことがある。★ 避けられなければ次の軸へ）
-      const std::int64_t kMaxSteps = 64;
-      for (std::int64_t step = 1; !found && step <= kMaxSteps && step <= hi - lo; ++step) {
-        const std::int64_t c1 = mid - step, c2 = mid + step;
-        if (c1 > lo && !d::any_face_on_axis_plane(frag, count, pl, a, c1)) { mid = c1; found = true; }
-        else if (c2 < hi && !d::any_face_on_axis_plane(frag, count, pl, a, c2)) { mid = c2; found = true; }
-        else if (c1 <= lo && c2 >= hi) break;
-      }
-      if (!found) continue;   // ★ この軸では避けられない → 次の軸へ
-    }
+    // ★★ 入力面の平面と一致しても【避けない】（仕様担当の裁定 S2）。
+    //   EMBER §4.2.1 は分割平面上の面の割当てを定めており、一致は正当な配置である。
+    //   ★ 分類側の不具合を分割戦略の変更で避けない。
     out->axis = a; out->q = mid; out->separating = false;
 #ifdef EMBER_CELLS_TRACE
     std::printf("  [sel] fallback3 axis=%d mid=%lld\n", a, (long long)mid);
 #endif
     return SplitPick::adopted;
   }
-  // ★ 内部に整数位置はあるが、どの軸でも入力面の平面を避けられなかった場合もここへ来る。
-  //   ★ その場合も葉にする（失敗にはしない）。
+  // ★ 到達しない（冒頭で「内部に整数位置がある軸」が 1 つ以上あることを確かめており、
+  //   上の終端 3 はその軸で必ず採用する）。★ 型の上で戻り値が要るので置く。
   return SplitPick::no_position;
 }
 
@@ -540,8 +520,7 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
     return F::failure(CellError::invalid_input);
   if (pass != BooleanPass::count && pass != BooleanPass::fill)
     return F::failure(CellError::invalid_input);
-  if (limits.max_depth < 0 || limits.max_cells < 1 || limits.max_leaf_fragments < 1)
-    return F::failure(CellError::invalid_input);
+  if (!cell_limits_valid(limits)) return F::failure(CellError::invalid_input);
   if (cw->frag == nullptr || cw->bkind == nullptr || cw->bindex == nullptr ||
       cw->bref == nullptr || cw->leaf_begin == nullptr || cw->frames == nullptr ||
       cw->split_vertices == nullptr || cw->split_signs == nullptr ||
@@ -572,8 +551,7 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
 
   // --- 平面プールの配置（§1.4b）---
   const int R0 = pools->support_count;          // ★ 2F + 6
-  const long long slots = 6LL * (static_cast<long long>(limits.max_depth) + 1);
-  if (slots > 1000000LL) return F::failure(CellError::invalid_input);
+  const long long slots = 6LL * (static_cast<long long>(limits.max_depth) + 1);   // ★ D <= 60
   work->ws.store.planes = pools->supports;
   work->ws.store.prefix_count = R0;
   work->ws.store.used = R0;
@@ -591,8 +569,20 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
   cw->permanent_base = P0;
 
   // --- 根の面片（元三角形そのもの。境界は自分の 3 辺）---
+  // ★★ 根も【生成の前に】累積上限と照合する（§2.4 の手順 1。★ 分割時だけでは足りない）。
+  //   ★ 物理容量より先に見る（★ 上限の判定が器の大きさや診断の有無に左右されないように）。
+  long long root_bounds = 0;
+  for (int i = 0; i < total; ++i) root_bounds += work->soup_faces[i].bounds.count;
+  if (static_cast<long long>(total) > limits.max_fragments_total) {
+    if (fail != nullptr) { fail->has_cell = true; fail->depth = 0; fail->fragments = total; }
+    return F::failure(CellError::limit_fragments);
+  }
+  if (root_bounds > limits.max_bounds_total) {
+    if (fail != nullptr) { fail->has_cell = true; fail->depth = 0; fail->fragments = total; }
+    return F::failure(CellError::limit_bounds);
+  }
   if (total > cw->frag_capacity) return F::failure(CellError::insufficient_capacity);
-  if (3 * total > cw->bound_capacity) return F::failure(CellError::insufficient_capacity);
+  if (root_bounds > cw->bound_capacity) return F::failure(CellError::insufficient_capacity);
   int frag_used = 0;
   int bound_used = 0;
   for (int i = 0; i < total; ++i) {
@@ -651,11 +641,12 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
     pl.supports = pools->supports;
 
     // --- 葉にするか分割するか（§2.4 の順序）---
-    bool make_leaf = (fcount <= limits.max_leaf_fragments);   // ★ 停止条件 1
+    bool make_leaf = (fcount <= limits.leaf_threshold);   // ★ 停止条件 1（葉閾値 L）
     SplitChoice choice;
     choice.axis = -1; choice.q = 0; choice.separating = false;
     int need_neg_total = 0, need_pos_total = 0, f_neg = 0, f_pos = 0;
-    if (frame.depth >= limits.max_depth) make_leaf = true;   // ★ これ以上は分けられない
+    // ★★ 深さでは葉にしない（仕様担当の裁定 S3。設計 §2.4 の順序）。
+    //   深さは「分割すると決めた後」の手順 4 で検査し、超えたら全体未公開にする。
     if (!make_leaf) {
       VertexEnumError verr = VertexEnumError::too_few_bounds;
       long long tried = 0;
@@ -737,7 +728,7 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
     }
 #endif
     if (make_leaf) {
-      // --- 手順 3: 葉にすると決めた後だけ葉上限を見る ---
+      // --- 手順 3: 葉にすると決めた後だけ葉上限（資源上限）を見る ---
       if (fcount > limits.max_leaf_fragments) {
         if (fail != nullptr) {
           fail->has_cell = true; fail->depth = frame.depth; fail->fragments = fcount;
@@ -795,17 +786,34 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
     }
 
     // --- 手順 4: 分割を採用する前に、資源を演算の【前】に検査する ---
-    // ★ ここは【到達しない】（上で depth >= max_depth なら葉にしている）。
-    //   ★ 深さの門を 1 か所だけにしないための二重化として残す。
-    if (frame.depth + 1 > limits.max_depth) return F::failure(CellError::limit_depth);
-    if (cells_made + 2 > limits.max_cells) return F::failure(CellError::limit_cells);
+    // ★ ここで落ちたら【葉へ戻らず】全体未公開（§2.4 の手順 4）。
+    if (frame.depth + 1 > limits.max_depth) {
+      if (fail != nullptr) {
+        fail->has_cell = true; fail->depth = frame.depth; fail->fragments = fcount;
+      }
+      return F::failure(CellError::limit_depth);
+    }
+    if (cells_made + 2 > limits.max_cells) {
+      if (fail != nullptr) {
+        fail->has_cell = true; fail->depth = frame.depth; fail->fragments = fcount;
+      }
+      return F::failure(CellError::limit_cells);
+    }
     if (sp + 2 > cw->frame_capacity) return F::failure(CellError::insufficient_capacity);
     const long long new_frags = static_cast<long long>(f_neg) + f_pos;
     const long long new_bounds = static_cast<long long>(need_neg_total) + need_pos_total;
-    if (frags_total + new_frags > limits.max_fragments_total)
+    if (frags_total + new_frags > limits.max_fragments_total) {
+      if (fail != nullptr) {
+        fail->has_cell = true; fail->depth = frame.depth; fail->fragments = fcount;
+      }
       return F::failure(CellError::limit_fragments);
-    if (bounds_total + new_bounds > limits.max_bounds_total)
+    }
+    if (bounds_total + new_bounds > limits.max_bounds_total) {
+      if (fail != nullptr) {
+        fail->has_cell = true; fail->depth = frame.depth; fail->fragments = fcount;
+      }
       return F::failure(CellError::limit_bounds);
+    }
     if (frag_used + new_frags > cw->frag_capacity)
       return F::failure(CellError::insufficient_capacity);
     if (bound_used + new_bounds > cw->bound_capacity)
@@ -943,8 +951,13 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
             3LL * (2LL * child[side].depth + child[side].sibling);
         if (slot_index + 3 > cw->reserve_slots) return F::failure(CellError::limit_depth);
         const int slot = cw->reserve_base + static_cast<int>(slot_index);
+        // ★★ 返却の定義 3 枚は【ローカルの 3 枚】で受ける（仕様担当の裁定 §4）。
+        //   ★ 予約域は前置 [0, prefix_count) の中にあるので、A5 の呼出し中に書くと
+        //     「A5 の呼出し中は前置不変」（設計 §1.4b の契約 1）を破る。
+        //   ★ 予約域へは propagated を確かめた後、呼出しの【外】で写す。
+        SupportPlane defs_tmp[3] = {proto, proto, proto};
         ReferenceResult res;
-        res.defs = &pools->supports[slot];
+        res.defs = defs_tmp;
         res.w = child[side].w_ref;
         BudgetState bs;
         GenerationDiagnostics gd;
@@ -974,8 +987,15 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
               fail->gen = detail_a6::gen_error_of_completion(r);
             }
           }
+          // ★★ 枯渇（Completion::exhausted）と生成層の異常を【分ける】（仕様担当の裁定 §6）
+          if (r.ok() && r.value() == Completion::exhausted)
+            return F::failure(CellError::reference_exhausted);
           return F::failure(CellError::reference_failed);
         }
+        // ★ 呼出しの外で予約域へ写す。★ 一時枠が残っていれば写さない（契約違反）。
+        if (work->ws.store.used != work->ws.store.prefix_count)
+          return F::failure(CellError::invalid_input);
+        for (int k = 0; k < 3; ++k) pools->supports[slot + k] = defs_tmp[k];
         child[side].reference.slot = res.point;
         for (int k = 0; k < 3; ++k) child[side].reference.def[k] = slot + k;
       }
