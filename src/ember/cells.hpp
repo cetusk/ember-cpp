@@ -222,6 +222,11 @@ enum class CellError : unsigned char {
   leaf_failed,            // 葉（cell_execute）が失敗した
   vertex_failed,          // 頂点列挙が失敗した（部分点は使えない）
 };
+// ★★ 列挙の件数。★ 値を足したら【ここも同時に】直す（`ember_tool/status.hpp` の取り出し表が
+//   この件数と一致することを static_assert で見る）。★ 末尾に足して件数を直し忘れると検出できない。
+constexpr int kCellErrorCount = 13;
+static_assert(kCellErrorCount == static_cast<int>(CellError::vertex_failed) + 1,
+              "ember: kCellErrorCount が CellError の末尾の値と合わない");
 
 // ★ 失敗の詳細（★ 「どのセルで」「どの段で」を持ち帰る）
 struct CellFailure {
@@ -246,8 +251,8 @@ inline void cell_failure_reset(CellFailure* f) {
 }
 
 // ★ `CellError` → 終了値の写しは **1 つだけ**にする（`ember_tool/status.hpp` の
-//   `exit_of_cell`）。★ 版 2 で `BooleanError` へ写す別の表も作ったが、
-//   **どこからも呼ばれず、`exit_of_cell` と食い違い得た**ので取り下げた。
+//   `exit_of_cell_error`）。★ 版 2 で `BooleanError` へ写す別の表も作ったが、
+//   **どこからも呼ばれず、実働の写しと食い違い得た**ので取り下げた。
 //   ★ 写像表を 2 つ持たない（CLI と試験が同じ写像を使う、という既存の方針）。
 
 // ---- 分割の選択（§2.3 / §2.3b）------------------------------------------------

@@ -1182,7 +1182,7 @@ void t_cells_limits() {
   //   frag_cap >= 0 なら、面片アリーナの容量を【わざと小さく】見せる（順序の検出器）。
   const auto call = [&](BooleanArena& ar, const ember::CellLimits& cl, bool with_diag,
                         ember::CellFailure* cf, ember::CellDiagnostics* cd_out = nullptr,
-                        int frag_cap = -1) {
+                        int frag_cap = -1, int sup_cap = -1, int frame_cap = -1) {
     ember::PlanePools pools;
     ember::BooleanWork work;
     ember::OutputSoup out;
@@ -1190,6 +1190,8 @@ void t_cells_limits() {
     ar.bind(&pools, &work, &out);
     ar.bind_cells(&cw);
     if (frag_cap >= 0) cw.frag_capacity = frag_cap;
+    if (sup_cap >= 0) pools.support_capacity = sup_cap;     // ★ 予約域を埋め切れない平面プール
+    if (frame_cap >= 0) cw.frame_capacity = frame_cap;      // ★ 枠が足りない明示スタック
     ember::BooleanDiagnostics bd;
     ember::CellDiagnostics cd;
     ember::cell_failure_reset(cf);
@@ -1315,6 +1317,18 @@ void t_cells_limits() {
     ember::CellFailure cf7;
     all = CHECK(call(big, cl, true, &cf7, nullptr, 10)
                     .has_error(ember::CellError::insufficient_capacity)) && all;
+    all = CHECK(cf7.has_cell && cf7.depth == 0 && cf7.fragments == 24) && all;
+    // ★ 平面プール（予約域の充填）と枠の器についても同じ順序を見る。
+    //   支持 48 ＋ 根の箱 6 ＝ 54 枚までは組立てが通り、予約域 6(D+1) = 30 枚の充填で足りなくなる器（59）。
+    ember::CellFailure cf8, cf9, cf10, cf11;
+    all = CHECK(call(big, c23, true, &cf8, nullptr, -1, 59)
+                    .has_error(ember::CellError::limit_fragments)) && all;
+    all = CHECK(call(big, cl, true, &cf9, nullptr, -1, 59)
+                    .has_error(ember::CellError::insufficient_capacity)) && all;
+    all = CHECK(call(big, c23, true, &cf10, nullptr, -1, -1, 0)
+                    .has_error(ember::CellError::limit_fragments)) && all;
+    all = CHECK(call(big, cl, true, &cf11, nullptr, -1, -1, 0)
+                    .has_error(ember::CellError::insufficient_capacity)) && all;
   }
   // (j) ★★ S2 の検出器: 分割位置が入力面の平面と一致しても【避けない】。
   //   重なる 2 箱 A = [-1,1]^3 / B = [0,2]^3。根箱は各軸 1 広げた [-2,3]^3 で、
@@ -1372,23 +1386,30 @@ void t_cells_limits() {
     BooleanArena bad_arena;
     ArenaError ae = ArenaError::proto_failed;
     all = CHECK(!BooleanArena::create(lim, &bad_arena, &ae) && ae == ArenaError::bad_limits) && all;
-    // ★ 負の値は「セル木を使わない」とは読まない（黙って第 1 段の器を作らない）
-    ArenaLimits neg;
-    neg.max_faces = 32;
-    neg.max_bounds_total = -5;
-    BooleanArena neg_arena;
-    ArenaError ae2 = ArenaError::proto_failed;
-    all = CHECK(!BooleanArena::create(neg, &neg_arena, &ae2) && ae2 == ArenaError::bad_limits) && all;
+    // ★ 負の値は「セル木を使わない」とは読まない（黙って第 1 段の器を作らない）。6 項目それぞれ。
+    for (int k = 0; k < 6; ++k) {
+      ArenaLimits neg;
+      neg.max_faces = 32;
+      if (k == 0) neg.max_depth = -1;
+      if (k == 1) neg.max_cells = -1;
+      if (k == 2) neg.leaf_threshold = -1;
+      if (k == 3) neg.max_leaf_fragments = -1;
+      if (k == 4) neg.max_fragments_total = -1;
+      if (k == 5) neg.max_bounds_total = -5;
+      BooleanArena neg_arena;
+      ArenaError ae2 = ArenaError::proto_failed;
+      all = CHECK(!BooleanArena::create(neg, &neg_arena, &ae2) && ae2 == ArenaError::bad_limits) && all;
+    }
   }
   if (all) bump("tool_cells_limits");
 }
 
 // ---- ⑤⑥ セル木の失敗 → 終了値の写しと、元原因の引継ぎ ----------------------------
 //
-// ★★ `exit_of_cell` の全分岐を【直接】照合する（★ 版 1 では試験から 1 度も呼んでいなかった）。
+// ★★ `exit_of_cell`（`exit_of_cell_error`）の全分岐を【直接】照合する（★ 版 1 では試験から 1 度も呼んでいなかった）。
 // ★★ 仕様担当の裁定 §6: 参照更新の【枯渇】（budget 6）と【生成層の異常】（classification 8）を分ける。
-// ★ 後半は `compute` を通し、セル側の元原因（理由・深さ・面片数）が Failure まで届くこと、
-//   失敗時に件数が 0 で本文が作られないことを見る。
+// ★ 後半は `compute` を通し、セル側の元原因（理由・深さ・面片数・段）が Failure まで届くことを見る。
+//   ★ 保存へ進まないことは見ていない（compute は保存しない。CLI 側の試験の受け持ち）。
 void t_cells_exit_map() {
   bool all = true;
   using E = ember::CellError;
@@ -1500,8 +1521,10 @@ void t_cells_exit_map() {
     all = CHECK(f.has_cell && f.cell == E::limit_depth && f.cell_depth == 0 &&
                 f.cell_fragments == 24) && all;
     all = CHECK(!f.has_stage) && all;   // ★ セル側の資源上限は段を持たない（元原因は f.cell）
+    // ★ 旧版にあった「件数 0・本文が空」の検査は外した（compute が冒頭で 0・空にするので常に真だった）
 
-    // ★ 根の組立ての失敗（器の面数 32 を超える 36 面）: 第 1 段と同じく段は build
+    // ★ 根の組立ての失敗（36 面）: boolean_build の固定の門 kBoolMaxFaces（32）で invalid_input になり、
+    //   終了値は internal_contract。★ 第 1 段と同じく段は build。セルに入る前なので深さ・面片数は持たない
     std::vector<RawTri> rc;
     box_tris(10, 10, 10, 12, 12, 12, &rc);
     std::vector<ember::TriangleInput> qc;
@@ -1515,10 +1538,11 @@ void t_cells_exit_map() {
     Failure f2;
     RunOutput ro2;
     const Exit e2 = compute(qa2, qb, ember::BoolOp::unite, false, tr, &arena2, &f2, &ro2, false);
-    all = CHECK(e2 != Exit::ok && f2.code == e2) && all;
-    all = CHECK(f2.has_cell && f2.cell == E::build_failed && !(f2.cell_depth >= 0)) && all;
+    all = CHECK(e2 == Exit::internal_contract && f2.code == e2) && all;
+    all = CHECK(f2.has_cell && f2.cell == E::build_failed && f2.cell_depth == -1 &&
+                f2.cell_fragments == -1) && all;
     all = CHECK(f2.has_stage && f2.stage == ember::BooleanStage::build) && all;
-    if (e2 == Exit::ok || !f2.has_stage)
+    if (e2 != Exit::internal_contract || !f2.has_stage)
       std::printf("cells_exit_map: build failure exit=%d has_stage=%d\n", static_cast<int>(e2),
                   f2.has_stage ? 1 : 0);
   }

@@ -126,9 +126,11 @@ inline ember::CellError cell_error_of(const Fallible<T, ember::CellError>& r) {
                    E::limit_bounds,    E::limit_planes,        E::split_failed,
                    E::reference_exhausted, E::reference_failed, E::leaf_failed,
                    E::vertex_failed};
-  // ★ 表の件数が列挙の件数と一致することをコンパイル時に見る（vertex_failed が末尾の値）。
-  //   ★ 末尾以外へ足して表に入れ忘れると、ここでは気づけない（exit_of_cell_error の -Wswitch が補う）。
-  static_assert(sizeof(all) / sizeof(all[0]) == static_cast<std::size_t>(E::vertex_failed) + 1,
+  // ★ 表の件数が列挙の件数（ember::kCellErrorCount）と一致することをコンパイル時に見る。
+  //   ★ 検出できるのは「件数の定数を直したのに表へ入れ忘れた」場合と「途中へ足した」場合。
+  //     末尾へ足して kCellErrorCount も直し忘れると、ここでは気づけない
+  //     （exit_of_cell_error の -Wswitch が警告で補うが、-Werror ではなく、MSVC の既定では出ない）。
+  static_assert(sizeof(all) / sizeof(all[0]) == static_cast<std::size_t>(ember::kCellErrorCount),
                 "ember_tool: cell_error_of の表が CellError の列挙と一致しない");
   for (E e : all)
     if (r.has_error(e)) return e;
