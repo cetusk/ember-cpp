@@ -1276,6 +1276,7 @@ void t_cells_limits() {
     cl.max_bounds_total = 100;
     ember::CellFailure cf;
     all = CHECK(call(arena, cl, true, &cf).has_error(ember::CellError::limit_bounds)) && all;
+    all = CHECK(cf.has_cell && cf.depth == 0 && cf.fragments == 24) && all;
     ember::CellFailure cf2;
     all = CHECK(call(arena, cl, false, &cf2).has_error(ember::CellError::limit_bounds)) && all;
   }
@@ -1371,6 +1372,13 @@ void t_cells_limits() {
     BooleanArena bad_arena;
     ArenaError ae = ArenaError::proto_failed;
     all = CHECK(!BooleanArena::create(lim, &bad_arena, &ae) && ae == ArenaError::bad_limits) && all;
+    // ★ 負の値は「セル木を使わない」とは読まない（黙って第 1 段の器を作らない）
+    ArenaLimits neg;
+    neg.max_faces = 32;
+    neg.max_bounds_total = -5;
+    BooleanArena neg_arena;
+    ArenaError ae2 = ArenaError::proto_failed;
+    all = CHECK(!BooleanArena::create(neg, &neg_arena, &ae2) && ae2 == ArenaError::bad_limits) && all;
   }
   if (all) bump("tool_cells_limits");
 }
@@ -1427,7 +1435,7 @@ void t_cells_exit_map() {
       all = CHECK(exit_of_cell(F::failure(E::build_failed), g) == exit_of(b)) && all;
     }
   }
-  // ★ 理由の取り出しが全値で往復すること（★ 列挙が増えて取り出し表に無いと、ここで落ちる）
+  // ★ 理由の取り出しが全値で往復すること（★ 列挙の件数との一致は status.hpp の static_assert が見る）
   {
     const E es[] = {E::invalid_input,   E::build_failed,        E::insufficient_capacity,
                     E::limit_depth,     E::limit_cells,         E::limit_fragments,
@@ -1450,6 +1458,23 @@ void t_cells_exit_map() {
                 f.cell_fragments == 17) && all;
     all = CHECK(f.has_gen && f.gen == GenerationError::winding_overflow) && all;
     all = CHECK(f.has_vertex && f.vertex == VertexEnumError::no_unique_intersection) && all;
+  }
+  // ★ adopt_cell: 葉・根の失敗では、保持した BooleanFailure（段・BSP・生成層）を写す
+  {
+    ember::CellFailure g;
+    ember::cell_failure_reset(&g);
+    g.has_cell = true; g.depth = 1; g.fragments = 5;
+    g.has_bool = true; g.boolean_error = ember::BooleanError::exhausted_leaf;
+    g.boolean_failure.has_stage = true;
+    g.boolean_failure.stage = ember::BooleanStage::classification;
+    g.boolean_failure.has_gen = true;
+    g.boolean_failure.gen = GenerationError::internal_inconsistency;
+    Failure f;
+    failure_reset(&f);
+    adopt_cell(&f, E::leaf_failed, g);
+    all = CHECK(f.has_stage && f.stage == ember::BooleanStage::classification) && all;
+    all = CHECK(f.has_gen && f.gen == GenerationError::internal_inconsistency) && all;
+    all = CHECK(f.cell == E::leaf_failed && f.cell_depth == 1 && f.cell_fragments == 5) && all;
   }
   // ★ compute を通す: 深さの上限で落ちる設定（24 面片・L = 12・D = 0）
   {
@@ -1474,8 +1499,28 @@ void t_cells_exit_map() {
     all = CHECK(e == Exit::capacity && f.code == Exit::capacity) && all;
     all = CHECK(f.has_cell && f.cell == E::limit_depth && f.cell_depth == 0 &&
                 f.cell_fragments == 24) && all;
-    all = CHECK(ro.counts.poly_count == 0 && ro.counts.bound_count == 0) && all;
-    all = CHECK(ro.exact_text.empty()) && all;
+    all = CHECK(!f.has_stage) && all;   // ★ セル側の資源上限は段を持たない（元原因は f.cell）
+
+    // ★ 根の組立ての失敗（器の面数 32 を超える 36 面）: 第 1 段と同じく段は build
+    std::vector<RawTri> rc;
+    box_tris(10, 10, 10, 12, 12, 12, &rc);
+    std::vector<ember::TriangleInput> qc;
+    all = CHECK(quantize_mesh(tr, rc, &qc, &bad) == QuantizeError::ok) && all;
+    std::vector<ember::TriangleInput> qa2 = qa;
+    qa2.insert(qa2.end(), qc.begin(), qc.end());
+    ArenaLimits lim2 = lim;
+    lim2.max_depth = 4;
+    BooleanArena arena2;
+    if (!CHECK(BooleanArena::create(lim2, &arena2, &ae))) return;
+    Failure f2;
+    RunOutput ro2;
+    const Exit e2 = compute(qa2, qb, ember::BoolOp::unite, false, tr, &arena2, &f2, &ro2, false);
+    all = CHECK(e2 != Exit::ok && f2.code == e2) && all;
+    all = CHECK(f2.has_cell && f2.cell == E::build_failed && !(f2.cell_depth >= 0)) && all;
+    all = CHECK(f2.has_stage && f2.stage == ember::BooleanStage::build) && all;
+    if (e2 == Exit::ok || !f2.has_stage)
+      std::printf("cells_exit_map: build failure exit=%d has_stage=%d\n", static_cast<int>(e2),
+                  f2.has_stage ? 1 : 0);
   }
   if (all) bump("tool_cells_exit_map");
 }

@@ -38,6 +38,7 @@ struct ArenaLimits {
   int max_depth = 0;                  // D
   int max_cells = 0;                  // N（総セル数 = 2S + 1）
   int leaf_threshold = 0;             // L（葉の停止閾値。f <= L なら分割しない）
+                                      // ★ 既定 0 は「空のセルだけ葉」＝常に分割を試みる。セル木を使うなら設定する
   int max_leaf_fragments = 0;         // 葉にしてよい面片数の上限（★ 作業域はこれで確保する）
   long long max_fragments_total = 0;  // 累積の面片数
   long long max_bounds_total = 0;     // 累積の境界数
@@ -274,6 +275,11 @@ inline bool BooleanArena::create(const ArenaLimits& lim, BooleanArena* out, Aren
   // ★★ セル木を使うなら、面あたりの境界は分割で増える（b <= 3 + D。設計案 §2.2）。
   //   葉の作業域は「葉の面片数の上限 max_leaf_fragments」と「b = 3 + D」で決まる
   //   （★ 葉閾値 L ではない。L は分割するかどうかの判断にだけ使う）。
+  // ★ セル木の上限に【負の値】があれば、使う・使わないに依らず拒否する
+  //   （黙って「使わない」と読んで第 1 段の器を作らない。whole_execute の入口と同じく契約違反）
+  if (lim.max_depth < 0 || lim.max_cells < 0 || lim.leaf_threshold < 0 ||
+      lim.max_leaf_fragments < 0 || lim.max_fragments_total < 0 || lim.max_bounds_total < 0)
+    return fail(ArenaError::bad_limits);
   const bool with_cells = cells_enabled(lim);
   int f_for_sizes = lim.max_faces;
   int b_for_sizes = lim.max_bounds_per_face;

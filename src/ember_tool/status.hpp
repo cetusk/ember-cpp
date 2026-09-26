@@ -7,6 +7,7 @@
 // ★ 「結果が空」は成功である（Exit::ok）。空と失敗を同じ扱いにしない。
 // ★ BooleanError の 6 値すべてに行き先がある（5・6・7・8・9・10）。
 
+#include <cstddef>
 #include <cstdint>
 
 #include "ember_tool/core_types.hpp"
@@ -115,38 +116,54 @@ inline Exit exit_of_result(const Fallible<T, ember::BooleanError>& r) {
 //     - 生成層のエラー（GenerationError）  → classification（8）＝ 第 1 段で classify_leaf の
 //       エラーを classification_failed にしているのと同じ意味（元の原因は Failure::gen に残す）
 //     - それ以外の完了値（propagated でも exhausted でもない）→ internal_contract（10）
+
+// ★ Fallible<.., CellError> から理由を取り出す（★ Fallible は照合でしか理由を返さない）
+template <class T>
+inline ember::CellError cell_error_of(const Fallible<T, ember::CellError>& r) {
+  using E = ember::CellError;
+  const E all[] = {E::invalid_input,   E::build_failed,        E::insufficient_capacity,
+                   E::limit_depth,     E::limit_cells,         E::limit_fragments,
+                   E::limit_bounds,    E::limit_planes,        E::split_failed,
+                   E::reference_exhausted, E::reference_failed, E::leaf_failed,
+                   E::vertex_failed};
+  // ★ 表の件数が列挙の件数と一致することをコンパイル時に見る（vertex_failed が末尾の値）。
+  //   ★ 末尾以外へ足して表に入れ忘れると、ここでは気づけない（exit_of_cell_error の -Wswitch が補う）。
+  static_assert(sizeof(all) / sizeof(all[0]) == static_cast<std::size_t>(E::vertex_failed) + 1,
+                "ember_tool: cell_error_of の表が CellError の列挙と一致しない");
+  for (E e : all)
+    if (r.has_error(e)) return e;
+  return E::invalid_input;
+}
+
+// ★ CellError → 終了値（★ switch で網羅する。既定節を置かず、列挙が増えたら -Wswitch で気づく形）。
+//   ★ 葉・根の失敗と参照更新は、保持した原因（CellFailure）を見て決める。
+inline Exit exit_of_cell_error(ember::CellError e, const ember::CellFailure& cf) {
+  using E = ember::CellError;
+  switch (e) {
+    case E::leaf_failed:
+    case E::build_failed:
+      // ★ 葉の失敗と根の組立ての失敗は、どちらも保持した BooleanError の意味をそのまま使う
+      if (cf.has_bool) return exit_of(cf.boolean_error);
+      return (e == E::leaf_failed) ? Exit::classification : Exit::internal_contract;
+    case E::invalid_input: return Exit::internal_contract;
+    case E::insufficient_capacity: return Exit::capacity;
+    case E::limit_depth: return Exit::capacity;
+    case E::limit_cells: return Exit::capacity;
+    case E::limit_fragments: return Exit::capacity;
+    case E::limit_bounds: return Exit::capacity;
+    case E::limit_planes: return Exit::capacity;
+    case E::split_failed: return Exit::arrangement;
+    case E::vertex_failed: return Exit::arrangement;
+    case E::reference_exhausted: return Exit::budget;
+    case E::reference_failed: return cf.has_gen ? Exit::classification : Exit::internal_contract;
+  }
+  return Exit::internal_contract;   // ★ 到達しない（列挙を網羅している）
+}
+
 template <class T>
 inline Exit exit_of_cell(const Fallible<T, ember::CellError>& r, const ember::CellFailure& cf) {
   if (r.ok()) return Exit::ok;
-  // ★ 葉の失敗と根の組立ての失敗は、どちらも保持した BooleanError の意味をそのまま使う。
-  if ((r.has_error(ember::CellError::leaf_failed) ||
-       r.has_error(ember::CellError::build_failed)) &&
-      cf.has_bool) {
-    switch (cf.boolean_error) {
-      case ember::BooleanError::invalid_input: return Exit::internal_contract;
-      case ember::BooleanError::insufficient_capacity: return Exit::capacity;
-      case ember::BooleanError::arrangement_failed: return Exit::arrangement;
-      case ember::BooleanError::classification_failed: return Exit::classification;
-      case ember::BooleanError::exhausted_leaf: return Exit::budget;
-      case ember::BooleanError::scan_mismatch: return Exit::scan_mismatch;
-    }
-    return Exit::internal_contract;
-  }
-  if (r.has_error(ember::CellError::invalid_input)) return Exit::internal_contract;
-  if (r.has_error(ember::CellError::build_failed)) return Exit::internal_contract;
-  if (r.has_error(ember::CellError::insufficient_capacity)) return Exit::capacity;
-  if (r.has_error(ember::CellError::limit_depth)) return Exit::capacity;
-  if (r.has_error(ember::CellError::limit_cells)) return Exit::capacity;
-  if (r.has_error(ember::CellError::limit_fragments)) return Exit::capacity;
-  if (r.has_error(ember::CellError::limit_bounds)) return Exit::capacity;
-  if (r.has_error(ember::CellError::limit_planes)) return Exit::capacity;
-  if (r.has_error(ember::CellError::split_failed)) return Exit::arrangement;
-  if (r.has_error(ember::CellError::vertex_failed)) return Exit::arrangement;
-  if (r.has_error(ember::CellError::reference_exhausted)) return Exit::budget;
-  if (r.has_error(ember::CellError::reference_failed))
-    return cf.has_gen ? Exit::classification : Exit::internal_contract;
-  if (r.has_error(ember::CellError::leaf_failed)) return Exit::classification;
-  return Exit::internal_contract;   // ★ ここに来たら列挙が増えている
+  return exit_of_cell_error(cell_error_of(r), cf);
 }
 
 // ★ CellFailure の中身を Failure へ写す（★ セル側の元原因を落とさない）。
@@ -170,20 +187,6 @@ inline void adopt_cell(Failure* f, ember::CellError e, const ember::CellFailure&
     f->has_gen = true;      // ★ 参照更新の生成層エラー
     f->gen = cf.gen;
   }
-}
-
-// ★ Fallible<.., CellError> から理由を取り出す（★ Fallible は照合でしか理由を返さない）
-template <class T>
-inline ember::CellError cell_error_of(const Fallible<T, ember::CellError>& r) {
-  using E = ember::CellError;
-  const E all[] = {E::invalid_input,   E::build_failed,        E::insufficient_capacity,
-                   E::limit_depth,     E::limit_cells,         E::limit_fragments,
-                   E::limit_bounds,    E::limit_planes,        E::split_failed,
-                   E::reference_exhausted, E::reference_failed, E::leaf_failed,
-                   E::vertex_failed};
-  for (E e : all)
-    if (r.has_error(e)) return e;
-  return E::invalid_input;
 }
 
 // BooleanFailure の中身を Failure へ写す（★ 段と元の原因を落とさない）

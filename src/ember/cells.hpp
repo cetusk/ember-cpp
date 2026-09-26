@@ -102,7 +102,7 @@ struct CellWork {
   int* bindex;
   CutPlaneRef* bref;
   int bound_capacity;
-  // 葉へ渡す前置和（★ 絶対位置を入れる。要素数は L + 1 以上）
+  // 葉へ渡す前置和（★ 絶対位置を入れる。要素数は max_leaf_fragments + 1 以上）
   int* leaf_begin;
   int leaf_begin_capacity;
   // 明示スタック（★ D + 2 以上）
@@ -530,7 +530,11 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
   out->bound_count = 0;
   // ★★ 葉を呼ぶとき work の 3 項目を差し替えるので、**入口で退避して必ず戻す**。
   //   ★ 戻さないと、次にこの work で boolean_build を呼んだとき
-  //     `face_bound_begin` が葉用の短い配列（L+1）のままになり、F+1 要素を書いて壊す。
+  //     `face_bound_begin` が葉用の短い配列（max_leaf_fragments + 1）のままになり、F+1 要素を書いて壊す。
+  // ★ 「どのセルで落ちたか」を失敗の詳細へ書く（★ セルに入った後の失敗は【すべて】これを通す）
+  const auto at_cell = [fail](int depth, int frags) {
+    if (fail != nullptr) { fail->has_cell = true; fail->depth = depth; fail->fragments = frags; }
+  };
   int* const saved_fbb = work->face_bound_begin;
   CutPlaneRef* const saved_fer = work->face_edge_ref;
   const int saved_bcap = work->bound_capacity;
@@ -543,11 +547,28 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
     if (fail != nullptr) {
       fail->has_bool = true;
       fail->boolean_error = detail_a6::error_of_bool(built);
+      // ★ 第 1 段（boolean_execute の組立て失敗）と同じく、段は build とする
+      fail->boolean_failure.has_stage = true;
+      fail->boolean_failure.stage = BooleanStage::build;
     }
     return F::failure(CellError::build_failed);
   }
   const int total = built.value();
   if (total == 0) return F::success(0);   // ★ 空入力は「成功の空出力」
+
+  // ★★ 根も【生成の前に】累積上限と照合する（§2.4 の手順 1。★ 分割時だけでは足りない）。
+  //   ★ 器の検査（平面プール・予約域・面片・境界・枠）より【先】に見る
+  //     （上限の判定が器の大きさや診断の有無に左右されないように）。
+  long long root_bounds = 0;
+  for (int i = 0; i < total; ++i) root_bounds += work->soup_faces[i].bounds.count;
+  if (static_cast<long long>(total) > limits.max_fragments_total) {
+    at_cell(0, total);
+    return F::failure(CellError::limit_fragments);
+  }
+  if (root_bounds > limits.max_bounds_total) {
+    at_cell(0, total);
+    return F::failure(CellError::limit_bounds);
+  }
 
   // --- 平面プールの配置（§1.4b）---
   const int R0 = pools->support_count;          // ★ 2F + 6
@@ -559,8 +580,10 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
   // ★ 予約域は【全域】を原型で埋める（§1.4b の Q1）。★ store_push は used しか進めない。
   const SupportPlane proto = pools->supports[0];
   for (long long i = 0; i < slots; ++i)
-    if (detail_a5g::store_push(&work->ws, proto) < 0)
+    if (detail_a5g::store_push(&work->ws, proto) < 0) {
+      at_cell(0, total);
       return F::failure(CellError::insufficient_capacity);
+    }
   const int P0 = R0 + static_cast<int>(slots);
   work->ws.store.prefix_count = P0;
   pools->support_count = P0;
@@ -569,20 +592,8 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
   cw->permanent_base = P0;
 
   // --- 根の面片（元三角形そのもの。境界は自分の 3 辺）---
-  // ★★ 根も【生成の前に】累積上限と照合する（§2.4 の手順 1。★ 分割時だけでは足りない）。
-  //   ★ 物理容量より先に見る（★ 上限の判定が器の大きさや診断の有無に左右されないように）。
-  long long root_bounds = 0;
-  for (int i = 0; i < total; ++i) root_bounds += work->soup_faces[i].bounds.count;
-  if (static_cast<long long>(total) > limits.max_fragments_total) {
-    if (fail != nullptr) { fail->has_cell = true; fail->depth = 0; fail->fragments = total; }
-    return F::failure(CellError::limit_fragments);
-  }
-  if (root_bounds > limits.max_bounds_total) {
-    if (fail != nullptr) { fail->has_cell = true; fail->depth = 0; fail->fragments = total; }
-    return F::failure(CellError::limit_bounds);
-  }
-  if (total > cw->frag_capacity) return F::failure(CellError::insufficient_capacity);
-  if (root_bounds > cw->bound_capacity) return F::failure(CellError::insufficient_capacity);
+  if (total > cw->frag_capacity) { at_cell(0, total); return F::failure(CellError::insufficient_capacity); }
+  if (root_bounds > cw->bound_capacity) { at_cell(0, total); return F::failure(CellError::insufficient_capacity); }
   int frag_used = 0;
   int bound_used = 0;
   for (int i = 0; i < total; ++i) {
@@ -609,8 +620,10 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
   }
 
   // --- [2] セル木（明示スタック）---
-  if (cw->frame_capacity < limits.max_depth + 2)
+  if (cw->frame_capacity < limits.max_depth + 2) {
+    at_cell(0, total);
     return F::failure(CellError::insufficient_capacity);
+  }
   int sp = 0;
   {
     CellFrame& r = cw->frames[sp++];
@@ -654,10 +667,8 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
                                           &verr, &tried);
       if (cdiag != nullptr) cdiag->candidates_tried += tried;
       if (pick == SplitPick::failed) {
-        if (fail != nullptr) {
-          fail->has_cell = true; fail->depth = frame.depth; fail->fragments = fcount;
-          fail->has_vertex = true; fail->vertex = verr;
-        }
+        at_cell(frame.depth, fcount);
+        if (fail != nullptr) { fail->has_vertex = true; fail->vertex = verr; }
         return F::failure(CellError::vertex_failed);
       }
       if (pick == SplitPick::no_position) make_leaf = true;   // ★ 停止条件 2
@@ -666,11 +677,16 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
     if (!make_leaf) {
       // --- 手順 1: 一時の Q を積んで、必要数を安全に集計する（容量 0 プローブ）---
       const int mark = detail_a5g::store_mark(work->ws);
-      if (mark != work->ws.store.prefix_count)
-        return F::failure(CellError::invalid_input);   // ★ 一時枠が残っている
+      if (mark != work->ws.store.prefix_count) {   // ★ 一時枠が残っている
+        at_cell(frame.depth, fcount);
+        return F::failure(CellError::invalid_input);
+      }
       const int qtmp = detail_a5g::push_axis_plane(&work->ws, choice.axis, choice.q, 1);
-      if (qtmp < 0) { detail_a5g::store_rewind(&work->ws, mark);
-                      return F::failure(CellError::limit_planes); }
+      if (qtmp < 0) {
+        detail_a5g::store_rewind(&work->ws, mark);
+        at_cell(frame.depth, fcount);
+        return F::failure(CellError::limit_planes);
+      }
       SplitWork sw;
       sw.vertices = cw->split_vertices;
       sw.signs = cw->split_signs;
@@ -694,9 +710,7 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
       }
       detail_a5g::store_rewind(&work->ws, mark);   // ★ 手順 2: 採否によらず戻す
       if (!probe_ok) {
-        if (fail != nullptr) {
-          fail->has_cell = true; fail->depth = frame.depth; fail->fragments = fcount;
-        }
+        at_cell(frame.depth, fcount);
         return F::failure(CellError::split_failed);
       }
       // --- 手順 3: 縮まらないなら葉（停止条件 3）---
@@ -730,14 +744,12 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
     if (make_leaf) {
       // --- 手順 3: 葉にすると決めた後だけ葉上限（資源上限）を見る ---
       if (fcount > limits.max_leaf_fragments) {
-        if (fail != nullptr) {
-          fail->has_cell = true; fail->depth = frame.depth; fail->fragments = fcount;
-        }
+        at_cell(frame.depth, fcount);
         return F::failure(CellError::limit_fragments);
       }
       if (fcount + 1 > cw->leaf_begin_capacity)
-        return F::failure(CellError::insufficient_capacity);
-      if (fcount > work->face_capacity) return F::failure(CellError::insufficient_capacity);
+        { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
+      if (fcount > work->face_capacity) { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
       // ★ 葉へ渡す前置和（絶対位置）を作る
       int at = 0;
       for (int i = 0; i < fcount; ++i) {
@@ -773,8 +785,8 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
       work->face_edge_ref = saved_fer;
       work->bound_capacity = saved_bcap;
       if (!r.ok()) {
+        at_cell(frame.depth, fcount);
         if (fail != nullptr) {
-          fail->has_cell = true; fail->depth = frame.depth; fail->fragments = fcount;
           fail->has_bool = true;
           fail->boolean_error = detail_a6::error_of_bool(r);
           fail->boolean_failure = bf;
@@ -788,48 +800,40 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
     // --- 手順 4: 分割を採用する前に、資源を演算の【前】に検査する ---
     // ★ ここで落ちたら【葉へ戻らず】全体未公開（§2.4 の手順 4）。
     if (frame.depth + 1 > limits.max_depth) {
-      if (fail != nullptr) {
-        fail->has_cell = true; fail->depth = frame.depth; fail->fragments = fcount;
-      }
+      at_cell(frame.depth, fcount);
       return F::failure(CellError::limit_depth);
     }
     if (cells_made + 2 > limits.max_cells) {
-      if (fail != nullptr) {
-        fail->has_cell = true; fail->depth = frame.depth; fail->fragments = fcount;
-      }
+      at_cell(frame.depth, fcount);
       return F::failure(CellError::limit_cells);
     }
-    if (sp + 2 > cw->frame_capacity) return F::failure(CellError::insufficient_capacity);
+    if (sp + 2 > cw->frame_capacity) { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
     const long long new_frags = static_cast<long long>(f_neg) + f_pos;
     const long long new_bounds = static_cast<long long>(need_neg_total) + need_pos_total;
     if (frags_total + new_frags > limits.max_fragments_total) {
-      if (fail != nullptr) {
-        fail->has_cell = true; fail->depth = frame.depth; fail->fragments = fcount;
-      }
+      at_cell(frame.depth, fcount);
       return F::failure(CellError::limit_fragments);
     }
     if (bounds_total + new_bounds > limits.max_bounds_total) {
-      if (fail != nullptr) {
-        fail->has_cell = true; fail->depth = frame.depth; fail->fragments = fcount;
-      }
+      at_cell(frame.depth, fcount);
       return F::failure(CellError::limit_bounds);
     }
     if (frag_used + new_frags > cw->frag_capacity)
-      return F::failure(CellError::insufficient_capacity);
+      { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
     if (bound_used + new_bounds > cw->bound_capacity)
-      return F::failure(CellError::insufficient_capacity);
+      { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
     if (pools->support_count + 2 > pools->support_capacity)
-      return F::failure(CellError::limit_planes);
+      { at_cell(frame.depth, fcount); return F::failure(CellError::limit_planes); }
     if (cw->permanent_base >= 0 && cw->permanent_slots > 0 &&
         pools->support_count + 2 > cw->permanent_base + cw->permanent_slots)
-      return F::failure(CellError::limit_planes);
+      { at_cell(frame.depth, fcount); return F::failure(CellError::limit_planes); }
 
     // --- 手順 5: 永久域へ Q / −Q を追記し、確定した索引で本生成する ---
     if (work->ws.store.used != work->ws.store.prefix_count)
-      return F::failure(CellError::invalid_input);
+      { at_cell(frame.depth, fcount); return F::failure(CellError::invalid_input); }
     const int qneg = detail_a5g::push_axis_plane(&work->ws, choice.axis, choice.q, 1);
     const int qpos = detail_a5g::push_axis_plane(&work->ws, choice.axis, choice.q, -1);
-    if (qneg < 0 || qpos < 0) return F::failure(CellError::limit_planes);
+    if (qneg < 0 || qpos < 0) { at_cell(frame.depth, fcount); return F::failure(CellError::limit_planes); }
     work->ws.store.prefix_count = work->ws.store.used;
     pools->support_count = work->ws.store.used;
 
@@ -854,9 +858,7 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
           split_polygon(pools->supports[frag[i].support_index], frag[i].bounds,
                         pools->supports[qneg], qneg, qpos, sw, on, opv, &info);
       if (!r.ok() || !info.valid) {
-        if (fail != nullptr) {
-          fail->has_cell = true; fail->depth = frame.depth; fail->fragments = fcount;
-        }
+        at_cell(frame.depth, fcount);
         return F::failure(CellError::split_failed);
       }
       // ★ 反転参照を作る: 切断境界は (Q, −Q) の対、他は親の参照を写す
@@ -880,7 +882,7 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
                 break;
               }
           }
-          if (ref.index_neg < 0) return F::failure(CellError::split_failed);
+          if (ref.index_neg < 0) { at_cell(frame.depth, fcount); return F::failure(CellError::split_failed); }
           cw->bref[base + j] = ref;
         }
       }
@@ -904,7 +906,7 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
       }
     }
     // ★ M6: プローブと本生成の数が合わないなら【黙って進まない】
-    if (nf != f_neg || pf != f_pos) return F::failure(CellError::split_failed);
+    if (nf != f_neg || pf != f_pos) { at_cell(frame.depth, fcount); return F::failure(CellError::split_failed); }
     frag_used += static_cast<int>(new_frags);
     bound_used += static_cast<int>(new_bounds);
     frags_total += new_frags;
@@ -949,7 +951,8 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
       for (int side = 0; side < 2; ++side) {
         const long long slot_index =
             3LL * (2LL * child[side].depth + child[side].sibling);
-        if (slot_index + 3 > cw->reserve_slots) return F::failure(CellError::limit_depth);
+        // ★ 到達しない（手順 4 の深さ検査で depth + 1 <= D が保証される）。来たら契約違反。
+        if (slot_index + 3 > cw->reserve_slots) { at_cell(frame.depth, fcount); return F::failure(CellError::invalid_input); }
         const int slot = cw->reserve_base + static_cast<int>(slot_index);
         // ★★ 返却の定義 3 枚は【ローカルの 3 枚】で受ける（仕様担当の裁定 §4）。
         //   ★ 予約域は前置 [0, prefix_count) の中にあるので、A5 の呼出し中に書くと
@@ -980,12 +983,10 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
         }
 #endif
         if (!r.ok() || r.value() != Completion::propagated) {
-          if (fail != nullptr) {
-            fail->has_cell = true; fail->depth = frame.depth; fail->fragments = fcount;
-            if (!r.ok()) {
-              fail->has_gen = true;
-              fail->gen = detail_a6::gen_error_of_completion(r);
-            }
+          at_cell(frame.depth, fcount);
+          if (fail != nullptr && !r.ok()) {
+            fail->has_gen = true;
+            fail->gen = detail_a6::gen_error_of_completion(r);
           }
           // ★★ 枯渇（Completion::exhausted）と生成層の異常を【分ける】（仕様担当の裁定 §6）
           if (r.ok() && r.value() == Completion::exhausted)
@@ -994,7 +995,7 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
         }
         // ★ 呼出しの外で予約域へ写す。★ 一時枠が残っていれば写さない（契約違反）。
         if (work->ws.store.used != work->ws.store.prefix_count)
-          return F::failure(CellError::invalid_input);
+          { at_cell(frame.depth, fcount); return F::failure(CellError::invalid_input); }
         for (int k = 0; k < 3; ++k) pools->supports[slot + k] = defs_tmp[k];
         child[side].reference.slot = res.point;
         for (int k = 0; k < 3; ++k) child[side].reference.def[k] = slot + k;
