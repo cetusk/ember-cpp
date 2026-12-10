@@ -99,6 +99,8 @@ struct CellWork {
   // 面片アリーナ（★ 追記だけ。累積生成量で確保する）
   SoupFace* frag;
   int frag_capacity;
+  // 任意: 面片ごとの保守的純整数 AABB（frag_capacity 要素。nullptr で旧経路にフォールバック）
+  FaceAabb* frag_aabb = nullptr;
   // 面片の境界（kind / index / 反転参照）。★ 3 本は同じ添字で並ぶ
   BoundKind* bkind;
   int* bindex;
@@ -121,6 +123,8 @@ struct CellWork {
   int reserve_slots;            // 6(D+1)
   int permanent_base;           // P0
   int permanent_slots;          // 2 * S_max
+  // 任意: 予約域スロット群（reserve_slots / 3 要素）の書込印（並列部分木マージ用。nullptr で未使用）
+  unsigned char* reserve_dirty = nullptr;
 };
 
 namespace detail_cells {
@@ -307,13 +311,28 @@ inline void candidate_insert(Candidate* c, int* n, int cap, const Candidate& x) 
 
 // ★ セルの面片から群ごとの近似 AABB・重心・分散を作る（§2.3b の段 1〜3）。
 //   ★ 頂点列挙の失敗は【候補棄却と混ぜない】。原因を持ち帰って全体未公開にする。
+//   ★ Track I-1: frag_aabb が与えられ bounded なら純整数 AABB の両端点を直接集計し
+//      順位づけ目的だけの 225-bit 頂点列挙を省略する（採否は厳密判定を維持）。
 inline bool collect_subsoups(const SoupFace* frag, int count, const PlaneArrays& pl,
-                             VertexSlot* work, int work_cap, SubSoup* g, int gn,
-                             VertexEnumError* out_err) {
+                             const FaceAabb* frag_aabb, VertexSlot* work, int work_cap, SubSoup* g,
+                             int gn, VertexEnumError* out_err) {
   for (int i = 0; i < gn; ++i) subsoup_reset(&g[i]);
   for (int i = 0; i < count; ++i) {
     const SoupFace& f = frag[i];
     const int k = group_of(f.dw);
+    if (frag_aabb != nullptr && frag_aabb[i].bounded) {
+      if (k >= 0 && k < gn) {
+        const double plo[3] = {static_cast<double>(frag_aabb[i].lo[0]),
+                               static_cast<double>(frag_aabb[i].lo[1]),
+                               static_cast<double>(frag_aabb[i].lo[2])};
+        const double phi[3] = {static_cast<double>(frag_aabb[i].hi[0]),
+                               static_cast<double>(frag_aabb[i].hi[1]),
+                               static_cast<double>(frag_aabb[i].hi[2])};
+        subsoup_add(&g[k], plo);
+        subsoup_add(&g[k], phi);
+      }
+      continue;
+    }
     Fallible<int, VertexEnumError> r =
         enumerate_vertices(pl.supports[f.support_index], f.bounds, work, work_cap);
     if (!r.ok()) {
@@ -329,9 +348,12 @@ inline bool collect_subsoups(const SoupFace* frag, int count, const PlaneArrays&
   return true;
 }
 
-// ★ 群 t の面片が、平面 Q のどちら側の子へ出るかを集める（§2.3b の S1b）。
+// ★ 群 t の面片が、軸平行平面 x[axis] == q_val（正規化平面 Q）のどちら側の子へ出るかを集める（§2.3b の S1b）。
 //   ★ split_polygon の規則（split.hpp:109-113）と同じ: 負子は has_neg || !has_pos、正子は has_pos。
-inline bool group_sides(const SoupFace* frag, int count, const PlaneArrays& pl, int t,
+//   ★ Track I-1: 保守的純整数 AABB により hi[axis] <= q_val は常に負子のみ、
+//      lo[axis] > q_val は常に正子のみ（厳密同値）。跨ぐ面片のみ頂点列挙する。
+inline bool group_sides(const SoupFace* frag, int count, const PlaneArrays& pl,
+                        const FaceAabb* frag_aabb, int t, int axis, std::int64_t q_val,
                         const SupportPlane& q, VertexSlot* work, int work_cap, bool* to_neg,
                         bool* to_pos, VertexEnumError* out_err) {
   *to_neg = false;
@@ -339,6 +361,18 @@ inline bool group_sides(const SoupFace* frag, int count, const PlaneArrays& pl, 
   for (int i = 0; i < count; ++i) {
     const SoupFace& f = frag[i];
     if (group_of(f.dw) != t) continue;
+    if (frag_aabb != nullptr && frag_aabb[i].bounded) {
+      if (frag_aabb[i].hi[axis] <= q_val) {
+        *to_neg = true;
+        if (*to_neg && *to_pos) return true;
+        continue;
+      }
+      if (frag_aabb[i].lo[axis] > q_val) {
+        *to_pos = true;
+        if (*to_neg && *to_pos) return true;
+        continue;
+      }
+    }
     Fallible<int, VertexEnumError> r =
         enumerate_vertices(pl.supports[f.support_index], f.bounds, work, work_cap);
     if (!r.ok()) {
@@ -353,6 +387,7 @@ inline bool group_sides(const SoupFace* frag, int count, const PlaneArrays& pl, 
     }
     if (has_neg || !has_pos) *to_neg = true;
     if (has_pos) *to_pos = true;
+    if (*to_neg && *to_pos) return true;
   }
   return true;
 }
@@ -383,9 +418,9 @@ inline bool to_position(double x, bool ceil_side, std::int64_t* out) {
 }  // namespace detail_cells
 
 // ★ このセルの分割を選ぶ。★ `ws` の一時枠は必ず元へ戻す。
-inline SplitPick select_split(const SoupFace* frag, int count, const PlaneArrays& pl,
-                              const Box& box, Workspace* ws, CellWork* cw, SplitChoice* out,
-                              VertexEnumError* out_err, long long* tried) {
+inline SplitPick select_split(const SoupFace* frag, const FaceAabb* frag_aabb, int count,
+                              const PlaneArrays& pl, const Box& box, Workspace* ws, CellWork* cw,
+                              SplitChoice* out, VertexEnumError* out_err, long long* tried) {
   namespace d = detail_cells;
   bool any_axis = false;
   for (int a = 0; a < 3; ++a)
@@ -394,7 +429,8 @@ inline SplitPick select_split(const SoupFace* frag, int count, const PlaneArrays
 
   // --- 段 1〜3: 群ごとの近似 AABB・重心（★ 順位づけだけ）---
   d::SubSoup g[2];
-  if (!d::collect_subsoups(frag, count, pl, cw->sel_vertices, cw->sel_capacity, g, 2, out_err))
+  if (!d::collect_subsoups(frag, count, pl, frag_aabb, cw->sel_vertices, cw->sel_capacity, g, 2,
+                           out_err))
     return SplitPick::failed;
 
   // --- 段 4: 候補（★ 上界は 3K(K-1) = 6。floor/ceil で 12。安全側に 24 枠）---
@@ -430,9 +466,9 @@ inline SplitPick select_split(const SoupFace* frag, int count, const PlaneArrays
       const int qi = detail_a5g::push_axis_plane(ws, cand[i].axis, q, 1);
       if (qi < 0) { detail_a5g::store_rewind(ws, mark); continue; }  // ★ 容量不足は候補棄却
       bool to_neg = false, to_pos = false;
-      const bool ok = d::group_sides(frag, count, pl, cand[i].t, ws->store.planes[qi],
-                                     cw->sel_vertices, cw->sel_capacity, &to_neg, &to_pos,
-                                     out_err);
+      const bool ok = d::group_sides(frag, count, pl, frag_aabb, cand[i].t, cand[i].axis, q,
+                                     ws->store.planes[qi], cw->sel_vertices, cw->sel_capacity,
+                                     &to_neg, &to_pos, out_err);
       detail_a5g::store_rewind(ws, mark);   // ★ 採否によらず戻す（§2.4 の手順 2）
       if (!ok) return SplitPick::failed;
       if (!to_neg || !to_pos) {
@@ -518,6 +554,8 @@ struct CellLeafJob {
   int frag_count;
   int depth;
   int sibling;
+  int frontier_support_end;  // 収集時点の pools->support_count（DFS 順平面マージ用）
+  bool is_frontier;  // true = フロンティア中間ノード（並列部分木分割の根）、false = 確定葉
 
   explicit CellLeafJob(const SupportPlane& proto)
       : box(),
@@ -527,7 +565,9 @@ struct CellLeafJob {
         frag_begin(0),
         frag_count(0),
         depth(0),
-        sibling(0) {}
+        sibling(0),
+        frontier_support_end(0),
+        is_frontier(false) {}
 };
 
 struct CellTreePlan {
@@ -538,6 +578,8 @@ struct CellTreePlan {
   int leaf_count;
   int reserve_base;
   int permanent_base;
+  int frag_used;
+  int bound_used;
 };
 
 inline void cell_tree_plan_reset(CellTreePlan* p) {
@@ -549,6 +591,8 @@ inline void cell_tree_plan_reset(CellTreePlan* p) {
   p->leaf_count = 0;
   p->reserve_base = 0;
   p->permanent_base = 0;
+  p->frag_used = 0;
+  p->bound_used = 0;
 }
 
 // ---- ⑥ 全体演算（セル木を回して 1 本の出力へ集約する）---------------------------
@@ -582,12 +626,547 @@ inline bool cell_early_discard(BoolOp op, bool has_a, bool has_b,
   return false;
 }
 
+// 共通 DFS セル分割ループ（全体木・フロンティア木・並列部分木のすべてが同一ロジックを共有する）
+inline Fallible<int, CellError> run_cell_loop(
+    int faces_a, int total, BoolOp op, BooleanPass pass, bool collect_only, bool enable_early_out,
+    int stop_depth, const InputAssumptions& assumptions, const CellLimits& limits,
+    const CandidateBudget& budget, const SupportPlane& proto, PlanePools* pools, BooleanWork* work,
+    CellWork* cw, int* saved_fbb, CutPlaneRef* saved_fer, int saved_bcap, int* frag_used_io,
+    int* bound_used_io, long long* cells_made_io, long long* frags_total_io,
+    long long* bounds_total_io, OutputSoup* out, CellLeafJob* leaves, int leaf_capacity,
+    int* leaf_count_io, BooleanDiagnostics* bdiag, CellDiagnostics* cdiag, CellFailure* fail) {
+  using F = Fallible<int, CellError>;
+  const auto at_cell = [fail](int depth, int frags) {
+    if (fail != nullptr) { fail->has_cell = true; fail->depth = depth; fail->fragments = frags; }
+  };
+  int sp = 1;
+  int frag_used = *frag_used_io;
+  int bound_used = *bound_used_io;
+  long long cells_made = *cells_made_io;
+  long long frags_total = *frags_total_io;
+  long long bounds_total = *bounds_total_io;
+  int leaf_count = *leaf_count_io;
+  const int kIntMax = std::numeric_limits<int>::max();
+
+  while (sp > 0) {
+    const CellFrame frame = cw->frames[--sp];   // ★ 値で持つ（子を作る間、親は生きている）
+    // フロンティア停止（並列部分木分割用）: stop_depth に達したセルはそのまま未展開ノードとして記録
+    if (collect_only && stop_depth >= 0 && frame.depth >= stop_depth) {
+      if (leaf_count >= leaf_capacity) {
+        at_cell(frame.depth, frame.frag_count);
+        return F::failure(CellError::insufficient_capacity);
+      }
+      CellLeafJob& job = leaves[leaf_count];
+      job.box = frame.box;
+      job.reference = frame.reference;
+      for (int k = 0; k < 3; ++k) {
+        const int idx = frame.reference.def[k];
+        if (idx < 0 || idx >= pools->support_count) {
+          at_cell(frame.depth, frame.frag_count);
+          return F::failure(CellError::invalid_input);
+        }
+        job.ref_defs[k] = pools->supports[idx];
+      }
+      for (int k = 0; k < kBoolDim; ++k) job.w_ref[k] = frame.w_ref[k];
+      job.frag_begin = frame.frag_begin;
+      job.frag_count = frame.frag_count;
+      job.depth = frame.depth;
+      job.sibling = frame.sibling;
+      job.frontier_support_end = pools->support_count;
+      job.is_frontier = true;
+      ++leaf_count;
+      continue;
+    }
+    if (cdiag != nullptr) {
+      cdiag->cells += 1;
+      if (frame.depth > cdiag->depth_seen) cdiag->depth_seen = frame.depth;
+    }
+    const SoupFace* frag = &cw->frag[frame.frag_begin];
+    const FaceAabb* fa =
+        (cw->frag_aabb != nullptr) ? &cw->frag_aabb[frame.frag_begin] : nullptr;
+    const int fcount = frame.frag_count;
+    PlaneArrays pl;
+    pl.edges = pools->edges;
+    pl.supports = pools->supports;
+
+    // --- EMBER §4.5.2 Subdivision Early-Out（常に厳密・追加仮定ゼロ）---
+    if (enable_early_out) {
+      bool has_a = false;
+      bool has_b = false;
+      for (int i = 0; i < fcount; ++i) {
+        if (frag[i].id < faces_a) has_a = true;
+        else has_b = true;
+        if (has_a && has_b) break;
+      }
+      if (cell_early_discard(op, has_a, has_b, frame.w_ref)) {
+        if (cdiag != nullptr) cdiag->early_discarded += 1;
+        continue;
+      }
+    }
+
+    // --- 葉にするか分割するか（§2.4 の順序）---
+    bool make_leaf = (fcount <= limits.leaf_threshold);   // ★ 停止条件 1（葉閾値 L）
+    SplitChoice choice;
+    choice.axis = -1; choice.q = 0; choice.separating = false;
+    int need_neg_total = 0, need_pos_total = 0, f_neg = 0, f_pos = 0;
+    if (!make_leaf) {
+      VertexEnumError verr = VertexEnumError::too_few_bounds;
+      long long tried = 0;
+      const SplitPick pick = select_split(frag, fa, fcount, pl, frame.box, &work->ws, cw, &choice,
+                                          &verr, &tried);
+      if (cdiag != nullptr) cdiag->candidates_tried += tried;
+      if (pick == SplitPick::failed) {
+        at_cell(frame.depth, fcount);
+        if (fail != nullptr) { fail->has_vertex = true; fail->vertex = verr; }
+        return F::failure(CellError::vertex_failed);
+      }
+      if (pick == SplitPick::no_position) make_leaf = true;
+    }
+
+    if (!make_leaf) {
+      const int mark = detail_a5g::store_mark(work->ws);
+      if (mark != work->ws.store.prefix_count) {
+        at_cell(frame.depth, fcount);
+        return F::failure(CellError::invalid_input);
+      }
+      const int qtmp = detail_a5g::push_axis_plane(&work->ws, choice.axis, choice.q, 1);
+      if (qtmp < 0) {
+        detail_a5g::store_rewind(&work->ws, mark);
+        at_cell(frame.depth, fcount);
+        return F::failure(CellError::limit_planes);
+      }
+      SplitWork sw;
+      sw.vertices = cw->split_vertices;
+      sw.signs = cw->split_signs;
+      sw.capacity = cw->split_capacity;
+      BoundOut zero;
+      zero.kind = nullptr; zero.index = nullptr; zero.capacity = 0;
+      bool probe_ok = true;
+      for (int i = 0; i < fcount && probe_ok; ++i) {
+        if (fa != nullptr && fa[i].bounded) {
+          const int bc = frag[i].bounds.count;
+          if (fa[i].hi[choice.axis] <= choice.q) {
+            if (bc > kIntMax - need_neg_total) { probe_ok = false; break; }
+            need_neg_total += bc;
+            ++f_neg;
+            continue;
+          }
+          if (fa[i].lo[choice.axis] > choice.q) {
+            if (bc > kIntMax - need_pos_total) { probe_ok = false; break; }
+            need_pos_total += bc;
+            ++f_pos;
+            continue;
+          }
+        }
+        SplitInfo info;
+        info.valid = false;
+        Fallible<int, SplitError> r =
+            split_polygon(pools->supports[frag[i].support_index], frag[i].bounds,
+                          work->ws.store.planes[qtmp], 0, 0, sw, zero, zero, &info);
+        if (!r.ok() && !info.valid) { probe_ok = false; break; }
+        if (info.negative_bounds > kIntMax - need_neg_total ||
+            info.positive_bounds > kIntMax - need_pos_total) { probe_ok = false; break; }
+        need_neg_total += info.negative_bounds;
+        need_pos_total += info.positive_bounds;
+        if (info.negative_bounds > 0) ++f_neg;
+        if (info.positive_bounds > 0) ++f_pos;
+      }
+      detail_a5g::store_rewind(&work->ws, mark);
+      if (!probe_ok) {
+        at_cell(frame.depth, fcount);
+        return F::failure(CellError::split_failed);
+      }
+      if (f_neg == fcount && f_pos == fcount) make_leaf = true;
+    }
+
+    if (make_leaf) {
+      if (fcount > limits.max_leaf_fragments) {
+        at_cell(frame.depth, fcount);
+        return F::failure(CellError::limit_fragments);
+      }
+      if (collect_only) {
+        if (leaf_count >= leaf_capacity) {
+          at_cell(frame.depth, fcount);
+          return F::failure(CellError::insufficient_capacity);
+        }
+        CellLeafJob& job = leaves[leaf_count];
+        job.box = frame.box;
+        job.reference = frame.reference;
+        for (int k = 0; k < 3; ++k) {
+          const int idx = frame.reference.def[k];
+          if (idx < 0 || idx >= pools->support_count) {
+            at_cell(frame.depth, fcount);
+            return F::failure(CellError::invalid_input);
+          }
+          job.ref_defs[k] = pools->supports[idx];
+        }
+        for (int k = 0; k < kBoolDim; ++k) job.w_ref[k] = frame.w_ref[k];
+        job.frag_begin = frame.frag_begin;
+        job.frag_count = fcount;
+        job.depth = frame.depth;
+        job.sibling = frame.sibling;
+        job.frontier_support_end = pools->support_count;
+        job.is_frontier = false;
+        ++leaf_count;
+        if (cdiag != nullptr) cdiag->leaves += 1;
+        continue;
+      }
+      if (fcount + 1 > cw->leaf_begin_capacity)
+        { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
+      if (fcount > work->face_capacity) { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
+      int at = 0;
+      for (int i = 0; i < fcount; ++i) {
+        const int off = static_cast<int>(&frag[i].bounds.kind[0] - cw->bkind);
+        cw->leaf_begin[i] = off;
+        at = off + frag[i].bounds.count;
+      }
+      cw->leaf_begin[fcount] = at;
+      work->face_bound_begin = cw->leaf_begin;
+      work->face_edge_ref = cw->bref;
+      work->bound_capacity = cw->bound_capacity;
+      Soup soup;
+      soup.faces = frag;
+      soup.count = fcount;
+      soup.dim = kBoolDim;
+      std::int64_t wref[kBoolDim];
+      for (int i = 0; i < kBoolDim; ++i) wref[i] = frame.w_ref[i];
+      LocalContext ctx;
+      ctx.soup = soup;
+      ctx.pl = pl;
+      ctx.box = frame.box;
+      ctx.reference = frame.reference;
+      ctx.w_ref = wref;
+      ctx.dim = kBoolDim;
+      ctx.face_aabbs = fa;
+      BooleanFailure bf;
+      boolean_failure_reset(&bf);
+      Fallible<int, BooleanError> r =
+          cell_execute(ctx, faces_a, static_cast<long long>(total), op, pass, budget, pools, work,
+                       out, bdiag, &bf, assumptions);
+      work->face_bound_begin = saved_fbb;
+      work->face_edge_ref = saved_fer;
+      work->bound_capacity = saved_bcap;
+      if (!r.ok()) {
+        at_cell(frame.depth, fcount);
+        if (fail != nullptr) {
+          fail->has_bool = true;
+          fail->boolean_error = detail_a6::error_of_bool(r);
+          fail->boolean_failure = bf;
+        }
+        return F::failure(CellError::leaf_failed);
+      }
+      if (cdiag != nullptr) cdiag->leaves += 1;
+      continue;
+    }
+
+    if (frame.depth + 1 > limits.max_depth) {
+      at_cell(frame.depth, fcount);
+      return F::failure(CellError::limit_depth);
+    }
+    if (cells_made + 2 > limits.max_cells) {
+      at_cell(frame.depth, fcount);
+      return F::failure(CellError::limit_cells);
+    }
+    if (sp + 2 > cw->frame_capacity) { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
+    const long long new_frags = static_cast<long long>(f_neg) + f_pos;
+    const long long new_bounds = static_cast<long long>(need_neg_total) + need_pos_total;
+    if (frags_total + new_frags > limits.max_fragments_total) {
+      at_cell(frame.depth, fcount);
+      return F::failure(CellError::limit_fragments);
+    }
+    if (bounds_total + new_bounds > limits.max_bounds_total) {
+      at_cell(frame.depth, fcount);
+      return F::failure(CellError::limit_bounds);
+    }
+    if (frag_used + new_frags > cw->frag_capacity)
+      { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
+    if (bound_used + new_bounds > cw->bound_capacity)
+      { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
+    if (pools->support_capacity - pools->support_count < 2)
+      { at_cell(frame.depth, fcount); return F::failure(CellError::limit_planes); }
+    if (cw->permanent_base >= 0 && cw->permanent_slots > 0 &&
+        (pools->support_count < cw->permanent_base ||
+         cw->permanent_slots - (pools->support_count - cw->permanent_base) < 2))
+      { at_cell(frame.depth, fcount); return F::failure(CellError::limit_planes); }
+
+    if (work->ws.store.used != work->ws.store.prefix_count)
+      { at_cell(frame.depth, fcount); return F::failure(CellError::invalid_input); }
+    const int qneg = detail_a5g::push_axis_plane(&work->ws, choice.axis, choice.q, 1);
+    const int qpos = detail_a5g::push_axis_plane(&work->ws, choice.axis, choice.q, -1);
+    if (qneg < 0 || qpos < 0) { at_cell(frame.depth, fcount); return F::failure(CellError::limit_planes); }
+    work->ws.store.prefix_count = work->ws.store.used;
+    pools->support_count = work->ws.store.used;
+
+    const int neg_frag_base = frag_used;
+    const int pos_frag_base = frag_used + f_neg;
+    const int neg_bound_base = bound_used;
+    const int pos_bound_base = bound_used + need_neg_total;
+    int nf = 0, pf = 0, nb = neg_bound_base, pb = pos_bound_base;
+    SplitWork sw;
+    sw.vertices = cw->split_vertices;
+    sw.signs = cw->split_signs;
+    sw.capacity = cw->split_capacity;
+    for (int i = 0; i < fcount; ++i) {
+      if (fa != nullptr && fa[i].bounded) {
+        const bool only_neg = (fa[i].hi[choice.axis] <= choice.q);
+        const bool only_pos = !only_neg && (fa[i].lo[choice.axis] > choice.q);
+        if (only_neg || only_pos) {
+          const int bc = frag[i].bounds.count;
+          const std::ptrdiff_t src_off_d = frag[i].bounds.kind - cw->bkind;
+          if (src_off_d < 0 || src_off_d > cw->bound_capacity - bc) {
+            at_cell(frame.depth, fcount);
+            return F::failure(CellError::split_failed);
+          }
+          const int src_off = static_cast<int>(src_off_d);
+          if (only_neg) {
+            if (bc > pos_bound_base - nb || nf >= f_neg) {
+              at_cell(frame.depth, fcount);
+              return F::failure(CellError::split_failed);
+            }
+            for (int j = 0; j < bc; ++j) {
+              cw->bkind[nb + j] = cw->bkind[src_off + j];
+              cw->bindex[nb + j] = cw->bindex[src_off + j];
+              cw->bref[nb + j] = cw->bref[src_off + j];
+            }
+            SoupFace f = frag[i];
+            f.bounds.kind = &cw->bkind[nb];
+            f.bounds.index = &cw->bindex[nb];
+            f.bounds.count = bc;
+            cw->frag[neg_frag_base + nf] = f;
+            cw->frag_aabb[neg_frag_base + nf] = fa[i];
+            ++nf;
+            nb += bc;
+          } else {
+            if (bc > (bound_used + static_cast<int>(new_bounds)) - pb || pf >= f_pos) {
+              at_cell(frame.depth, fcount);
+              return F::failure(CellError::split_failed);
+            }
+            for (int j = 0; j < bc; ++j) {
+              cw->bkind[pb + j] = cw->bkind[src_off + j];
+              cw->bindex[pb + j] = cw->bindex[src_off + j];
+              cw->bref[pb + j] = cw->bref[src_off + j];
+            }
+            SoupFace f = frag[i];
+            f.bounds.kind = &cw->bkind[pb];
+            f.bounds.index = &cw->bindex[pb];
+            f.bounds.count = bc;
+            cw->frag[pos_frag_base + pf] = f;
+            cw->frag_aabb[pos_frag_base + pf] = fa[i];
+            ++pf;
+            pb += bc;
+          }
+          continue;
+        }
+      }
+      SplitInfo info;
+      info.valid = false;
+      BoundOut on, opv;
+      on.kind = &cw->bkind[nb]; on.index = &cw->bindex[nb];
+      on.capacity = pos_bound_base - nb;
+      opv.kind = &cw->bkind[pb]; opv.index = &cw->bindex[pb];
+      opv.capacity = (bound_used + static_cast<int>(new_bounds)) - pb;
+      Fallible<int, SplitError> r =
+          split_polygon(pools->supports[frag[i].support_index], frag[i].bounds,
+                        pools->supports[qneg], qneg, qpos, sw, on, opv, &info);
+      if (!r.ok() || !info.valid) {
+        at_cell(frame.depth, fcount);
+        return F::failure(CellError::split_failed);
+      }
+      for (int side = 0; side < 2; ++side) {
+        const int base = (side == 0) ? nb : pb;
+        const int cnt = (side == 0) ? info.negative_bounds : info.positive_bounds;
+        const int cut = (side == 0) ? qneg : qpos;
+        const int cut_inv = (side == 0) ? qpos : qneg;
+        for (int j = 0; j < cnt; ++j) {
+          CutPlaneRef ref;
+          ref.kind = cw->bkind[base + j];
+          ref.index = cw->bindex[base + j];
+          ref.index_neg = -1;
+          if (ref.kind == BoundKind::support && ref.index == cut) {
+            ref.index_neg = cut_inv;
+          } else {
+            for (int k = 0; k < frag[i].bounds.count; ++k)
+              if (frag[i].bounds.kind[k] == ref.kind && frag[i].bounds.index[k] == ref.index) {
+                const int off = static_cast<int>(&frag[i].bounds.kind[0] - cw->bkind);
+                ref.index_neg = cw->bref[off + k].index_neg;
+                break;
+              }
+          }
+          if (ref.index_neg < 0) { at_cell(frame.depth, fcount); return F::failure(CellError::split_failed); }
+          cw->bref[base + j] = ref;
+        }
+      }
+      if (info.negative_bounds > 0) {
+        SoupFace f = frag[i];
+        f.bounds.kind = &cw->bkind[nb];
+        f.bounds.index = &cw->bindex[nb];
+        f.bounds.count = info.negative_bounds;
+        cw->frag[neg_frag_base + nf] = f;
+        if (cw->frag_aabb != nullptr) {
+          FaceAabb ca = fa[i];
+          if (info.positive_bounds > 0) {
+            Fallible<int, VertexEnumError> er = enumerate_vertices(
+                pools->supports[f.support_index], f.bounds, cw->sel_vertices, cw->sel_capacity);
+            if (er.ok() && er.value() > 0) {
+              FaceAabb exact_b = point_aabb(cw->sel_vertices[0].point());
+              for (int vi = 1; vi < er.value() && exact_b.bounded; ++vi) {
+                const FaceAabb pb2 = point_aabb(cw->sel_vertices[vi].point());
+                if (!pb2.bounded) exact_b.bounded = false;
+                else for (int ax = 0; ax < 3; ++ax) {
+                  if (pb2.lo[ax] < exact_b.lo[ax]) exact_b.lo[ax] = pb2.lo[ax];
+                  if (pb2.hi[ax] > exact_b.hi[ax]) exact_b.hi[ax] = pb2.hi[ax];
+                }
+              }
+              if (exact_b.bounded) {
+                if (ca.bounded) {
+                  for (int ax = 0; ax < 3; ++ax) {
+                    if (exact_b.lo[ax] > ca.lo[ax]) ca.lo[ax] = exact_b.lo[ax];
+                    if (exact_b.hi[ax] < ca.hi[ax]) ca.hi[ax] = exact_b.hi[ax];
+                  }
+                } else {
+                  ca = exact_b;
+                }
+              }
+            }
+          }
+          if (ca.bounded && choice.q < ca.hi[choice.axis]) ca.hi[choice.axis] = choice.q;
+          cw->frag_aabb[neg_frag_base + nf] = ca;
+        }
+        ++nf;
+        nb += info.negative_bounds;
+      }
+      if (info.positive_bounds > 0) {
+        SoupFace f = frag[i];
+        f.bounds.kind = &cw->bkind[pb];
+        f.bounds.index = &cw->bindex[pb];
+        f.bounds.count = info.positive_bounds;
+        cw->frag[pos_frag_base + pf] = f;
+        if (cw->frag_aabb != nullptr) {
+          FaceAabb ca = fa[i];
+          if (info.negative_bounds > 0) {
+            Fallible<int, VertexEnumError> er = enumerate_vertices(
+                pools->supports[f.support_index], f.bounds, cw->sel_vertices, cw->sel_capacity);
+            if (er.ok() && er.value() > 0) {
+              FaceAabb exact_b = point_aabb(cw->sel_vertices[0].point());
+              for (int vi = 1; vi < er.value() && exact_b.bounded; ++vi) {
+                const FaceAabb pb2 = point_aabb(cw->sel_vertices[vi].point());
+                if (!pb2.bounded) exact_b.bounded = false;
+                else for (int ax = 0; ax < 3; ++ax) {
+                  if (pb2.lo[ax] < exact_b.lo[ax]) exact_b.lo[ax] = pb2.lo[ax];
+                  if (pb2.hi[ax] > exact_b.hi[ax]) exact_b.hi[ax] = pb2.hi[ax];
+                }
+              }
+              if (exact_b.bounded) {
+                if (ca.bounded) {
+                  for (int ax = 0; ax < 3; ++ax) {
+                    if (exact_b.lo[ax] > ca.lo[ax]) ca.lo[ax] = exact_b.lo[ax];
+                    if (exact_b.hi[ax] < ca.hi[ax]) ca.hi[ax] = exact_b.hi[ax];
+                  }
+                } else {
+                  ca = exact_b;
+                }
+              }
+            }
+          }
+          if (ca.bounded && choice.q > ca.lo[choice.axis]) ca.lo[choice.axis] = choice.q;
+          cw->frag_aabb[pos_frag_base + pf] = ca;
+        }
+        ++pf;
+        pb += info.positive_bounds;
+      }
+    }
+    if (nf != f_neg || pf != f_pos) { at_cell(frame.depth, fcount); return F::failure(CellError::split_failed); }
+    frag_used += static_cast<int>(new_frags);
+    bound_used += static_cast<int>(new_bounds);
+    frags_total += new_frags;
+    bounds_total += new_bounds;
+    if (cdiag != nullptr) {
+      cdiag->fragments_made += new_frags;
+      cdiag->bounds_made += new_bounds;
+      cdiag->splits += 1;
+      if (choice.separating) cdiag->split_separating += 1;
+      else cdiag->split_fallback += 1;
+    }
+    cells_made += 2;
+
+    CellFrame child[2];
+    for (int side = 0; side < 2; ++side) {
+      CellFrame& c = child[side];
+      c.box = frame.box;
+      if (side == 0) { c.box.hi[choice.axis] = choice.q; c.box.face[2 * choice.axis] = qneg; }
+      else { c.box.lo[choice.axis] = choice.q; c.box.face[2 * choice.axis + 1] = qpos; }
+      c.depth = frame.depth + 1;
+      c.sibling = side;
+      c.frag_begin = (side == 0) ? neg_frag_base : pos_frag_base;
+      c.frag_count = (side == 0) ? nf : pf;
+      for (int i = 0; i < kBoolDim; ++i) c.w_ref[i] = 0;
+    }
+    {
+      Soup psoup;
+      psoup.faces = frag;
+      psoup.count = fcount;
+      psoup.dim = kBoolDim;
+      std::int64_t pw[kBoolDim];
+      for (int i = 0; i < kBoolDim; ++i) pw[i] = frame.w_ref[i];
+      LocalContext pctx;
+      pctx.soup = psoup;
+      pctx.pl = pl;
+      pctx.box = frame.box;
+      pctx.reference = frame.reference;
+      pctx.w_ref = pw;
+      pctx.dim = kBoolDim;
+      pctx.face_aabbs = fa;
+      for (int side = 0; side < 2; ++side) {
+        const long long slot_index =
+            3LL * (2LL * child[side].depth + child[side].sibling);
+        if (slot_index < 0 || slot_index + 3 > cw->reserve_slots) { at_cell(frame.depth, fcount); return F::failure(CellError::invalid_input); }
+        const int slot = cw->reserve_base + static_cast<int>(slot_index);
+        SupportPlane defs_tmp[3] = {proto, proto, proto};
+        ReferenceResult res;
+        res.defs = defs_tmp;
+        res.w = child[side].w_ref;
+        BudgetState bs;
+        GenerationDiagnostics gd;
+        Fallible<Completion, GenerationError> r =
+            update_reference(pctx, child[side].box, budget, &work->ws, &res, &bs, &gd);
+        if (!r.ok() || r.value() != Completion::propagated) {
+          at_cell(frame.depth, fcount);
+          if (fail != nullptr && !r.ok()) {
+            fail->has_gen = true;
+            fail->gen = detail_a6::gen_error_of_completion(r);
+          }
+          if (r.ok() && r.value() == Completion::exhausted)
+            return F::failure(CellError::reference_exhausted);
+          return F::failure(CellError::reference_failed);
+        }
+        if (work->ws.store.used != work->ws.store.prefix_count)
+          { at_cell(frame.depth, fcount); return F::failure(CellError::invalid_input); }
+        for (int k = 0; k < 3; ++k) pools->supports[slot + k] = defs_tmp[k];
+        if (cw->reserve_dirty != nullptr)
+          cw->reserve_dirty[static_cast<int>(slot_index / 3)] = 1;
+        child[side].reference.slot = res.point;
+        for (int k = 0; k < 3; ++k) child[side].reference.def[k] = slot + k;
+      }
+    }
+    cw->frames[sp++] = child[1];
+    cw->frames[sp++] = child[0];
+  }
+  *frag_used_io = frag_used;
+  *bound_used_io = bound_used;
+  *cells_made_io = cells_made;
+  *frags_total_io = frags_total;
+  *bounds_total_io = bounds_total;
+  *leaf_count_io = leaf_count;
+  return F::success(collect_only ? leaf_count : out->poly_count);
+}
+
 inline Fallible<int, CellError> run_cell_tree(
     const MeshInput& a, const MeshInput& b, BoolOp op, BooleanPass pass, bool collect_only,
     bool enable_early_out, const InputAssumptions& assumptions, const CellLimits& limits,
     const CandidateBudget& budget, PlanePools* pools, BooleanWork* work, CellWork* cw,
     OutputSoup* out, CellLeafJob* leaves, int leaf_capacity, CellTreePlan* plan_out,
-    BooleanDiagnostics* bdiag, CellDiagnostics* cdiag, CellFailure* fail) {
+    BooleanDiagnostics* bdiag, CellDiagnostics* cdiag, CellFailure* fail,
+    int stop_depth = -1) {
   using F = Fallible<int, CellError>;
   namespace d = detail_cells;
   cell_diag_reset(cdiag);
@@ -723,6 +1302,23 @@ inline Fallible<int, CellError> run_cell_tree(
     f.bounds.supports = pools->supports;
     f.bounds.count = src.bounds.count;
     cw->frag[frag_used] = f;
+    if (cw->frag_aabb != nullptr) {
+      const TriangleInput& tri = (i < a.count) ? a.tris[i] : b.tris[i - a.count];
+      FaceAabb box_i;
+      for (int ax = 0; ax < 3; ++ax) {
+        const std::int64_t v0 = tri.v[0][ax];
+        const std::int64_t v1 = tri.v[1][ax];
+        const std::int64_t v2 = tri.v[2][ax];
+        std::int64_t lo = (v0 < v1) ? v0 : v1;
+        if (v2 < lo) lo = v2;
+        std::int64_t hi = (v0 > v1) ? v0 : v1;
+        if (v2 > hi) hi = v2;
+        box_i.lo[ax] = lo;
+        box_i.hi[ax] = hi;
+      }
+      box_i.bounded = true;
+      cw->frag_aabb[frag_used] = box_i;
+    }
     ++frag_used;
   }
   if (cdiag != nullptr) {
@@ -748,416 +1344,15 @@ inline Fallible<int, CellError> run_cell_tree(
   }
   long long cells_made = 1;
   int leaf_count = 0;
-  // ★★ 累積量は【診断とは別に】持つ。★ 診断ポインタの有無で上限が消えてはならない。
   long long frags_total = total;
   long long bounds_total = bound_used;
-  const int kIntMax = std::numeric_limits<int>::max();
 
-  while (sp > 0) {
-    const CellFrame frame = cw->frames[--sp];   // ★ 値で持つ（子を作る間、親は生きている）
-    if (cdiag != nullptr) {
-      cdiag->cells += 1;
-      if (frame.depth > cdiag->depth_seen) cdiag->depth_seen = frame.depth;
-    }
-    const SoupFace* frag = &cw->frag[frame.frag_begin];
-    const int fcount = frame.frag_count;
-    PlaneArrays pl;
-    pl.edges = pools->edges;
-    pl.supports = pools->supports;
-
-    // --- EMBER §4.5.2 Subdivision Early-Out（常に厳密・追加仮定ゼロ）---
-    if (enable_early_out) {
-      bool has_a = false;
-      bool has_b = false;
-      for (int i = 0; i < fcount; ++i) {
-        if (frag[i].id < a.count) has_a = true;
-        else has_b = true;
-        if (has_a && has_b) break;
-      }
-      if (cell_early_discard(op, has_a, has_b, frame.w_ref)) {
-        if (cdiag != nullptr) cdiag->early_discarded += 1;
-        continue;
-      }
-    }
-
-    // --- 葉にするか分割するか（§2.4 の順序）---
-    bool make_leaf = (fcount <= limits.leaf_threshold);   // ★ 停止条件 1（葉閾値 L）
-    SplitChoice choice;
-    choice.axis = -1; choice.q = 0; choice.separating = false;
-    int need_neg_total = 0, need_pos_total = 0, f_neg = 0, f_pos = 0;
-    // ★★ 深さでは葉にしない（仕様担当の裁定 S3。設計 §2.4 の順序）。
-    //   深さは「分割すると決めた後」の手順 4 で検査し、超えたら全体未公開にする。
-    if (!make_leaf) {
-      VertexEnumError verr = VertexEnumError::too_few_bounds;
-      long long tried = 0;
-      const SplitPick pick = select_split(frag, fcount, pl, frame.box, &work->ws, cw, &choice,
-                                          &verr, &tried);
-      if (cdiag != nullptr) cdiag->candidates_tried += tried;
-      if (pick == SplitPick::failed) {
-        at_cell(frame.depth, fcount);
-        if (fail != nullptr) { fail->has_vertex = true; fail->vertex = verr; }
-        return F::failure(CellError::vertex_failed);
-      }
-      if (pick == SplitPick::no_position) make_leaf = true;   // ★ 停止条件 2
-    }
-
-    if (!make_leaf) {
-      // --- 手順 1: 一時の Q を積んで、必要数を安全に集計する（容量 0 プローブ）---
-      const int mark = detail_a5g::store_mark(work->ws);
-      if (mark != work->ws.store.prefix_count) {   // ★ 一時枠が残っている
-        at_cell(frame.depth, fcount);
-        return F::failure(CellError::invalid_input);
-      }
-      const int qtmp = detail_a5g::push_axis_plane(&work->ws, choice.axis, choice.q, 1);
-      if (qtmp < 0) {
-        detail_a5g::store_rewind(&work->ws, mark);
-        at_cell(frame.depth, fcount);
-        return F::failure(CellError::limit_planes);
-      }
-      SplitWork sw;
-      sw.vertices = cw->split_vertices;
-      sw.signs = cw->split_signs;
-      sw.capacity = cw->split_capacity;
-      BoundOut zero;
-      zero.kind = nullptr; zero.index = nullptr; zero.capacity = 0;
-      bool probe_ok = true;
-      for (int i = 0; i < fcount && probe_ok; ++i) {
-        SplitInfo info;
-        info.valid = false;
-        Fallible<int, SplitError> r =
-            split_polygon(pools->supports[frag[i].support_index], frag[i].bounds,
-                          work->ws.store.planes[qtmp], 0, 0, sw, zero, zero, &info);
-        if (!r.ok() && !info.valid) { probe_ok = false; break; }
-        if (info.negative_bounds > kIntMax - need_neg_total ||
-            info.positive_bounds > kIntMax - need_pos_total) { probe_ok = false; break; }
-        need_neg_total += info.negative_bounds;
-        need_pos_total += info.positive_bounds;
-        if (info.negative_bounds > 0) ++f_neg;
-        if (info.positive_bounds > 0) ++f_pos;
-      }
-      detail_a5g::store_rewind(&work->ws, mark);   // ★ 手順 2: 採否によらず戻す
-      if (!probe_ok) {
-        at_cell(frame.depth, fcount);
-        return F::failure(CellError::split_failed);
-      }
-      // --- 手順 3: 縮まらないなら葉（停止条件 3）---
-      if (f_neg == fcount && f_pos == fcount) make_leaf = true;
-    }
-
-#ifdef EMBER_CELLS_TRACE
-    std::printf("[cell] d=%d f=%d box=[%lld,%lld]x[%lld,%lld]x[%lld,%lld] leaf=%d axis=%d q=%lld sep=%d\n",
-                frame.depth, fcount, (long long)frame.box.lo[0], (long long)frame.box.hi[0],
-                (long long)frame.box.lo[1], (long long)frame.box.hi[1],
-                (long long)frame.box.lo[2], (long long)frame.box.hi[2],
-                make_leaf ? 1 : 0, choice.axis, (long long)choice.q,
-                choice.separating ? 1 : 0);
-#endif
-#ifdef EMBER_CELLS_TRACE
-    if (make_leaf) {
-      double rp[3];
-      const bool okp = detail_cells::point_to_double(frame.reference.slot.point(), rp);
-      std::printf("  [leafcell] d=%d f=%d box=[%lld,%lld]x[%lld,%lld]x[%lld,%lld] "
-                  "ref=(%f,%f,%f ok=%d) def=%d,%d,%d w=(%lld,%lld) sup=",
-                  frame.depth, fcount,
-                  (long long)frame.box.lo[0], (long long)frame.box.hi[0],
-                  (long long)frame.box.lo[1], (long long)frame.box.hi[1],
-                  (long long)frame.box.lo[2], (long long)frame.box.hi[2], okp ? rp[0] : 0.0, okp ? rp[1] : 0.0, okp ? rp[2] : 0.0,
-                  okp ? 1 : 0, frame.reference.def[0], frame.reference.def[1],
-                  frame.reference.def[2], (long long)frame.w_ref[0], (long long)frame.w_ref[1]);
-      for (int i = 0; i < fcount; ++i) std::printf("%d ", frag[i].support_index);
-      std::printf("\n");
-    }
-#endif
-    if (make_leaf) {
-      // --- 手順 3: 葉にすると決めた後だけ葉上限（資源上限）を見る ---
-      if (fcount > limits.max_leaf_fragments) {
-        at_cell(frame.depth, fcount);
-        return F::failure(CellError::limit_fragments);
-      }
-      if (collect_only) {
-        if (leaf_count >= leaf_capacity) {
-          at_cell(frame.depth, fcount);
-          return F::failure(CellError::insufficient_capacity);
-        }
-        CellLeafJob& job = leaves[leaf_count];
-        job.box = frame.box;
-        job.reference = frame.reference;
-        for (int k = 0; k < 3; ++k) {
-          const int idx = frame.reference.def[k];
-          if (idx < 0 || idx >= pools->support_count) {
-            at_cell(frame.depth, fcount);
-            return F::failure(CellError::invalid_input);
-          }
-          job.ref_defs[k] = pools->supports[idx];
-        }
-        for (int k = 0; k < kBoolDim; ++k) job.w_ref[k] = frame.w_ref[k];
-        job.frag_begin = frame.frag_begin;
-        job.frag_count = fcount;
-        job.depth = frame.depth;
-        job.sibling = frame.sibling;
-        ++leaf_count;
-        if (cdiag != nullptr) cdiag->leaves += 1;
-        continue;
-      }
-      if (fcount + 1 > cw->leaf_begin_capacity)
-        { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
-      if (fcount > work->face_capacity) { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
-      // ★ 葉へ渡す前置和（絶対位置）を作る
-      int at = 0;
-      for (int i = 0; i < fcount; ++i) {
-        // ★ 面片の境界はアリーナ上で連続かつ面片の順に並ぶ（分割が常にそう書く）
-        const int off = static_cast<int>(&frag[i].bounds.kind[0] - cw->bkind);
-        cw->leaf_begin[i] = off;
-        at = off + frag[i].bounds.count;
-      }
-      cw->leaf_begin[fcount] = at;
-      work->face_bound_begin = cw->leaf_begin;
-      work->face_edge_ref = cw->bref;
-      work->bound_capacity = cw->bound_capacity;
-      Soup soup;
-      soup.faces = frag;
-      soup.count = fcount;
-      soup.dim = kBoolDim;
-      std::int64_t wref[kBoolDim];
-      for (int i = 0; i < kBoolDim; ++i) wref[i] = frame.w_ref[i];
-      LocalContext ctx;
-      ctx.soup = soup;
-      ctx.pl = pl;
-      ctx.box = frame.box;
-      ctx.reference = frame.reference;
-      ctx.w_ref = wref;
-      ctx.dim = kBoolDim;
-      BooleanFailure bf;
-      boolean_failure_reset(&bf);
-      Fallible<int, BooleanError> r =
-          cell_execute(ctx, a.count, static_cast<long long>(total), op, pass, budget, pools, work,
-                       out, bdiag, &bf, assumptions);
-      // ★ 成否によらず、差し替えた 3 項目を元へ戻す
-      work->face_bound_begin = saved_fbb;
-      work->face_edge_ref = saved_fer;
-      work->bound_capacity = saved_bcap;
-      if (!r.ok()) {
-        at_cell(frame.depth, fcount);
-        if (fail != nullptr) {
-          fail->has_bool = true;
-          fail->boolean_error = detail_a6::error_of_bool(r);
-          fail->boolean_failure = bf;
-        }
-        return F::failure(CellError::leaf_failed);
-      }
-      if (cdiag != nullptr) cdiag->leaves += 1;
-      continue;
-    }
-
-    // --- 手順 4: 分割を採用する前に、資源を演算の【前】に検査する ---
-    // ★ ここで落ちたら【葉へ戻らず】全体未公開（§2.4 の手順 4）。
-    if (frame.depth + 1 > limits.max_depth) {
-      at_cell(frame.depth, fcount);
-      return F::failure(CellError::limit_depth);
-    }
-    if (cells_made + 2 > limits.max_cells) {
-      at_cell(frame.depth, fcount);
-      return F::failure(CellError::limit_cells);
-    }
-    if (sp + 2 > cw->frame_capacity) { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
-    const long long new_frags = static_cast<long long>(f_neg) + f_pos;
-    const long long new_bounds = static_cast<long long>(need_neg_total) + need_pos_total;
-    if (frags_total + new_frags > limits.max_fragments_total) {
-      at_cell(frame.depth, fcount);
-      return F::failure(CellError::limit_fragments);
-    }
-    if (bounds_total + new_bounds > limits.max_bounds_total) {
-      at_cell(frame.depth, fcount);
-      return F::failure(CellError::limit_bounds);
-    }
-    if (frag_used + new_frags > cw->frag_capacity)
-      { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
-    if (bound_used + new_bounds > cw->bound_capacity)
-      { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
-    if (pools->support_capacity - pools->support_count < 2)
-      { at_cell(frame.depth, fcount); return F::failure(CellError::limit_planes); }
-    if (cw->permanent_base >= 0 && cw->permanent_slots > 0 &&
-        (pools->support_count < cw->permanent_base ||
-         cw->permanent_slots - (pools->support_count - cw->permanent_base) < 2))
-      { at_cell(frame.depth, fcount); return F::failure(CellError::limit_planes); }
-
-    // --- 手順 5: 永久域へ Q / −Q を追記し、確定した索引で本生成する ---
-    if (work->ws.store.used != work->ws.store.prefix_count)
-      { at_cell(frame.depth, fcount); return F::failure(CellError::invalid_input); }
-    const int qneg = detail_a5g::push_axis_plane(&work->ws, choice.axis, choice.q, 1);
-    const int qpos = detail_a5g::push_axis_plane(&work->ws, choice.axis, choice.q, -1);
-    if (qneg < 0 || qpos < 0) { at_cell(frame.depth, fcount); return F::failure(CellError::limit_planes); }
-    work->ws.store.prefix_count = work->ws.store.used;
-    pools->support_count = work->ws.store.used;
-
-    const int neg_frag_base = frag_used;
-    const int pos_frag_base = frag_used + f_neg;
-    const int neg_bound_base = bound_used;
-    const int pos_bound_base = bound_used + need_neg_total;
-    int nf = 0, pf = 0, nb = neg_bound_base, pb = pos_bound_base;
-    SplitWork sw;
-    sw.vertices = cw->split_vertices;
-    sw.signs = cw->split_signs;
-    sw.capacity = cw->split_capacity;
-    for (int i = 0; i < fcount; ++i) {
-      SplitInfo info;
-      info.valid = false;
-      BoundOut on, opv;
-      on.kind = &cw->bkind[nb]; on.index = &cw->bindex[nb];
-      on.capacity = pos_bound_base - nb;
-      opv.kind = &cw->bkind[pb]; opv.index = &cw->bindex[pb];
-      opv.capacity = (bound_used + static_cast<int>(new_bounds)) - pb;
-      Fallible<int, SplitError> r =
-          split_polygon(pools->supports[frag[i].support_index], frag[i].bounds,
-                        pools->supports[qneg], qneg, qpos, sw, on, opv, &info);
-      if (!r.ok() || !info.valid) {
-        at_cell(frame.depth, fcount);
-        return F::failure(CellError::split_failed);
-      }
-      // ★ 反転参照を作る: 切断境界は (Q, −Q) の対、他は親の参照を写す
-      for (int side = 0; side < 2; ++side) {
-        const int base = (side == 0) ? nb : pb;
-        const int cnt = (side == 0) ? info.negative_bounds : info.positive_bounds;
-        const int cut = (side == 0) ? qneg : qpos;
-        const int cut_inv = (side == 0) ? qpos : qneg;
-        for (int j = 0; j < cnt; ++j) {
-          CutPlaneRef ref;
-          ref.kind = cw->bkind[base + j];
-          ref.index = cw->bindex[base + j];
-          ref.index_neg = -1;
-          if (ref.kind == BoundKind::support && ref.index == cut) {
-            ref.index_neg = cut_inv;
-          } else {
-            for (int k = 0; k < frag[i].bounds.count; ++k)
-              if (frag[i].bounds.kind[k] == ref.kind && frag[i].bounds.index[k] == ref.index) {
-                const int off = static_cast<int>(&frag[i].bounds.kind[0] - cw->bkind);
-                ref.index_neg = cw->bref[off + k].index_neg;
-                break;
-              }
-          }
-          if (ref.index_neg < 0) { at_cell(frame.depth, fcount); return F::failure(CellError::split_failed); }
-          cw->bref[base + j] = ref;
-        }
-      }
-      if (info.negative_bounds > 0) {
-        SoupFace f = frag[i];
-        f.bounds.kind = &cw->bkind[nb];
-        f.bounds.index = &cw->bindex[nb];
-        f.bounds.count = info.negative_bounds;
-        cw->frag[neg_frag_base + nf] = f;
-        ++nf;
-        nb += info.negative_bounds;
-      }
-      if (info.positive_bounds > 0) {
-        SoupFace f = frag[i];
-        f.bounds.kind = &cw->bkind[pb];
-        f.bounds.index = &cw->bindex[pb];
-        f.bounds.count = info.positive_bounds;
-        cw->frag[pos_frag_base + pf] = f;
-        ++pf;
-        pb += info.positive_bounds;
-      }
-    }
-    // ★ M6: プローブと本生成の数が合わないなら【黙って進まない】
-    if (nf != f_neg || pf != f_pos) { at_cell(frame.depth, fcount); return F::failure(CellError::split_failed); }
-    frag_used += static_cast<int>(new_frags);
-    bound_used += static_cast<int>(new_bounds);
-    frags_total += new_frags;
-    bounds_total += new_bounds;
-    if (cdiag != nullptr) {
-      cdiag->fragments_made += new_frags;
-      cdiag->bounds_made += new_bounds;
-      cdiag->splits += 1;
-      if (choice.separating) cdiag->split_separating += 1;
-      else cdiag->split_fallback += 1;
-    }
-    cells_made += 2;
-
-    // --- (d)(e)(f): 子箱と参照点 ---
-    CellFrame child[2];
-    for (int side = 0; side < 2; ++side) {
-      CellFrame& c = child[side];
-      c.box = frame.box;
-      if (side == 0) { c.box.hi[choice.axis] = choice.q; c.box.face[2 * choice.axis] = qneg; }
-      else { c.box.lo[choice.axis] = choice.q; c.box.face[2 * choice.axis + 1] = qpos; }
-      c.depth = frame.depth + 1;
-      c.sibling = side;
-      c.frag_begin = (side == 0) ? neg_frag_base : pos_frag_base;
-      c.frag_count = (side == 0) ? nf : pf;
-      for (int i = 0; i < kBoolDim; ++i) c.w_ref[i] = 0;
-    }
-    {
-      // ★ 親の ctx は両子の update_reference が終わるまで生かす
-      Soup psoup;
-      psoup.faces = frag;
-      psoup.count = fcount;
-      psoup.dim = kBoolDim;
-      std::int64_t pw[kBoolDim];
-      for (int i = 0; i < kBoolDim; ++i) pw[i] = frame.w_ref[i];
-      LocalContext pctx;
-      pctx.soup = psoup;
-      pctx.pl = pl;
-      pctx.box = frame.box;
-      pctx.reference = frame.reference;
-      pctx.w_ref = pw;
-      pctx.dim = kBoolDim;
-      for (int side = 0; side < 2; ++side) {
-        const long long slot_index =
-            3LL * (2LL * child[side].depth + child[side].sibling);
-        // ★ 到達しない（手順 4 の深さ検査で depth + 1 <= D が保証される）。来たら契約違反。
-        if (slot_index + 3 > cw->reserve_slots) { at_cell(frame.depth, fcount); return F::failure(CellError::invalid_input); }
-        const int slot = cw->reserve_base + static_cast<int>(slot_index);
-        // ★★ 返却の定義 3 枚は【ローカルの 3 枚】で受ける（仕様担当の裁定 §4）。
-        //   ★ 予約域は前置 [0, prefix_count) の中にあるので、A5 の呼出し中に書くと
-        //     「A5 の呼出し中は前置不変」（設計 §1.4b の契約 1）を破る。
-        //   ★ 予約域へは propagated を確かめた後、呼出しの【外】で写す。
-        SupportPlane defs_tmp[3] = {proto, proto, proto};
-        ReferenceResult res;
-        res.defs = defs_tmp;
-        res.w = child[side].w_ref;
-        BudgetState bs;
-        GenerationDiagnostics gd;
-        Fallible<Completion, GenerationError> r =
-            update_reference(pctx, child[side].box, budget, &work->ws, &res, &bs, &gd);
-#ifdef EMBER_CELLS_TRACE
-        if (!r.ok() || r.value() != Completion::propagated) {
-          std::printf("  [ref] d=%d side=%d ok=%d comp=%d heur=%llu acc=%llu alt=%llu "
-                      "pathc=%llu trace=%llu rej=",
-                      child[side].depth, side, r.ok() ? 1 : 0,
-                      r.ok() ? static_cast<int>(r.value()) : -1,
-                      (unsigned long long)gd.heuristic_candidates,
-                      (unsigned long long)gd.interior_accepted,
-                      (unsigned long long)gd.alternative_tries,
-                      (unsigned long long)gd.path_candidates,
-                      (unsigned long long)gd.trace_calls);
-          for (int z = 0; z < kRejectReasonCount; ++z)
-            std::printf("%llu ", (unsigned long long)gd.rejections[z]);
-          std::printf("\n");
-        }
-#endif
-        if (!r.ok() || r.value() != Completion::propagated) {
-          at_cell(frame.depth, fcount);
-          if (fail != nullptr && !r.ok()) {
-            fail->has_gen = true;
-            fail->gen = detail_a6::gen_error_of_completion(r);
-          }
-          // ★★ 枯渇（Completion::exhausted）と生成層の異常を【分ける】（仕様担当の裁定 §6）
-          if (r.ok() && r.value() == Completion::exhausted)
-            return F::failure(CellError::reference_exhausted);
-          return F::failure(CellError::reference_failed);
-        }
-        // ★ 呼出しの外で予約域へ写す。★ 一時枠が残っていれば写さない（契約違反）。
-        if (work->ws.store.used != work->ws.store.prefix_count)
-          { at_cell(frame.depth, fcount); return F::failure(CellError::invalid_input); }
-        for (int k = 0; k < 3; ++k) pools->supports[slot + k] = defs_tmp[k];
-        child[side].reference.slot = res.point;
-        for (int k = 0; k < 3; ++k) child[side].reference.def[k] = slot + k;
-      }
-    }
-    // --- (g): 子を push（★ 正子を先に積んで、負子から処理する。§1.7 の決定的順序）---
-    cw->frames[sp++] = child[1];
-    cw->frames[sp++] = child[0];
-  }
+  Fallible<int, CellError> loop_res = run_cell_loop(
+      a.count, total, op, pass, collect_only, enable_early_out, stop_depth, assumptions, limits,
+      budget, proto, pools, work, cw, saved_fbb, saved_fer, saved_bcap, &frag_used, &bound_used,
+      &cells_made, &frags_total, &bounds_total, out, leaves, leaf_capacity, &leaf_count, bdiag,
+      cdiag, fail);
+  if (!loop_res.ok()) return loop_res;
   if (collect_only) {
     plan_out->total_faces = total;
     plan_out->faces_a = a.count;
@@ -1166,6 +1361,8 @@ inline Fallible<int, CellError> run_cell_tree(
     plan_out->leaf_count = leaf_count;
     plan_out->reserve_base = cw->reserve_base;
     plan_out->permanent_base = cw->permanent_base;
+    plan_out->frag_used = frag_used;
+    plan_out->bound_used = bound_used;
     return F::success(leaf_count);
   }
   return F::success(out->poly_count);
@@ -1208,6 +1405,140 @@ inline Fallible<int, CellError> whole_build_leaves(
                                      /*enable_early_out=*/false, InputAssumptions(), limits, budget,
                                      pools, work, cw, nullptr, leaves, leaf_capacity, plan_out,
                                      nullptr, cdiag, fail);
+}
+
+// ★ EMBER §4.5.4 並列木分割用: stop_depth までのフロンティア節点・確定葉を DFS 順で収集する。
+inline Fallible<int, CellError> whole_build_frontier(
+    const MeshInput& a, const MeshInput& b, BoolOp op, int stop_depth, const CellLimits& limits,
+    const CandidateBudget& budget, PlanePools* pools, BooleanWork* work, CellWork* cw,
+    CellLeafJob* tasks, int task_capacity, CellTreePlan* plan_out, CellDiagnostics* cdiag,
+    CellFailure* fail) {
+  return detail_cells::run_cell_tree(a, b, op, BooleanPass::count, /*collect_only=*/true,
+                                     /*enable_early_out=*/true, InputAssumptions(), limits, budget,
+                                     pools, work, cw, nullptr, tasks, task_capacity, plan_out,
+                                     nullptr, cdiag, fail, stop_depth);
+}
+
+// ★ EMBER §4.5.4 並列木分割用: 1 つのフロンティア節点（root_job.is_frontier == true）を
+//   ワーカー専有の local_pools / local_work / local_cw 上で完全に葉まで分割する（無確保・無スレッド）。
+inline Fallible<int, CellError> subtree_build_leaves(
+    const CellLeafJob& root_job, const CellTreePlan& plan, BoolOp op, const CellLimits& limits,
+    const CandidateBudget& budget, const CellWork& shared_cw, PlanePools* local_pools,
+    BooleanWork* local_work, CellWork* local_cw, CellLeafJob* out_leaves, int leaf_capacity,
+    CellDiagnostics* cdiag, CellFailure* fail) {
+  using F = Fallible<int, CellError>;
+  cell_diag_reset(cdiag);
+  cell_failure_reset(fail);
+  if (local_pools == nullptr || local_work == nullptr || local_cw == nullptr ||
+      out_leaves == nullptr || leaf_capacity < 0)
+    return F::failure(CellError::invalid_input);
+  if (op != BoolOp::unite && op != BoolOp::intersect && op != BoolOp::subtract)
+    return F::failure(CellError::invalid_input);
+  if (!cell_limits_valid(limits)) return F::failure(CellError::invalid_input);
+  if (local_pools->supports == nullptr || local_cw->frag == nullptr || local_cw->bkind == nullptr ||
+      local_cw->bindex == nullptr || local_cw->bref == nullptr || local_cw->frames == nullptr ||
+      local_cw->split_vertices == nullptr || local_cw->split_signs == nullptr ||
+      local_cw->sel_vertices == nullptr)
+    return F::failure(CellError::invalid_input);
+  if (shared_cw.frag == nullptr || shared_cw.bkind == nullptr || shared_cw.bindex == nullptr ||
+      shared_cw.bref == nullptr || shared_cw.frag_capacity < 0 || shared_cw.bound_capacity < 0)
+    return F::failure(CellError::invalid_input);
+  if (plan.total_faces < 0 || plan.faces_a < 0 || plan.faces_a > plan.total_faces)
+    return F::failure(CellError::invalid_input);
+  if (plan.edge_count < 0 || plan.edge_count > local_pools->edge_capacity ||
+      (plan.edge_count > 0 && local_pools->edges == nullptr))
+    return F::failure(CellError::invalid_input);
+  const int req_reserve_slots = 6 * (limits.max_depth + 1);
+  if (plan.reserve_base < 0 || plan.permanent_base < plan.reserve_base ||
+      plan.permanent_base - plan.reserve_base < req_reserve_slots ||
+      plan.support_count < plan.permanent_base || plan.support_count > local_pools->support_capacity)
+    return F::failure(CellError::invalid_input);
+  if (root_job.depth < 0 || root_job.depth > limits.max_depth ||
+      (root_job.sibling != 0 && root_job.sibling != 1))
+    return F::failure(CellError::invalid_input);
+  if (root_job.frag_count < 0 || root_job.frag_begin < 0 ||
+      root_job.frag_begin > shared_cw.frag_capacity ||
+      root_job.frag_count > shared_cw.frag_capacity - root_job.frag_begin)
+    return F::failure(CellError::invalid_input);
+  if (local_cw->frame_capacity < limits.max_depth + 2)
+    return F::failure(CellError::insufficient_capacity);
+  if (root_job.frag_count > local_cw->frag_capacity)
+    return F::failure(CellError::insufficient_capacity);
+
+  local_pools->support_count = plan.support_count;
+  local_pools->edge_count = plan.edge_count;
+  for (int k = 0; k < 3; ++k) {
+    const int idx = root_job.reference.def[k];
+    if (idx < 0 || idx >= plan.support_count) return F::failure(CellError::invalid_input);
+    if (idx >= plan.reserve_base && idx < plan.permanent_base)
+      local_pools->supports[idx] = root_job.ref_defs[k];
+  }
+  local_work->ws.store.planes = local_pools->supports;
+  local_work->ws.store.prefix_count = plan.support_count;
+  local_work->ws.store.used = plan.support_count;
+  local_work->ws.store.capacity = local_pools->support_capacity;
+  local_cw->reserve_base = plan.reserve_base;
+  local_cw->reserve_slots = 6 * (limits.max_depth + 1);
+  local_cw->permanent_base = plan.permanent_base;
+
+  int frag_used = 0;
+  int bound_used = 0;
+  const SoupFace* src_frags =
+      (root_job.frag_count > 0) ? (shared_cw.frag + root_job.frag_begin) : nullptr;
+  const FaceAabb* src_aabbs =
+      (shared_cw.frag_aabb != nullptr && root_job.frag_count > 0)
+          ? (shared_cw.frag_aabb + root_job.frag_begin)
+          : nullptr;
+  for (int i = 0; i < root_job.frag_count; ++i) {
+    if (src_frags[i].bounds.kind == nullptr) return F::failure(CellError::invalid_input);
+    const int bc = src_frags[i].bounds.count;
+    if (bc < 0) return F::failure(CellError::invalid_input);
+    if (bc > local_cw->bound_capacity - bound_used)
+      return F::failure(CellError::insufficient_capacity);
+    const std::ptrdiff_t diff = src_frags[i].bounds.kind - shared_cw.bkind;
+    if (diff < 0 || diff > shared_cw.bound_capacity - bc)
+      return F::failure(CellError::invalid_input);
+    const int src_off = static_cast<int>(diff);
+    const int dst_off = bound_used;
+    for (int j = 0; j < bc; ++j) {
+      local_cw->bkind[bound_used] = shared_cw.bkind[src_off + j];
+      local_cw->bindex[bound_used] = shared_cw.bindex[src_off + j];
+      local_cw->bref[bound_used] = shared_cw.bref[src_off + j];
+      ++bound_used;
+    }
+    SoupFace f = src_frags[i];
+    f.bounds.kind = &local_cw->bkind[dst_off];
+    f.bounds.index = &local_cw->bindex[dst_off];
+    f.bounds.edges = local_pools->edges;
+    f.bounds.supports = local_pools->supports;
+    local_cw->frag[frag_used] = f;
+    if (local_cw->frag_aabb != nullptr) {
+      local_cw->frag_aabb[frag_used] =
+          (src_aabbs != nullptr) ? src_aabbs[i] : aabb_unbounded();
+    }
+    ++frag_used;
+  }
+
+  CellFrame& rf = local_cw->frames[0];
+  rf.box = root_job.box;
+  rf.reference = root_job.reference;
+  for (int k = 0; k < kBoolDim; ++k) rf.w_ref[k] = root_job.w_ref[k];
+  rf.frag_begin = 0;
+  rf.frag_count = root_job.frag_count;
+  rf.depth = root_job.depth;
+  rf.sibling = root_job.sibling;
+
+  long long cells_made = 1;
+  long long frags_total = root_job.frag_count;
+  long long bounds_total = bound_used;
+  int leaf_count = 0;
+  const SupportPlane proto = local_pools->supports[0];
+  return detail_cells::run_cell_loop(
+      plan.faces_a, plan.total_faces, op, BooleanPass::count, /*collect_only=*/true,
+      /*enable_early_out=*/true, /*stop_depth=*/-1, InputAssumptions(), limits, budget, proto,
+      local_pools, local_work, local_cw, nullptr, nullptr, 0, &frag_used, &bound_used, &cells_made,
+      &frags_total, &bounds_total, nullptr, out_leaves, leaf_capacity, &leaf_count, nullptr, cdiag,
+      fail);
 }
 
 // ★ 収集済みの 1 葉を実行する入口（無確保・無スレッド）。
@@ -1305,6 +1636,9 @@ inline Fallible<int, BooleanError> execute_leaf_job(
   ctx.reference = job.reference;
   ctx.w_ref = wref;
   ctx.dim = kBoolDim;
+  ctx.face_aabbs = (shared_cw.frag_aabb != nullptr && job.frag_count > 0)
+                       ? (shared_cw.frag_aabb + job.frag_begin)
+                       : nullptr;
 
   Fallible<int, BooleanError> r =
       cell_execute(ctx, plan.faces_a, static_cast<long long>(plan.total_faces), op, pass, budget,

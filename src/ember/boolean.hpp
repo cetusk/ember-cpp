@@ -588,11 +588,12 @@ inline Fallible<int, BooleanError> cell_execute(const LocalContext& ctx, int fac
   const bool use_nnc = use_nsi && ((all_a && assumptions.nnc_a) || (all_b && assumptions.nnc_b));
 
   // ★ 保守的純整数 AABB（EMBER §4.5.5。動的確保なし、偽離隔ゼロ保証）。
-  //   use_nnc 時は対 BSP なし・分類も 1 回だけなので AABB 事前列挙のほうが重く省略する。
+  //   use_nnc の単一メッシュ葉は 1 回しか分類しないため不要。
+  //   total <= 128 は頂点ベースのタイトなスタック AABB、total > 128 はセル木由来の保守 AABB を利用する。
   constexpr int kAabbStackMax = 128;
   FaceAabb aabbs[kAabbStackMax];
-  const bool use_aabb = (!use_nnc && total <= kAabbStackMax);
-  if (use_aabb) {
+  const FaceAabb* face_aabbs = (use_nnc || total > kAabbStackMax) ? ctx.face_aabbs : nullptr;
+  if (face_aabbs == nullptr && !use_nnc && total <= kAabbStackMax) {
     for (int i = 0; i < total; ++i) {
       const SoupFace& fi = ctx.soup.faces[i];
       if (work->ws.vertices != nullptr && work->ws.vertex_capacity >= fi.bounds.count) {
@@ -614,9 +615,10 @@ inline Fallible<int, BooleanError> cell_execute(const LocalContext& ctx, int fac
         aabbs[i] = aabb_unbounded();
       }
     }
+    face_aabbs = aabbs;
   }
   LocalContext ctx_local = ctx;
-  if (use_aabb) ctx_local.face_aabbs = aabbs;
+  ctx_local.face_aabbs = face_aabbs;
 
   if (use_nsi) {
     bool nnc_published = false;
@@ -746,18 +748,38 @@ inline Fallible<int, BooleanError> cell_execute(const LocalContext& ctx, int fac
       return F::failure(BooleanError::arrangement_failed);
     }
 
+    // 面 t の頂点を o ループの外で 1 回だけ列挙して work->ws.vertices にキャッシュする
+    // （work->ws.vertices は work->arena.work_vertices と別実体で、classify_leaf まで未使用）
+    bool has_t_verts = false;
+    if (work->ws.vertices != nullptr && work->ws.vertex_capacity >= ctx.soup.faces[t].bounds.count) {
+      PolygonBounds tb = ctx.soup.faces[t].bounds;
+      tb.edges = ctx.pl.edges;
+      tb.supports = ctx.pl.supports;
+      Fallible<int, VertexEnumError> tev =
+          enumerate_vertices(ctx.pl.supports[ctx.soup.faces[t].support_index], tb,
+                             work->ws.vertices, work->ws.vertex_capacity);
+      if (tev.ok()) has_t_verts = true;
+    }
+
     for (int o = 0; o < total; ++o) {
       if (o == t) continue;  // ★ 自己面は挿入対象から除く
-      if (use_aabb && aabb_disjoint(aabbs[t], aabbs[o])) continue;  // ★ 厳密保守 AABB 離隔
+      if (face_aabbs != nullptr && aabb_disjoint(face_aabbs[t], face_aabbs[o])) continue;  // ★ 厳密保守 AABB 離隔
       CutPlaneRef osup;
       osup.kind = BoundKind::support;
       osup.index = ctx.soup.faces[o].support_index;          // ★ U3: 並び順ではなく大域索引
       osup.index_neg = ctx.soup.faces[o].support_index + 1;  // ★ 入口契約 (2)
-      Fallible<CutDim, BspError> ins = bsp_insert_other_auto(
-          &work->arena, ctx.pl.supports[ctx.soup.faces[t].support_index], ctx.pl,
-          ctx.soup.faces[t].bounds, ctx.soup.faces[o].bounds, osup,
-          &work->face_edge_ref[work->face_bound_begin[o]],   // ★ U2: 面ごとの可変長
-          ctx.soup.faces[t].id, ctx.soup.faces[o].id);       // ★ U3: 元面 ID を一意 ID に
+      Fallible<CutDim, BspError> ins =
+          has_t_verts
+              ? bsp_insert_other_auto_preenum(
+                    &work->arena, ctx.pl.supports[ctx.soup.faces[t].support_index], ctx.pl,
+                    ctx.soup.faces[t].bounds, work->ws.vertices, ctx.soup.faces[o].bounds, osup,
+                    &work->face_edge_ref[work->face_bound_begin[o]],
+                    ctx.soup.faces[t].id, ctx.soup.faces[o].id)
+              : bsp_insert_other_auto(
+                    &work->arena, ctx.pl.supports[ctx.soup.faces[t].support_index], ctx.pl,
+                    ctx.soup.faces[t].bounds, ctx.soup.faces[o].bounds, osup,
+                    &work->face_edge_ref[work->face_bound_begin[o]],
+                    ctx.soup.faces[t].id, ctx.soup.faces[o].id);
       if (!ins.ok()) {
         if (fail != nullptr) {
           fail->has_stage = true;

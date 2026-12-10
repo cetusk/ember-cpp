@@ -10,9 +10,10 @@
 
 ## 主な特徴
 
-- **固定幅純整数コア（`src/ember/*.hpp`）**: 26-bit 量子化座標と固定幅同次算術（`BoundedInt<26..225>`）。製品コアは動的確保なし・例外なし・スレッドなし・**GMP 非依存**。
-- **EMBER §4.5 最適化（Track H）**: 常時厳密の Subdivision Early-Out（§4.5.2）、浮動小数点不使用の純整数保守的 `FaceAabb` 枝刈り（§4.5.5）、厳密同側トレース枝刈り、多軸経路探索、単一走査 `BoundedInt::mul`、およびオプトイン `--assume-nsi` / `--assume-nnc`（§4.5.1）。
-- **決定的な葉並列 CLI（`ember_bool`）**: 1 パスセル木実行＋`--threads N`（スレッド数によらず `ember-soup 3` 出力がバイト単位で完全一致）、原子的保存、`--export-obj` 近似出力。
+- **固定幅純整数コア（`src/ember/*.hpp`）**: 26-bit 量子化座標と固定幅同次算術（`BoundedInt<26..225>`）。製品コアは動的確保なし・例外なし・スレッドなし・CUDA 非依存・**GMP 非依存**。
+- **EMBER §4.5 大規模最適化（Tracks H & I）**: 常時厳密の Subdivision Early-Out（§4.5.2）、純整数保守的 `FaceAabb` 枝刈り＋跨ぎ面片タイト化（§4.5.5）、誤差上界付き 2 段 IEEE-754 binary64 フィルタ（`-ffp-contract=off`）＋厳密整数フォールバック、単一走査 BSP 分割・事前頂点列挙、§4.5.4 並列木分割（直列 DFS 順とビット完全一致）、高次数極頂点向け Arena 上界緩和（128 面/極対応）、およびオプトイン `--assume-nsi` / `--assume-nnc`（§4.5.1）。
+- **オプション CUDA GPU バックエンド（`src/ember_cuda/`、`-DEMBER_ENABLE_CUDA=ON`）**: POD ビュー `GpuLeafBatchView`（`src/ember/gpu_buffers.hpp`）を消費する非再帰 GPU 葉エンジン。`nvcc --fmad=false` の厳密フィルタ＋`__umul64hi` 多倍長 `DevInt<N>`＋葉単位アトミック CPU フォールバックにより、200K 面メッシュで **最大 98.98% の GPU 葉ヒット率** と **精度劣化ゼロ（`vol6_diff=0`）** を両立。
+- **決定的な並列 CLI（`ember_bool`）**: 1 パスセル木実行＋`--threads N`（スレッド数によらず `ember-soup 3` 出力がバイト単位で完全一致）、`--gpu` 実行＋テレメトリ報告、原子的保存、`--export-obj` 近似出力。
 
 ---
 
@@ -27,7 +28,9 @@
 | **EMBER Fig. 17 相当 Ablation**（1t、Early-Out / 純整数 AABB / 多軸 / NSI+NNC） | 各 §4.5 最適化の定性的寄与を実測確認 |
 | **Thingi10K `benchmark-cases.json` 実メッシュ**（10 ペア、3K–19K 面、外部取得評価のみ） | **5 ペア（15/15 演算）GMP PASS**・誤出力 0 件（高次数 >55 面/頂点の極は `exit=capacity` で安全停止） |
 | **EMBER §6 Iterated CSG**（コア `cell_execute`、5 段斜交切削・再量子化ゼロ） | **厳密有理数体積差 `0/1`**（`46.0 ms`） |
-| **単体・CLI・変異試験** | **CTest 5/5 PASS**（警告 0 件、43 単体＋37 CLI 番人）、**24 / 24** 変異検出 |
+| **Track I 大規模 CPU・高次数極**（50K–200K 面＋`UV_pole_128`、12 vCPU） | **100K 面 2.14–2.78 s（12t）**、`UV_pole_128` U/I/S PASS（`t1==t2`・GMP `closed=1`） |
+| **オプション CUDA GPU バックエンド（`--gpu`、NVIDIA L4 `sm_89`）**（5K–200K 面、`n=0/1`） | **16 / 16 GPU 対 CPU GMP PASS**（最大 100K 面 / 180,502 ポリゴン、`vol6_diff=0`）、200K 面で **98.98% GPU ヒット**（カーネル `394.7 ms` `n=0` / `76.0 ms` `n=1`） |
+| **単体・CLI・CUDA・変異試験** | **CTest 5/5（CPU）**・**6/6（CUDA）** PASS（警告 0 件、44 単体＋37 CLI＋16 CUDA 試験）、**24 / 24** 変異検出 |
 
 詳細な実測表・内訳、および**未再現・既知制約**（1 コア SMT と論文 8c/16t の速度差、高次数極頂点の Arena 上限、CLI 厳密再入力未接続等）は **[docs/REPRODUCIBILITY.md](docs/REPRODUCIBILITY.md)** を参照してください。
 
@@ -44,12 +47,18 @@ python3 scripts/repro_paper_cases.py --bin ./build/ember_bool
 必要環境: CMake ≥ 3.16、C++17 コンパイラ（GCC/Clang）、`libgmp-dev`（検証テスト専用）。
 
 ```bash
+# CPU 専用ビルド（既定・CUDA 非依存）
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DEMBER_BUILD_TOOL=ON
 cmake --build build -j
 ctest --test-dir build --output-on-failure
+
+# オプション CUDA GPU ビルド（nvcc 必須・--fmad=false を強制）
+cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DEMBER_BUILD_TOOL=ON -DEMBER_ENABLE_CUDA=ON
+cmake --build build-cuda -j
+ctest --test-dir build-cuda --output-on-failure
 ```
 
-厳密ブーリアン演算の実行例：
+厳密ブーリアン演算の実行例（CUDA ビルド時は `--gpu` を追加可能）：
 
 ```bash
 ./build/ember_bool --op unite --a mesh_a.obj --b mesh_b.obj --out result.soup \
@@ -60,9 +69,9 @@ ctest --test-dir build --output-on-failure
 
 ## ロードマップ
 
-- **完了済（CPU 厳密コア・CLI、Tracks A–H）**: 固定幅純整数コア（`BoundedInt<26..225>`、GMP・動的確保・例外なし）、一般サイズ対応セル木＋決定的葉並列 CLI、EMBER §4.5 最適化、論文難例・Thingi10K・§6 コア Iterated CSG の独立 GMP 検証、およびブラウザ完結 WebAssembly デモ（`demo/`）。
-- **次段（CPU 完成度向上、Track I）**: 高次数 CAD 極頂点（`>55` 面/頂点）に対する Arena 最悪上界の緩和、`ember-soup 3` の CLI 厳密再入力経路（`--a-soup` / `--b-soup`）、§4.5.4 分割段並列化・§4.5.5 軸平行縮約幅算術、および物理多コア環境（4–16 コア）での Fig. 18 スケーリング実測。
-- **将来検討（GPU 対応）**: CPU での原論文再現を確立した上で GPU 高速化を検討し、CPU 厳密エンジンを正解器とした一致検証を行う方針。
+- **完了済（CPU 厳密コア・大規模最適化、Tracks A–I）**: 固定幅純整数コア（`BoundedInt<26..225>`、GMP・動的確保・例外なし）、一般サイズ対応セル木＋§4.5.4 並列木分割＋決定的葉並列 CLI、2 段 binary64 フィルタ（`-ffp-contract=off`）、高次数極頂点向け Arena 緩和（`UV_pole_128`）、GPU 互換 POD バッファ（`src/ember/gpu_buffers.hpp`）、論文難例・Thingi10K・§6 コア Iterated CSG の独立 GMP 検証、およびブラウザ完結 WebAssembly デモ（`demo/`）。
+- **完了済（オプション CUDA GPU バックエンド・厳密一致検証、Stages 2–3）**: 独立 `src/ember_cuda/` バックエンド（`-DEMBER_ENABLE_CUDA=ON`, `--fmad=false`）、厳密多倍長 `DevInt<N>`、反復 GPU BSP＋マンハッタン経路追跡、葉単位アトミック CPU フォールバック、CLI `--gpu`、CTest `cuda_unit`（6/6 PASS）、および NVIDIA L4（`sm_89`）での 100K–200K 面ベンチマークと独立 GMP 厳密一致検証。
+- **次段（全体スループット向上・Iterated CSG CLI 接続）**: `ember-soup 3` の CLI 厳密再入力経路（`--a-soup` / `--b-soup`）、プロセスごとの CUDA 初期化（約 220 ms）や OBJ/soup 文字列 I/O を省く常駐ライブラリ API・バイナリ I/O 化、および多入力一般 WNV（`dim > 2`）・属性引き継ぎの検討。
 
 ---
 

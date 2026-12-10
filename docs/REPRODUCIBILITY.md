@@ -15,12 +15,13 @@ All test outputs below were verified with an **independent GMP rational oracle**
 
 | Suite | Cases / Ops | Exactness Result | Determinism |
 | --- | --- | --- | --- |
-| **Core & Tool CTest Suite** | 5/5 CTest targets (43 unit + 37 CLI sentinels, `a0_gmp_differential`) | **100% PASS** (0 compiler warnings, Release+Ninja) | Deterministic |
+| **Core, Tool & CUDA CTest Suite** | 5/5 CPU CTest + 6/6 CUDA CTest (44 unit + 37 CLI sentinels + 16 CUDA tests, `a0_gmp_differential`) | **100% PASS** (0 compiler warnings, Release+Ninja, `--fmad=false`) | Deterministic |
 | **Mutation Suite** | Track A (`M1`–`M17`) + Track B (`B1`–`B7`) | **24 / 24 mutations detected** | — |
 | **EMBER §5.4 Stress Suite** (`Fig. 23a–e`, `Fig. 24` 10×10 & 20×20 beams, `Fig. 25a/25b` 20 coplanar cubes) | 9 cases × 3 ops = **27 / 27 ops** | **27 / 27 GMP PASS** (`geom=1, U+I==A+B:1, S+I==A:1`) | `t1 == t2` SHA-256 identical |
 | **Large-Scale Curved Suite** (`L1`–`L6`: 1,024–5,120 tris, geodesic spheres, genus-1 tori, UV pole) | 6 cases × 3 ops = **18 / 18 ops** | **18 / 18 GMP PASS** | `t1 == t2 == NSI+NNC` SHA-256 identical |
 | **Thingi10K `benchmark-cases.json`** (10 real pairs, 3,026–18,886 tris, externally fetched for testing only) | 5 pairs all-3-ops (**15 / 15 ops**), 4 larger pairs (`intersect`/`subtract`) | **15 / 15 GMP PASS** (0 silent errors; high-valence >55-fan CAD poles fail-closed with `exit=capacity`) | `default == NSI+NNC` SHA-256 identical |
 | **EMBER §6 Iterated CSG** (core `cell_execute`, 5 sequential overlapping slanted prism cuts, zero re-quantization) | 5 chained exact plane-based cuts | **Exact rational volume diff `0/1`** vs direct `M0 \ (C1 ∪ … ∪ C5)` (`46.0 ms`) | Exact |
+| **Stage 2/3 CUDA GPU vs CPU Exactness** (`Torus_5K`/`10K`/`50K`/`100K`, `n=0/1`, NVIDIA L4 `sm_89`) | 16 large-scale GPU-vs-CPU comparisons (up to 180,502 output polygons) | **16 / 16 GMP PASS** (`geom=(1,1) closed=(1,1) vol6_diff=0`, identical polygon counts) | Exact |
 
 ---
 
@@ -74,7 +75,25 @@ Using exact `id_a`, `id_b`, `transform_a`, and `transform_b` entries from EMBER'
 
 ---
 
-## 5. Reproduce Locally in One Command
+## 5. Stage 1–3 Large-Scale CPU (12 vCPU) & Optional CUDA GPU (`NVIDIA L4 sm_89`) Benchmarks
+
+Measured on Linux x86_64 (**12 vCPU**, 52 GiB RAM, **NVIDIA L4 `sm_89` 22.0 GB VRAM**, CUDA 13.0, `nvcc --fmad=false`, `g++ 13.3.0 -O3 -DNDEBUG -ffp-contract=off`):
+
+| Mesh (Total Tris) | Mode | CPU 1t | CPU 12t | GPU + 12t (Total CLI) | vs 1t / 12t | GPU Hit % | GPU Kernel | H2D+D2H | CPU Fallback | GMP Check |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `Torus_5K` (5,120) | `n=0` | 780.0 ms | **210.7 ms** | 476.6 ms | 1.64× / 0.44× | 94.98% | 31.4 ms | 1.4 ms | 50.0 ms | U/I/S `vol6_diff=0` |
+| `Torus_10K` (10,240) | `n=0` | 1,312.3 ms | **357.5 ms** | 609.7 ms | 2.15× / 0.59× | 97.19% | 43.1 ms | 2.3 ms | 84.1 ms | U/I/S `vol6_diff=0` |
+| `Torus_20K` (20,480) | `n=0` | 2,414.4 ms | **721.3 ms** | 872.7 ms | 2.77× / 0.83× | 97.69% | 65.8 ms | 4.1 ms | 113.6 ms | PASS |
+| `Torus_50K` (51,200) | `n=0` | 4,978.8 ms | **1,448.8 ms** | 1,536.6 ms | 3.24× / 0.94× | 98.31% | 125.7 ms | 8.6 ms | 167.5 ms | `vol6_diff=0` (89,558p) |
+| `Torus_100K` (102,400) | `n=0` | 9,153.5 ms | 2,783.0 ms | **2,596.9 ms** | **3.52× / 1.07×** | **98.59%** | **215.4 ms** | 16.3 ms | 221.8 ms | `vol6_diff=0` (180,502p) |
+| `Torus_200K` (204,800) | `n=0` | — | 5,296.6 ms | **4,753.4 ms** | **— / 1.11×** | **98.98%** | **394.7 ms** | 30.5 ms | 385.4 ms | 18,166 / 18,353 GPU leaves |
+| `Torus_200K` (204,800) | `n=1` | 7,994.6 ms | **4,095.3 ms** | 4,368.1 ms | 1.83× / 0.94× | **98.98%** | **76.0 ms** | 21.3 ms | 375.0 ms | `vol6_diff=0` verified up to 100K |
+
+> **Honest Bottleneck Note**: Every CLI subprocess pays one-time CUDA context initialization (~220 ms) plus CPU OBJ parsing, cell-tree construction, and lossless `.soup` text serialization. Consequently, 12-core Track I CPU wins end-to-end wall-clock on 5K–50K meshes, while GPU overtakes 12-core CPU at 100K–200K triangles in general PWN (`n=0`) mode (pure GPU leaf kernel is `394.7 ms` for 204,800 tris `n=0` and `76.0 ms` for `n=1`).
+
+---
+
+## 6. Reproduce Locally in One Command
 
 After building `ember_bool` in Release mode, run the bundled self-contained reproduction script (Python 3 standard library only; generates Fig. 23a–e, Fig. 24 10×10, and Fig. 25a synthetically on the fly):
 
@@ -87,10 +106,9 @@ python3 scripts/repro_paper_cases.py --bin ./build/ember_bool
 
 ---
 
-## 6. Explicit Scope & Known Limitations (Not Yet Reproduced)
+## 7. Explicit Scope & Known Limitations (Not Yet Reproduced)
 
-1. **Absolute throughput vs. paper (i9-9900K, 8c/16t, ~1.6 ms geometric mean on Thingi10K)**: `ember-cpp` reproduces the exactness and §4.5 algorithmic mechanisms, but currently runs slower per face due to (a) 1-core/2-SMT measurement hardware, (b) serial subdivision (`whole_build_leaves` is not yet work-stealing parallel per §4.5.4), and (c) absence of compile-time reduced-width axis-aligned arithmetic specializations (§4.5.5).
-2. **High-valence CAD vertex poles (> ~55 triangles meeting at one vertex)**: The fixed-capacity `BooleanArena` (`src/ember_tool/arena.hpp`) enforces a worst-case quadratic BSP node bound, causing cells with > ~55 inseparable pole triangles to fail closed (`exit=capacity`).
-3. **CLI exact soup re-input (§6 Iterated CSG)**: Lossless plane-based iterated CSG is verified at the C++ core level (`ember::cell_execute`), while `--a-soup` / `--b-soup` CLI flags for reading `ember-soup 3` directly are not yet wired.
-4. **Multi-input general WNV (`dim > 2`) and attribute transfer (Fig. 20–21)**: Currently scoped to binary Booleans (`dim = 2`).
-5. **Physical multi-core scaling (Fig. 18)**: Not yet measured on a dedicated 8+ physical core Linux host.
+1. **Per-process CUDA cold-start & text I/O overhead**: In single-shot CLI invocations, CUDA context initialization (~220 ms) and CPU OBJ parsing / `.soup` text formatting dominate small/medium meshes (`<=50K` tris); a persistent library/server API and binary serialization would expose the pure GPU leaf speedup (`76–395 ms` on 200K tris).
+2. **CLI exact soup re-input (§6 Iterated CSG)**: Lossless plane-based iterated CSG is verified at the C++ core level (`ember::cell_execute`), while `--a-soup` / `--b-soup` CLI flags for reading `ember-soup 3` directly are not yet wired.
+3. **Multi-input general WNV (`dim > 2`) and attribute transfer (Fig. 20–21)**: Currently scoped to binary Booleans (`dim = 2`).
+4. **Full 200-pair Thingi10K paper sweep**: Verified on 10 sampled Thingi10K pairs plus synthetic `UV_pole_128` (128-valence pole); full 200-pair sweep with relaxed Track I deferred arena sizing remains future benchmarking work.

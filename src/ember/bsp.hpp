@@ -268,15 +268,8 @@ inline PolygonBounds leaf_bounds(const BspArena& ar, const PlaneArrays& pl, int 
   return pb;
 }
 
-inline SplitWork make_work(const BspArena& ar) {
-  SplitWork w;
-  w.vertices = ar.work_vertices;
-  w.signs = ar.work_signs;
-  w.capacity = ar.work_capacity;
-  return w;
-}
-
 // 葉を切断平面 s で分ける。crossing でなければ何もしない（新しい葉を作らない）。
+// ★ 単一走査版: 頂点列挙と分類を 1 回だけ実施し、work_signs から両子の境界列を直接書き出す。
 // 戻り値: 1 = 分けた / 0 = 分けなかった
 template <class C>
 inline Fallible<int, BspError> split_leaf_typed(BspArena* ar, const SupportPlane& S,
@@ -284,46 +277,80 @@ inline Fallible<int, BspError> split_leaf_typed(BspArena* ar, const SupportPlane
                                                 const CutPlaneRef& s) {
   using F = Fallible<int, BspError>;
   const PolygonBounds pb = leaf_bounds(*ar, pl, leaf);
-  SplitWork work = make_work(*ar);
-  BoundOut probe_neg, probe_pos;
-  probe_neg.kind = nullptr; probe_neg.index = nullptr; probe_neg.capacity = 0;
-  probe_pos = probe_neg;
-  SplitInfo info;
-  // 1 回目: 容量 0 で必要数だけを得る（A3 の契約。出力は書かれない）
-  Fallible<int, SplitError> probe =
-      split_polygon(S, pb, cut, s.index, s.index_neg, work, probe_neg, probe_pos, &info);
-  if (!probe.ok() && !info.valid) {
-    if (probe.has_error(SplitError::insufficient_workspace))
-      return F::failure(BspError::work_capacity);
-    if (probe.has_error(SplitError::no_unique_intersection))
-      return F::failure(BspError::no_unique_intersection);
-    return F::failure(BspError::invalid_input);
+  const int n = pb.count;
+  if (n < 3) return F::failure(BspError::invalid_input);
+  if (ar->work_capacity < n) return F::failure(BspError::work_capacity);
+  const Fallible<int, VertexEnumError> ev =
+      enumerate_vertices(S, pb, ar->work_vertices, ar->work_capacity);
+  if (!ev.ok()) return F::failure(BspError::no_unique_intersection);
+
+  int cnt_neg = 0, cnt_pos = 0;
+  for (int i = 0; i < n; ++i) {
+    const int c = classify(ar->work_vertices[i].point(), cut);
+    ar->work_signs[i] = static_cast<signed char>(c < 0 ? -1 : (c > 0 ? 1 : 0));
+    if (c < 0) ++cnt_neg;
+    else if (c > 0) ++cnt_pos;
   }
-  if (info.kind != PolygonCut::crossing) return F::success(0);  // 新しい葉を作らない
+  if (cnt_neg == 0 || cnt_pos == 0) return F::success(0);  // crossing でない → 新しい葉を作らない
+
+  int need_neg = 0, need_pos = 0;
+  for (int i = 0; i < n; ++i) {
+    const int a = ar->work_signs[detail_a3::prev_index(i, n)], b = ar->work_signs[i];
+    if (a < 0 || b < 0) ++need_neg;
+    if (a > 0 || b > 0) ++need_pos;
+  }
+  ++need_neg;
+  ++need_pos;
 
   // ★ 加算の【前】に、残容量で順に確かめる（int の加算で溢れないように）
   if (ar->bound_count < 0 || ar->bound_count > ar->bound_capacity ||
       ar->node_count < 0 || ar->node_count > ar->node_capacity)
     return F::failure(BspError::invalid_input);
   int remain = ar->bound_capacity - ar->bound_count;  // 0 以上
-  if (remain < info.negative_bounds) return F::failure(BspError::bound_capacity);
-  remain -= info.negative_bounds;
-  if (remain < info.positive_bounds) return F::failure(BspError::bound_capacity);
+  if (remain < need_neg) return F::failure(BspError::bound_capacity);
+  remain -= need_neg;
+  if (remain < need_pos) return F::failure(BspError::bound_capacity);
   if (ar->node_capacity - ar->node_count < 2) return F::failure(BspError::node_capacity);
-  // ここまで来れば、両者の和は bound_capacity 以下なので溢れない
-  const int need = info.negative_bounds + info.positive_bounds;
+  const int need = need_neg + need_pos;
 
   BoundOut on, op;
   on.kind = ar->bound_kind + ar->bound_count;
   on.index = ar->bound_index + ar->bound_count;
-  on.capacity = info.negative_bounds;
-  op.kind = on.kind + info.negative_bounds;
-  op.index = on.index + info.negative_bounds;
-  op.capacity = info.positive_bounds;
-  SplitInfo info2;
-  Fallible<int, SplitError> r =
-      split_polygon(S, pb, cut, s.index, s.index_neg, work, on, op, &info2);
-  if (!r.ok()) return F::failure(BspError::invalid_input);
+  on.capacity = need_neg;
+  op.kind = on.kind + need_neg;
+  op.index = on.index + need_neg;
+  op.capacity = need_pos;
+
+  for (int pass = 0; pass < 2; ++pass) {
+    const bool negative_side = (pass == 0);
+    const BoundOut& o = negative_side ? on : op;
+    const int cut_index = negative_side ? s.index : s.index_neg;
+    int start = -1;
+    for (int i = 0; i < n && start < 0; ++i) {
+      const int a = ar->work_signs[detail_a3::prev_index(i, n)], b = ar->work_signs[i];
+      const bool keep = negative_side ? (a < 0 || b < 0) : (a > 0 || b > 0);
+      if (keep) start = i;
+    }
+    int cursor = (start < 0) ? 0 : start;
+    int w = 0;
+    for (int k = 0; k < n; ++k) {
+      const int i = cursor;
+      ++cursor;
+      if (cursor == n) cursor = 0;
+      const int a = ar->work_signs[detail_a3::prev_index(i, n)], b = ar->work_signs[i];
+      const bool keep = negative_side ? (a < 0 || b < 0) : (a > 0 || b > 0);
+      if (!keep) continue;
+      o.kind[w] = pb.kind[i];
+      o.index[w] = pb.index[i];
+      ++w;
+      const bool exit_edge = negative_side ? (b >= 0) : (b <= 0);
+      if (exit_edge) {
+        o.kind[w] = BoundKindOf<C>::value;
+        o.index[w] = cut_index;
+        ++w;
+      }
+    }
+  }
 
   const int lo = ar->node_count, hi = ar->node_count + 1;
   const bool was_valid = ar->nodes[leaf].valid;
@@ -331,13 +358,13 @@ inline Fallible<int, BspError> split_leaf_typed(BspArena* ar, const SupportPlane
   L.plane_kind = BoundKind::support; L.plane_index = -1;
   L.left = -1; L.right = -1;
   L.bounds_begin = ar->bound_count;
-  L.bounds_count = info.negative_bounds;
+  L.bounds_count = need_neg;
   L.valid = was_valid;                     // ★ 無効印は両子へ継承する
   BspNode& R = ar->nodes[hi];
   R.plane_kind = BoundKind::support; R.plane_index = -1;
   R.left = -1; R.right = -1;
-  R.bounds_begin = ar->bound_count + info.negative_bounds;
-  R.bounds_count = info.positive_bounds;
+  R.bounds_begin = ar->bound_count + need_neg;
+  R.bounds_count = need_pos;
   R.valid = was_valid;
   ar->bound_count += need;
   ar->node_count += 2;
@@ -471,6 +498,46 @@ inline BspError error_of(const Fallible<int, BspError>& r) {
 // ★ 作業域の契約: **work と signs は【ともに】work_capacity 要素**あること。
 //   検査するのは work_capacity < in.count の 1 つだけで、signs の長さは検査しない。
 //   （BspArena 経由なら work_vertices / work_signs が同じ work_capacity を共有する。）
+// 既列挙済み頂点列 verts[0..in.count-1] から初期線分を抽出する（重複 enumerate_vertices 省略）
+inline Fallible<int, BspError> extract_segment_from_verts(Segment* out, const SupportPlane& S,
+                                                          const PlaneArrays& pl,
+                                                          const PolygonBounds& in,
+                                                          const CutPlaneRef& s,
+                                                          const VertexSlot* verts,
+                                                          signed char* signs) {
+  using F = Fallible<int, BspError>;
+  out->state = SegState::empty;
+  const int n = in.count;
+  int cnt_neg = 0, cnt_pos = 0, cnt_zero = 0;
+  for (int i = 0; i < n; ++i) {
+    const int c = detail_a4::classify_any(verts[i].point(), pl, s.kind, s.index);
+    signs[i] = static_cast<signed char>(c < 0 ? -1 : (c > 0 ? 1 : 0));
+    if (c < 0) ++cnt_neg;
+    else if (c > 0) ++cnt_pos;
+    else ++cnt_zero;
+  }
+  if (cnt_zero == 0 && (cnt_neg == 0 || cnt_pos == 0)) return F::success(0);  // 厳密同側 C1
+  int found = 0;
+  for (int i = 0; i < n && found < 2; ++i) {
+    if (signs[i] != 0) continue;
+    if (found == 0) out->a.assign(verts[i].point()); else out->b.assign(verts[i].point());
+    ++found;
+  }
+  for (int i = 0; i < n && found < 2; ++i) {
+    const int a = signs[detail_a3::prev_index(i, n)], b = signs[i];
+    if (!((a < 0 && b > 0) || (a > 0 && b < 0))) continue;
+    Fallible<HomogeneousPoint, IntersectError> m =
+        detail_a4::meet(S, pl, s.kind, s.index, in.kind[i], in.index[i]);
+    if (!m.ok()) return F::failure(BspError::no_unique_intersection);
+    if (found == 0) out->a.assign(m.value()); else out->b.assign(m.value());
+    ++found;
+  }
+  if (found == 0) return F::success(0);                                     // C1
+  if (found == 1) { out->state = SegState::point; return F::success(0); }  // C2
+  out->state = SegState::segment;                                           // C3（正の長さ）
+  return F::success(0);
+}
+
 inline Fallible<int, BspError> extract_segment(Segment* out, const SupportPlane& S,
                                                const PlaneArrays& pl, const PolygonBounds& in,
                                                const CutPlaneRef& s, VertexSlot* work,
@@ -482,32 +549,7 @@ inline Fallible<int, BspError> extract_segment(Segment* out, const SupportPlane&
   if (work_capacity < n) return F::failure(BspError::work_capacity);
   Fallible<int, VertexEnumError> ev = enumerate_vertices(S, in, work, work_capacity);
   if (!ev.ok()) return F::failure(BspError::no_unique_intersection);
-  for (int i = 0; i < n; ++i) {
-    const int c = detail_a4::classify_any(work[i].point(), pl, s.kind, s.index);
-    signs[i] = static_cast<signed char>(c < 0 ? -1 : (c > 0 ? 1 : 0));
-  }
-  int found = 0;
-  // 1) 零の頂点をそのまま採る（★ 一度だけ。交点を作り直さない）
-  for (int i = 0; i < n && found < 2; ++i) {
-    if (signs[i] != 0) continue;
-    if (found == 0) out->a.assign(work[i].point()); else out->b.assign(work[i].point());
-    ++found;
-  }
-  // 2) 厳密な異符号の辺だけ、新しい交点を作る
-  //    境界 i の端点は頂点 i-1 と頂点 i（A2 の固定順）
-  for (int i = 0; i < n && found < 2; ++i) {
-    const int a = signs[detail_a3::prev_index(i, n)], b = signs[i];
-    if (!((a < 0 && b > 0) || (a > 0 && b < 0))) continue;
-    Fallible<HomogeneousPoint, IntersectError> m =
-        detail_a4::meet(S, pl, s.kind, s.index, in.kind[i], in.index[i]);
-    if (!m.ok()) return F::failure(BspError::no_unique_intersection);
-    if (found == 0) out->a.assign(m.value()); else out->b.assign(m.value());
-    ++found;
-  }
-  if (found == 0) return F::success(0);                       // C1
-  if (found == 1) { out->state = SegState::point; return F::success(0); }  // C2
-  out->state = SegState::segment;                             // C3（正の長さ）
-  return F::success(0);
+  return extract_segment_from_verts(out, S, pl, in, s, work, signs);
 }
 
 // ---- 相手 1 枚を t の BSP へ入れる --------------------------------------------
@@ -574,6 +616,60 @@ inline Fallible<CutDim, BspError> bsp_insert_other(BspArena* ar, const SupportPl
 // 相手の支持平面に対する t の全頂点の分類が零なら共平面とする。
 // 共通の一意 ID の大小で、どちら側を無効化するかを決める。
 // ★ other_support.kind は support（相手の支持平面）であること。
+// 既列挙済みの t 頂点列を受け取り、非共平面経路の重複頂点列挙（2 回/面対）を完全に省く高速入口。
+// ★ t_verts は ar->work_vertices と重なってはならない（共平面経路・分割で work_vertices を使うため）。
+inline Fallible<CutDim, BspError> bsp_insert_other_auto_preenum(
+    BspArena* ar, const SupportPlane& S, const PlaneArrays& pl, const PolygonBounds& t,
+    const VertexSlot* t_verts, const PolygonBounds& other, const CutPlaneRef& other_support,
+    const CutPlaneRef* other_edge_refs, long long t_id, long long other_id) {
+  using F = Fallible<CutDim, BspError>;
+  if (other_support.kind != BoundKind::support) return F::failure(BspError::invalid_input);
+  if (t.count < 3 || t_verts == nullptr) return F::failure(BspError::invalid_input);
+  if (ar->work_capacity < t.count) return F::failure(BspError::work_capacity);
+  const SupportPlane& osp = pl.supports[other_support.index];
+  int cnt_neg = 0, cnt_pos = 0, cnt_zero = 0;
+  for (int i = 0; i < t.count; ++i) {
+    const int c = classify(t_verts[i].point(), osp);
+    ar->work_signs[i] = static_cast<signed char>(c < 0 ? -1 : (c > 0 ? 1 : 0));
+    if (c < 0) ++cnt_neg;
+    else if (c > 0) ++cnt_pos;
+    else ++cnt_zero;
+  }
+  // 厳密同側 → 非共平面かつ交差なし（C1）を即決
+  if (cnt_zero == 0 && (cnt_neg == 0 || cnt_pos == 0)) return F::success(CutDim::none);
+  if (cnt_zero == t.count) {
+    return bsp_insert_other(ar, S, pl, t, other, other_support, other_edge_refs, true,
+                            t_id > other_id);
+  }
+  // 非共平面: 既に分類済みの ar->work_signs と t_verts から線分を直接抽出
+  Segment seg;
+  seg.state = SegState::empty;
+  int found = 0;
+  for (int i = 0; i < t.count && found < 2; ++i) {
+    if (ar->work_signs[i] != 0) continue;
+    if (found == 0) seg.a.assign(t_verts[i].point()); else seg.b.assign(t_verts[i].point());
+    ++found;
+  }
+  for (int i = 0; i < t.count && found < 2; ++i) {
+    const int a = ar->work_signs[detail_a3::prev_index(i, t.count)], b = ar->work_signs[i];
+    if (!((a < 0 && b > 0) || (a > 0 && b < 0))) continue;
+    Fallible<HomogeneousPoint, IntersectError> m =
+        detail_a4::meet(S, pl, other_support.kind, other_support.index, t.kind[i], t.index[i]);
+    if (!m.ok()) return F::failure(BspError::no_unique_intersection);
+    if (found == 0) seg.a.assign(m.value()); else seg.b.assign(m.value());
+    ++found;
+  }
+  if (found == 0) return F::success(CutDim::none);
+  seg.state = (found == 1) ? SegState::point : SegState::segment;
+  Fallible<int, BspError> c = clip_segment_to_polygon(&seg, S, pl, other_support, other);
+  if (!c.ok()) return F::failure(error_of(c));
+  if (seg.state == SegState::empty) return F::success(CutDim::none);
+  if (seg.state == SegState::point) return F::success(CutDim::point);
+  Fallible<int, BspError> r = bsp_add_segment(ar, S, pl, seg, other_support);
+  if (!r.ok()) return F::failure(error_of(r));
+  return F::success(CutDim::segment);
+}
+
 inline Fallible<CutDim, BspError> bsp_insert_other_auto(BspArena* ar, const SupportPlane& S,
                                                         const PlaneArrays& pl,
                                                         const PolygonBounds& t,
@@ -592,7 +688,22 @@ inline Fallible<CutDim, BspError> bsp_insert_other_auto(BspArena* ar, const Supp
   for (int i = 0; i < t.count && coplanar; ++i)
     if (classify(ar->work_vertices[i].point(), pl.supports[other_support.index]) != 0)
       coplanar = false;
-  return bsp_insert_other(ar, S, pl, t, other, other_support, other_edge_refs, coplanar,
+  if (!coplanar) {
+    Segment seg;
+    Fallible<int, BspError> e =
+        extract_segment_from_verts(&seg, S, pl, t, other_support, ar->work_vertices,
+                                   ar->work_signs);
+    if (!e.ok()) return F::failure(error_of(e));
+    if (seg.state == SegState::empty) return F::success(CutDim::none);
+    Fallible<int, BspError> c = clip_segment_to_polygon(&seg, S, pl, other_support, other);
+    if (!c.ok()) return F::failure(error_of(c));
+    if (seg.state == SegState::empty) return F::success(CutDim::none);
+    if (seg.state == SegState::point) return F::success(CutDim::point);
+    Fallible<int, BspError> r = bsp_add_segment(ar, S, pl, seg, other_support);
+    if (!r.ok()) return F::failure(error_of(r));
+    return F::success(CutDim::segment);
+  }
+  return bsp_insert_other(ar, S, pl, t, other, other_support, other_edge_refs, true,
                           t_id > other_id);
 }
 

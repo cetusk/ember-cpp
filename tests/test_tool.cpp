@@ -31,6 +31,7 @@
 //   ★ 「実装した」と「検証した」を混ぜない。
 // ★ 辺の対合検査は【端点完全一致方式で T 頂点に未対応】なので、切断が入らない配置でだけ使う。
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
@@ -51,6 +52,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "ember/gpu_buffers.hpp"
 #include "ember_tool/fp_guard.hpp"
 #include "ember_tool/run.hpp"
 #include "ember_tool/soup_io.hpp"
@@ -3740,6 +3742,364 @@ void t_paper_opt_invariance() {
   if (all) bump("tool_paper_opt_invariance");
 }
 
+// ---- Track I: 大規模最適化・並列木分割決定性・GPU POD バッファ契約 ----------------
+void t_trackI_parallel_tree_and_gpu_buffers() {
+  bool all = true;
+
+  // (1) gpu_buffers.hpp: POD pack/unpack 厳密保存と AABB 補助関数
+  {
+    ember::BoundedInt<55> a, b, c;
+    ember::BoundedInt<83> d;
+    bool mk = true;
+    mk = ember::BoundedInt<55>::try_from_i64(123456789012345LL, a) && mk;
+    mk = ember::BoundedInt<55>::try_from_i64(-98765432109876LL, b) && mk;
+    mk = ember::BoundedInt<55>::try_from_i64(55555555555555LL, c) && mk;
+    const std::uint64_t raw_d[2] = {0xfedcba9876543210ULL, 0xfffffffffffc1234ULL};
+    mk = ember::BoundedInt<83>::try_from_limbs(raw_d, 2, d) && mk;
+    all = CHECK(mk) && all;
+    auto sp = ember::Entry::make_plane(a, b, c, d);
+    all = CHECK(sp.ok()) && all;
+    if (sp.ok()) {
+      const ember::GpuSupportPlane gp = ember::pack_support_plane(sp.value());
+      auto up = ember::unpack_support_plane(gp);
+      all = CHECK(up.ok()) && all;
+      if (up.ok()) {
+        all = CHECK(up.value().a().raw_limb(0) == sp.value().a().raw_limb(0)) && all;
+        all = CHECK(up.value().b().raw_limb(0) == sp.value().b().raw_limb(0)) && all;
+        all = CHECK(up.value().c().raw_limb(0) == sp.value().c().raw_limb(0)) && all;
+        all = CHECK(up.value().d().raw_limb(0) == sp.value().d().raw_limb(0)) && all;
+        all = CHECK(up.value().d().raw_limb(1) == sp.value().d().raw_limb(1)) && all;
+      }
+      ember::CellLeafJob job(sp.value());
+      job.box.lo[0] = -10; job.box.hi[0] = 20;
+      job.box.lo[1] = -30; job.box.hi[1] = 40;
+      job.box.lo[2] = -50; job.box.hi[2] = 60;
+      for (int k = 0; k < 6; ++k) job.box.face[k] = 100 + k;
+      for (int k = 0; k < 3; ++k) job.reference.def[k] = 200 + k;
+      job.w_ref[0] = 1; job.w_ref[1] = -2;
+      job.frag_begin = 7; job.frag_count = 13; job.depth = 5; job.sibling = 1;
+      const ember::GpuLeafTask gt = ember::pack_leaf_task(job);
+      all = CHECK(gt.box.lo[0] == -10 && gt.box.hi[2] == 60 && gt.box.bounded == 1) && all;
+      all = CHECK(gt.box_face[5] == 105 && gt.ref_def[2] == 202) && all;
+      all = CHECK(gt.w_ref[0] == 1 && gt.w_ref[1] == -2) && all;
+      all = CHECK(gt.frag_begin == 7 && gt.frag_count == 13 && gt.depth == 5 && gt.sibling == 1) &&
+            all;
+    }
+
+    ember::FaceAabb fa = ember::aabb_unbounded();
+    fa.lo[0] = 0; fa.hi[0] = 10; fa.lo[1] = 0; fa.hi[1] = 10; fa.lo[2] = 0; fa.hi[2] = 10;
+    fa.bounded = true;
+    const ember::GpuAabb ga = ember::pack_aabb(fa);
+    const ember::FaceAabb fa2 = ember::unpack_aabb(ga);
+    all = CHECK(fa2.bounded && fa2.lo[0] == 0 && fa2.hi[0] == 10) && all;
+    ember::GpuAabb gb = ga;
+    gb.lo[0] = 11; gb.hi[0] = 20;
+    all = CHECK(ember::gpu_aabb_disjoint(ga, gb)) && all;
+    all = CHECK(!ember::gpu_aabb_disjoint(ga, ga)) && all;
+    all = CHECK(ember::gpu_aabb_split_side(ga, 0, 10) == -1) && all;
+    all = CHECK(ember::gpu_aabb_split_side(gb, 0, 10) == 1) && all;
+    all = CHECK(ember::gpu_aabb_split_side(ga, 0, 5) == 0) && all;
+    all = CHECK(ember::gpu_aabb_split_side(ga, -1, 5) == 0) && all;
+    all = CHECK(ember::gpu_aabb_split_side(ga, 3, 5) == 0) && all;
+
+    // pack_edge_plane + unpack_support_plane の異常系（退化・範囲外）
+    auto ep0 = ember::Entry::make_point(0, 0, 0);
+    auto ep1 = ember::Entry::make_point(10, 0, 0);
+    auto ep2 = ember::Entry::make_point(0, 10, 0);
+    if (ep0.ok() && ep1.ok() && ep2.ok()) {
+      auto tp = ember::triangle_planes_from_points(ep0.value(), ep1.value(), ep2.value());
+      all = CHECK(tp.ok()) && all;
+      if (tp.ok()) {
+        const ember::EdgePlane& e0 = tp.value().edge(0);
+        const ember::GpuEdgePlane ge = ember::pack_edge_plane(e0);
+        all = CHECK(static_cast<std::int64_t>(ge.a) ==
+                    static_cast<std::int64_t>(e0.a().raw_limb(0))) && all;
+        all = CHECK(static_cast<std::int64_t>(ge.b) ==
+                    static_cast<std::int64_t>(e0.b().raw_limb(0))) && all;
+        all = CHECK(static_cast<std::int64_t>(ge.c) ==
+                    static_cast<std::int64_t>(e0.c().raw_limb(0))) && all;
+        all = CHECK(ge.axis == static_cast<std::int32_t>(e0.axis())) && all;
+        all = CHECK(ge.d == static_cast<std::int64_t>(e0.d().raw_limb(0))) && all;
+      }
+    }
+    {
+      ember::GpuSupportPlane deg = {0, 0, 0, 0, 0};
+      auto r_deg = ember::unpack_support_plane(deg);
+      all = CHECK(!r_deg.ok()) && all;
+      ember::GpuSupportPlane oor = {std::numeric_limits<std::int64_t>::max(), 0, 0, 0, 0};
+      auto r_oor = ember::unpack_support_plane(oor);
+      all = CHECK(!r_oor.ok()) && all;
+    }
+  }
+
+  // (2) 高価数極メッシュでの defer_leaf_bsp 遅延容量導出（1 頂点に 96 面が集まる双角錐）
+  {
+    const int N = 96;
+    std::vector<ember::TriangleInput> qa, qb;
+    qa.reserve(static_cast<std::size_t>(2 * N));
+    const std::int64_t R = 10000;
+    const std::int64_t H = 10000;
+    std::vector<std::int64_t> rx(static_cast<std::size_t>(N)), ry(static_cast<std::size_t>(N));
+    const double kPi2 = 6.28318530717958647692;
+    for (int i = 0; i < N; ++i) {
+      const double ang = kPi2 * static_cast<double>(i) / static_cast<double>(N);
+      rx[static_cast<std::size_t>(i)] = static_cast<std::int64_t>(std::llround(R * std::cos(ang)));
+      ry[static_cast<std::size_t>(i)] = static_cast<std::int64_t>(std::llround(R * std::sin(ang)));
+    }
+    for (int i = 0; i < N; ++i) {
+      const int j = (i + 1) % N;
+      ember::TriangleInput top = {{{0, 0, H},
+                                   {rx[static_cast<std::size_t>(i)], ry[static_cast<std::size_t>(i)], 0},
+                                   {rx[static_cast<std::size_t>(j)], ry[static_cast<std::size_t>(j)], 0}}};
+      ember::TriangleInput bot = {{{0, 0, -H},
+                                   {rx[static_cast<std::size_t>(j)], ry[static_cast<std::size_t>(j)], 0},
+                                   {rx[static_cast<std::size_t>(i)], ry[static_cast<std::size_t>(i)], 0}}};
+      qa.push_back(top);
+      qa.push_back(bot);
+    }
+    // 箱 B（極を貫通しない中央寄りの箱）
+    const std::int64_t bx0 = -4000, bx1 = 12000, by0 = -4000, by1 = 4000, bz0 = -4000, bz1 = 4000;
+    const std::int64_t bv[8][3] = {
+        {bx0, by0, bz0}, {bx1, by0, bz0}, {bx1, by1, bz0}, {bx0, by1, bz0},
+        {bx0, by0, bz1}, {bx1, by0, bz1}, {bx1, by1, bz1}, {bx0, by1, bz1},
+    };
+    const int bf[12][3] = {
+        {0, 2, 1}, {0, 3, 2}, {4, 5, 6}, {4, 6, 7}, {0, 1, 5}, {0, 5, 4},
+        {2, 3, 7}, {2, 7, 6}, {1, 2, 6}, {1, 6, 5}, {3, 0, 4}, {3, 4, 7},
+    };
+    for (int f = 0; f < 12; ++f) {
+      ember::TriangleInput t;
+      for (int v = 0; v < 3; ++v)
+        for (int a = 0; a < 3; ++a) t.v[v][a] = bv[bf[f][v]][a];
+      qb.push_back(t);
+    }
+
+    // 通常導出は f=128, b=13 で O(f^3 b^3) 超過し失敗する一方、defer_leaf_bsp=true は成功すること
+    {
+      DerivedSizes dummy_sz;
+      all = CHECK(!derive_sizes_general(128, 13, &dummy_sz)) && all;
+    }
+    ArenaLimits lim;
+    lim.max_faces = static_cast<int>(qa.size() + qb.size());
+    lim.max_leaf_fragments = 128;
+    lim.leaf_threshold = 96;
+    lim.max_depth = 10;
+    lim.max_cells = 4095;
+    lim.max_fragments_total = 65536;
+    lim.max_bounds_total = 65536LL * 13;
+    lim.defer_leaf_bsp = true;
+    BooleanArena arena;
+    ArenaError ae = ArenaError::not_reserved;
+    const bool created = BooleanArena::create(lim, &arena, &ae);
+    all = CHECK(created) && all;
+    if (created) {
+      const Transform tr = {{0.0, 0.0, 0.0}, 1};
+      Failure f1, f2;
+      RunOutput r1, r2;
+      const Exit e1 = compute(qa, qb, ember::BoolOp::unite, false, tr, budget_fixed_v1(), 1,
+                              &arena, &f1, &r1, false);
+      const Exit e2 = compute(qa, qb, ember::BoolOp::unite, false, tr, budget_fixed_v1(), 2,
+                              &arena, &f2, &r2, false);
+      all = CHECK(e1 == Exit::ok && e2 == Exit::ok && r1.used_cells && r1.counts.poly_count > 0) &&
+            all;
+      all = CHECK(r1.exact_text == r2.exact_text) && all;
+    }
+  }
+
+  // (3) 並列木分割（EMBER §4.5.4）の決定性: F >= 512 の交差メッシュで threads=1/2/4 が
+  //     セル木診断（cells/splits/leaves/early_discarded/fragments/bounds/depth）と exact_text まで
+  //     ビット完全一致することを確認する。
+  {
+    const auto make_grid_box = [](std::int64_t x0, std::int64_t y0, std::int64_t z0,
+                                  std::int64_t len, int n) {
+      std::vector<ember::TriangleInput> tris;
+      tris.reserve(static_cast<std::size_t>(12 * n * n));
+      const auto push_quad = [&](const std::int64_t p00[3], const std::int64_t p10[3],
+                                 const std::int64_t p11[3], const std::int64_t p01[3]) {
+        ember::TriangleInput t1, t2;
+        for (int a = 0; a < 3; ++a) {
+          t1.v[0][a] = p00[a]; t1.v[1][a] = p10[a]; t1.v[2][a] = p11[a];
+          t2.v[0][a] = p00[a]; t2.v[1][a] = p11[a]; t2.v[2][a] = p01[a];
+        }
+        tris.push_back(t1);
+        tris.push_back(t2);
+      };
+      const std::int64_t step = len / n;
+      for (int i = 0; i < n; ++i) {
+        for (int j = 0; j < n; ++j) {
+          const std::int64_t u0 = i * step, u1 = (i + 1) * step;
+          const std::int64_t v0 = j * step, v1 = (j + 1) * step;
+          // -Z face (normal -z)
+          {
+            const std::int64_t a[3] = {x0 + u0, y0 + v0, z0};
+            const std::int64_t b[3] = {x0 + u0, y0 + v1, z0};
+            const std::int64_t c[3] = {x0 + u1, y0 + v1, z0};
+            const std::int64_t d[3] = {x0 + u1, y0 + v0, z0};
+            push_quad(a, b, c, d);
+          }
+          // +Z face (normal +z)
+          {
+            const std::int64_t a[3] = {x0 + u0, y0 + v0, z0 + len};
+            const std::int64_t b[3] = {x0 + u1, y0 + v0, z0 + len};
+            const std::int64_t c[3] = {x0 + u1, y0 + v1, z0 + len};
+            const std::int64_t d[3] = {x0 + u0, y0 + v1, z0 + len};
+            push_quad(a, b, c, d);
+          }
+          // -Y face (normal -y)
+          {
+            const std::int64_t a[3] = {x0 + u0, y0, z0 + v0};
+            const std::int64_t b[3] = {x0 + u1, y0, z0 + v0};
+            const std::int64_t c[3] = {x0 + u1, y0, z0 + v1};
+            const std::int64_t d[3] = {x0 + u0, y0, z0 + v1};
+            push_quad(a, b, c, d);
+          }
+          // +Y face (normal +y)
+          {
+            const std::int64_t a[3] = {x0 + u0, y0 + len, z0 + v0};
+            const std::int64_t b[3] = {x0 + u0, y0 + len, z0 + v1};
+            const std::int64_t c[3] = {x0 + u1, y0 + len, z0 + v1};
+            const std::int64_t d[3] = {x0 + u1, y0 + len, z0 + v0};
+            push_quad(a, b, c, d);
+          }
+          // -X face (normal -x)
+          {
+            const std::int64_t a[3] = {x0, y0 + u0, z0 + v0};
+            const std::int64_t b[3] = {x0, y0 + u0, z0 + v1};
+            const std::int64_t c[3] = {x0, y0 + u1, z0 + v1};
+            const std::int64_t d[3] = {x0, y0 + u1, z0 + v0};
+            push_quad(a, b, c, d);
+          }
+          // +X face (normal +x)
+          {
+            const std::int64_t a[3] = {x0 + len, y0 + u0, z0 + v0};
+            const std::int64_t b[3] = {x0 + len, y0 + u1, z0 + v0};
+            const std::int64_t c[3] = {x0 + len, y0 + u1, z0 + v1};
+            const std::int64_t d[3] = {x0 + len, y0 + u0, z0 + v1};
+            push_quad(a, b, c, d);
+          }
+        }
+      }
+      return tris;
+    };
+
+    // 6x6 grid/face -> 432 tris each -> 864 tris total (>= 512 で並列木分割が確実に発火)
+    const std::vector<ember::TriangleInput> qa = make_grid_box(0, 0, 0, 6000, 6);
+    const std::vector<ember::TriangleInput> qb = make_grid_box(2500, 2500, 2500, 6000, 6);
+    all = CHECK(qa.size() + qb.size() == 864) && all;
+
+    ArenaLimits lim;
+    lim.max_faces = static_cast<int>(qa.size() + qb.size());
+    lim.max_leaf_fragments = 32;
+    lim.leaf_threshold = 25;
+    lim.max_depth = 10;
+    lim.max_cells = 4095;
+    lim.max_fragments_total = 131072;
+    lim.max_bounds_total = 131072LL * 13;
+    lim.defer_leaf_bsp = true;
+    BooleanArena arena;
+    ArenaError ae = ArenaError::not_reserved;
+    const bool created = BooleanArena::create(lim, &arena, &ae);
+    all = CHECK(created) && all;
+    if (created) {
+      const Transform tr = {{0.0, 0.0, 0.0}, 1};
+      const ember::BoolOp ops[3] = {ember::BoolOp::unite, ember::BoolOp::intersect,
+                                    ember::BoolOp::subtract};
+      for (int oi = 0; oi < 3; ++oi) {
+        test_parallel_tree_ok_count().store(0, std::memory_order_relaxed);
+        Failure f1, f2, f4, f8;
+        RunOutput r1, r2, r4, r8;
+        const Exit e1 = compute(qa, qb, ops[oi], false, tr, budget_fixed_v1(), 1, &arena, &f1, &r1,
+                                false);
+        const Exit e2 = compute(qa, qb, ops[oi], false, tr, budget_fixed_v1(), 2, &arena, &f2, &r2,
+                                false);
+        const Exit e4 = compute(qa, qb, ops[oi], false, tr, budget_fixed_v1(), 4, &arena, &f4, &r4,
+                                false);
+        const Exit e8 = compute(qa, qb, ops[oi], false, tr, budget_fixed_v1(), 8, &arena, &f8, &r8,
+                                false);
+        // threads=2/4/8 の 3 回すべてがフォールバックせず並列木分割を完走したことを直接証明
+        all = CHECK(test_parallel_tree_ok_count().load(std::memory_order_relaxed) == 3) && all;
+        all = CHECK(e1 == Exit::ok && e2 == Exit::ok && e4 == Exit::ok && e8 == Exit::ok) && all;
+        all = CHECK(r1.cells.splits >= 10 && r1.cells.depth_seen >= 4) && all;
+        all = CHECK(r2.cells.cells == r1.cells.cells && r4.cells.cells == r1.cells.cells &&
+                    r8.cells.cells == r1.cells.cells) && all;
+        all = CHECK(r2.cells.splits == r1.cells.splits && r4.cells.splits == r1.cells.splits &&
+                    r8.cells.splits == r1.cells.splits) && all;
+        all = CHECK(r2.cells.leaves == r1.cells.leaves && r4.cells.leaves == r1.cells.leaves &&
+                    r8.cells.leaves == r1.cells.leaves) && all;
+        all = CHECK(r2.cells.early_discarded == r1.cells.early_discarded &&
+                    r4.cells.early_discarded == r1.cells.early_discarded &&
+                    r8.cells.early_discarded == r1.cells.early_discarded) && all;
+        all = CHECK(r2.cells.fragments_made == r1.cells.fragments_made &&
+                    r4.cells.fragments_made == r1.cells.fragments_made &&
+                    r8.cells.fragments_made == r1.cells.fragments_made) && all;
+        all = CHECK(r2.cells.bounds_made == r1.cells.bounds_made &&
+                    r4.cells.bounds_made == r1.cells.bounds_made &&
+                    r8.cells.bounds_made == r1.cells.bounds_made) && all;
+        all = CHECK(r2.cells.depth_seen == r1.cells.depth_seen &&
+                    r4.cells.depth_seen == r1.cells.depth_seen &&
+                    r8.cells.depth_seen == r1.cells.depth_seen) && all;
+        all = CHECK(r2.counts.poly_count == r1.counts.poly_count &&
+                    r4.counts.poly_count == r1.counts.poly_count &&
+                    r8.counts.poly_count == r1.counts.poly_count) && all;
+        all = CHECK(r2.counts.bound_count == r1.counts.bound_count &&
+                    r4.counts.bound_count == r1.counts.bound_count &&
+                    r8.counts.bound_count == r1.counts.bound_count) && all;
+        all = CHECK(r2.exact_text == r1.exact_text && r4.exact_text == r1.exact_text &&
+                    r8.exact_text == r1.exact_text) && all;
+      }
+
+      // (4) 斜め回転 F >= 512 メッシュでの並列木分割決定性（非軸平行面を含む）
+      {
+        std::vector<ember::TriangleInput> qb_rot = qb;
+        for (std::size_t i = 0; i < qb_rot.size(); ++i) {
+          for (int v = 0; v < 3; ++v) {
+            const std::int64_t x = qb_rot[i].v[v][0] - 5500;
+            const std::int64_t y = qb_rot[i].v[v][1] - 5500;
+            // 厳密整数回転に近い非軸平行せん断変換（x' = (4x - 3y)/5 + 5500, y' = (3x + 4y)/5 + 5500）
+            qb_rot[i].v[v][0] = (4 * x - 3 * y) / 5 + 5500;
+            qb_rot[i].v[v][1] = (3 * x + 4 * y) / 5 + 5500;
+          }
+        }
+        test_parallel_tree_ok_count().store(0, std::memory_order_relaxed);
+        Failure fs1, fs4;
+        RunOutput rs1, rs4;
+        const Exit es1 = compute(qa, qb_rot, ember::BoolOp::unite, false, tr, budget_fixed_v1(), 1,
+                                 &arena, &fs1, &rs1, false);
+        const Exit es4 = compute(qa, qb_rot, ember::BoolOp::unite, false, tr, budget_fixed_v1(), 4,
+                                 &arena, &fs4, &rs4, false);
+        all = CHECK(es1 == Exit::ok && es4 == Exit::ok) && all;
+        all = CHECK(test_parallel_tree_ok_count().load(std::memory_order_relaxed) == 1) && all;
+        all = CHECK(rs4.exact_text == rs1.exact_text) && all;
+      }
+
+      // (5) 並列木分割の上限超過フォールバック時のエラー決定性（max_cells 超過で t=1 と t=4 が一致）
+      {
+        ArenaLimits tight_lim = lim;
+        tight_lim.max_cells = 15;
+        BooleanArena tight_arena;
+        ArenaError tae = ArenaError::not_reserved;
+        const bool tcreated = BooleanArena::create(tight_lim, &tight_arena, &tae);
+        all = CHECK(tcreated) && all;
+        if (tcreated) {
+          Failure ft1, ft4;
+          RunOutput rt1, rt4;
+          const Exit et1 = compute(qa, qb, ember::BoolOp::unite, false, tr, budget_fixed_v1(), 1,
+                                   &tight_arena, &ft1, &rt1, false);
+          const Exit et4 = compute(qa, qb, ember::BoolOp::unite, false, tr, budget_fixed_v1(), 4,
+                                   &tight_arena, &ft4, &rt4, false);
+          all = CHECK(et1 == Exit::capacity && et4 == et1) && all;
+          all = CHECK(ft1.has_cell && ft4.has_cell && ft1.cell == ft4.cell &&
+                      ft1.cell == ember::CellError::limit_cells) && all;
+          all = CHECK(ft1.cell_depth == ft4.cell_depth &&
+                      ft1.cell_fragments == ft4.cell_fragments) && all;
+        }
+      }
+    }
+  }
+
+  if (all) bump("tool_trackI_parallel_tree_and_gpu_buffers");
+}
+
 // ---- 名簿（★ この実行主体が自分で照合する）-------------------------------------
 const char* const required[] = {
     "tool_parse_numbers",         "tool_quantize_empty",
@@ -3766,6 +4126,7 @@ const char* const required[] = {
     "tool_regions_slanted",       "tool_regions_negative",
     "tool_cells_parallel_one_pass",
     "tool_paper_opt_invariance",
+    "tool_trackI_parallel_tree_and_gpu_buffers",
 };
 
 }  // namespace
@@ -3803,14 +4164,15 @@ int main() {
   t_save_failures();
   t_cells_parallel_one_pass();
   t_paper_opt_invariance();
+  t_trackI_parallel_tree_and_gpu_buffers();
 
   for (const auto& kv : g_count) std::printf("%-32s %ld\n", kv.first.c_str(), kv.second);
   // ★ 名簿そのものが縮んでいないこと（名簿を空にすれば無検査で緑になる）
   {
     const std::size_t required_n = sizeof(required) / sizeof(required[0]);
-    if (required_n < 43) {
+    if (required_n < 44) {
       ++g_failures;
-      std::printf("ROSTER FAIL: required の件数 %zu < 43\n", required_n);
+      std::printf("ROSTER FAIL: required の件数 %zu < 44\n", required_n);
     }
   }
   for (const char* name : required)

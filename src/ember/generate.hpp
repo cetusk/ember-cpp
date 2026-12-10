@@ -544,11 +544,30 @@ inline int push_scaled_offset_max_k(Workspace* ws, const SupportPlane& base, std
 // ---- 述語（公開 API だけで書く。detail の借用はしない）------------------------
 namespace detail_a5g {
 
-// 同次点の相等（交差積。分母の符号に依らず等式として正しい）。
+template <int B>
+inline bool limbs_identical(const BoundedInt<B>& a, const BoundedInt<B>& b) {
+  for (int i = 0; i < BoundedInt<B>::limb_count; ++i)
+    if (a.raw_limb(i) != b.raw_limb(i)) return false;
+  return true;
+}
+
+// 同次点の相等（ビット完全一致高速路 + 誤差上界付き FP 不等フィルタ + 厳密交差積）。
 inline bool point_equal(const HomogeneousPoint& a, const HomogeneousPoint& b) {
+  const bool same_w = limbs_identical(a.x4(), b.x4());
+  if (same_w) {
+    return limbs_identical(a.x1(), b.x1()) && limbs_identical(a.x2(), b.x2()) &&
+           limbs_identical(a.x3(), b.x3());
+  }
+  const double aw = detail_fp_filter::to_double_no_cancel(a.x4());
+  const double bw = detail_fp_filter::to_double_no_cancel(b.x4());
   const HomoCoord* pa[3] = {&a.x1(), &a.x2(), &a.x3()};
   const HomoCoord* pb[3] = {&b.x1(), &b.x2(), &b.x3()};
   for (int i = 0; i < 3; ++i) {
+    const double lhs = detail_fp_filter::to_double_no_cancel(*pa[i]) * bw;
+    const double rhs = detail_fp_filter::to_double_no_cancel(*pb[i]) * aw;
+    const double diff = lhs - rhs;
+    const double err = (detail_fp_filter::dabs(lhs) + detail_fp_filter::dabs(rhs)) * 1e-12;
+    if (diff > err || diff < -err) return false;
     const BoundedInt<364> l = mul(*pa[i], b.x4());
     const BoundedInt<364> r = mul(*pb[i], a.x4());
     if (compare(l, r) != 0) return false;
@@ -1112,6 +1131,69 @@ inline bool clip_path_to_box(const LocalContext& ctx, Workspace* ws, int seg_cou
   return true;
 }
 
+// 置換列の構築＋局所箱内判定を一括実行する高速経路。
+// ★ 隣接 2 区間の線は非平行で交点が P1/P2 に一意確定するため、P1/P2（または端点）が箱外なら
+//   clip_path_to_box は必ず box_disconnect で棄却される。逆に全 4 点が箱内なら凸性により
+//   クリップは一切発生しない。一時枠残量が 6 未満の極端境界時は従来の 2 段呼びへ倒す。
+inline bool build_path_in_box(const LocalContext& ctx, Workspace* ws, const DefinedPoint& ref,
+                              const DefinedPoint& tgt, const int* order_r, const int* order_s,
+                              GenerationDiagnostics* diag, int* out_count) {
+  if (ws->store.capacity - ws->store.used < 6) {
+    return build_path(ws, ref, tgt, order_r, order_s, diag, out_count) &&
+           clip_path_to_box(ctx, ws, *out_count, ctx.reference.slot.point(), tgt.slot.point(),
+                            diag);
+  }
+  if (ws->seg_capacity < 3 || ws->point_capacity < 4) return false;
+  const int r[3] = {ref.def[order_r[0]], ref.def[order_r[1]], ref.def[order_r[2]]};
+  const int s[3] = {tgt.def[order_s[0]], tgt.def[order_s[1]], tgt.def[order_s[2]]};
+
+  if (!make_point(ws, s[0], r[1], r[2], &ws->points[0])) {
+    note_reject(diag, RejectReason::non_unique);
+    return false;
+  }
+  if (!make_point(ws, s[0], s[1], r[2], &ws->points[1])) {
+    note_reject(diag, RejectReason::non_unique);
+    return false;
+  }
+  const HomogeneousPoint* pt[4] = {&ref.slot.point(), &ws->points[0].point(),
+                                   &ws->points[1].point(), &tgt.slot.point()};
+  for (int k = 0; k < 3; ++k) {
+    if (point_equal(*pt[k], *pt[k + 1])) {
+      note_reject(diag, RejectReason::degenerate_segment);
+      return false;
+    }
+  }
+  // 全 4 点が箱内にあるか検査（P1/P2 を先に見て箱外なら orient_limit とクリップを全省略）
+  if (locate_in_box(*pt[1], ws->store, ctx.box) > 0 ||
+      locate_in_box(*pt[2], ws->store, ctx.box) > 0 ||
+      locate_in_box(*pt[0], ws->store, ctx.box) > 0 ||
+      locate_in_box(*pt[3], ws->store, ctx.box) > 0) {
+    note_reject(diag, RejectReason::box_disconnect);
+    return false;
+  }
+  const int line_a[3] = {r[1], s[0], s[0]};
+  const int line_b[3] = {r[2], r[2], s[1]};
+  const int out_plane[3] = {r[0], r[1], r[2]};
+  const int in_plane[3] = {s[0], s[1], s[2]};
+  for (int k = 0; k < 3; ++k) {
+    const int la = orient_limit(ws, out_plane[k], *pt[k], *pt[k + 1]);
+    const int lb = orient_limit(ws, in_plane[k], *pt[k + 1], *pt[k]);
+    if (la < 0 || lb < 0) {
+      note_reject(diag, RejectReason::degenerate_segment);
+      return false;
+    }
+    PathSegment& sg = ws->segs[k];
+    sg.line_a = support_ref(line_a[k]);
+    sg.line_b = support_ref(line_b[k]);
+    sg.limit_a = support_ref(la);
+    sg.limit_b = support_ref(lb);
+    sg.start.assign(*pt[k]);
+    sg.end.assign(*pt[k + 1]);
+  }
+  *out_count = 3;
+  return true;
+}
+
 // 3 要素の順列（辞書順）
 inline void permutation_of(int idx, int* out3) {
   static const int table[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2},
@@ -1123,10 +1205,18 @@ inline void permutation_of(int idx, int* out3) {
 
 namespace detail_a5g {
 
-// 座標 axis が等しいか（交差積。分母の符号に依らない）。
+// 座標 axis が等しいか（同一分母高速路 + 誤差上界付き FP 不等フィルタ + 厳密交差積）。
 inline bool coord_equal(const HomogeneousPoint& a, const HomogeneousPoint& b, int axis) {
   const HomoCoord* pa[3] = {&a.x1(), &a.x2(), &a.x3()};
   const HomoCoord* pb[3] = {&b.x1(), &b.x2(), &b.x3()};
+  if (limbs_identical(a.x4(), b.x4())) return limbs_identical(*pa[axis], *pb[axis]);
+  const double lhs = detail_fp_filter::to_double_no_cancel(*pa[axis]) *
+                     detail_fp_filter::to_double_no_cancel(b.x4());
+  const double rhs = detail_fp_filter::to_double_no_cancel(*pb[axis]) *
+                     detail_fp_filter::to_double_no_cancel(a.x4());
+  const double diff = lhs - rhs;
+  const double err = (detail_fp_filter::dabs(lhs) + detail_fp_filter::dabs(rhs)) * 1e-12;
+  if (diff > err || diff < -err) return false;
   const BoundedInt<364> l = mul(*pa[axis], b.x4());
   const BoundedInt<364> r = mul(*pb[axis], a.x4());
   return compare(l, r) == 0;
@@ -1583,9 +1673,8 @@ inline Fallible<Completion, GenerationError> classify_leaf(
         d::consume_path_candidate(diag, &path_left);
         const int mark = d::store_mark(*ws);
         int seg_count = 0;
-        if (!d::build_path(ws, ctx.reference, target_point, order_r, order_s, diag, &seg_count) ||
-            !d::clip_path_to_box(ctx, ws, seg_count, ctx.reference.slot.point(),
-                                 target_point.slot.point(), diag)) {
+        if (!d::build_path_in_box(ctx, ws, ctx.reference, target_point, order_r, order_s, diag,
+                                  &seg_count)) {
           if (d::store_full(*ws)) {
             d::note_error(diag, GenerationError::insufficient_capacity);
             d::report_budget(out_budget, interior_left, path_left);
@@ -1763,10 +1852,8 @@ inline Fallible<Completion, GenerationError> classify_leaf(
                 d::consume_path_candidate(diag, &b_path_left);
                 const int mark = d::store_mark(*ws);
                 int seg_count = 0;
-                if (!d::build_path(ws, alt_ref, target_point, cfg_orders[c], order_s, diag,
-                                   &seg_count) ||
-                    !d::clip_path_to_box(ctx, ws, seg_count, ctx.reference.slot.point(),
-                                         target_point.slot.point(), diag)) {
+                if (!d::build_path_in_box(ctx, ws, alt_ref, target_point, cfg_orders[c], order_s,
+                                          diag, &seg_count)) {
                   if (d::store_full(*ws)) {
                     d::note_error(diag, GenerationError::insufficient_capacity);
                     d::report_budget(out_budget, s1_interior_left, s1_path_left);
@@ -1966,11 +2053,8 @@ inline Fallible<Completion, GenerationError> classify_leaf(
               d::consume_path_candidate(diag, &r_path_left);
               const int mark = d::store_mark(*ws);
               int seg_count = 0;
-              if (!d::build_path(ws, relay_ctx.reference, target_point, order_r, order_s, diag,
-                                 &seg_count) ||
-                  !d::clip_path_to_box(relay_ctx, ws, seg_count,
-                                       relay_ctx.reference.slot.point(),
-                                       target_point.slot.point(), diag)) {
+              if (!d::build_path_in_box(relay_ctx, ws, relay_ctx.reference, target_point, order_r,
+                                        order_s, diag, &seg_count)) {
                 if (d::store_full(*ws)) {
                   d::note_error(diag, GenerationError::insufficient_capacity);
                   d::report_budget(out_budget, s1_interior_left, s1_path_left);
@@ -2198,9 +2282,8 @@ inline Fallible<bool, GenerationError> try_reference_diagonal_escape(
         --esc_left;
         const int mark = store_mark(*ws);
         int seg_count = 0;
-        if (!build_path(ws, alt_ref, tgt_sorted, kOrderR, kOrdersS[os], diag, &seg_count) ||
-            !clip_path_to_box(ctx, ws, seg_count, ctx.reference.slot.point(),
-                              tgt_sorted.slot.point(), diag)) {
+        if (!build_path_in_box(ctx, ws, alt_ref, tgt_sorted, kOrderR, kOrdersS[os], diag,
+                               &seg_count)) {
           if (store_full(*ws)) {
             note_error(diag, GenerationError::insufficient_capacity);
             store_rewind(ws, esc_mark);
@@ -2352,17 +2435,7 @@ inline Fallible<bool, GenerationError> try_reference_candidate(
       consume_path_candidate(diag, &path_left);
       const int mark = store_mark(*ws);
       int seg_count = 0;
-      if (!build_path(ws, ctx.reference, tgt, order_r, order_s, diag, &seg_count)) {
-        // ★ build_path は制限の反転を push し得る。枠切れを棄却に化けさせない（classify_leaf と同型）
-        if (store_full(*ws)) {
-          note_error(diag, GenerationError::insufficient_capacity);
-          *path_budget = path_left;
-          return F::failure(GenerationError::insufficient_capacity);
-        }
-        store_rewind(ws, mark);
-        continue;
-      }
-      if (!clip_path_to_box(ctx, ws, seg_count, ctx.reference.slot.point(), cand.point(), diag)) {
+      if (!build_path_in_box(ctx, ws, ctx.reference, tgt, order_r, order_s, diag, &seg_count)) {
         if (store_full(*ws)) {
           note_error(diag, GenerationError::insufficient_capacity);
           *path_budget = path_left;

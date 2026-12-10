@@ -128,6 +128,39 @@ inline bool derive_sizes_general(int f, int b, DerivedSizes* out) {
   return true;
 }
 
+// ★ Track I-1: defer_leaf_bsp = true のセル木ワーカー適応拡張向け導出。
+//   f * b が int に収まる範囲（高次数 CAD 極や深さ D=16..24）で O(f^3*b^3) 事前溢れを回避し、
+//   ワーカー適応拡張の安全な実効上限（nodes <= 16M, arena_bounds <= 64M）を設定する。
+inline bool derive_sizes_deferred(int f, int b, DerivedSizes* out) {
+  if (out == nullptr) return false;
+  if (f < 1 || b < 3) return false;
+  const long long kIntMax = 0x7fffffffLL;
+  const long long kLLMax = 0x7fffffffffffffffLL;
+  const long long lf = f, lb = b;
+  if (lb > kIntMax / lf) return false;
+  const long long face_bounds = lf * lb;
+  const long long m = (lf - 1) * lb;
+  constexpr int kDeferredMaxLeaves = 8388608;
+  constexpr int kDeferredMaxNodes = 16777216;
+  constexpr int kDeferredMaxBounds = 67108864;
+  out->f = f;
+  out->b = b;
+  out->m = static_cast<int>(m);
+  out->leaves = kDeferredMaxLeaves;
+  out->nodes = kDeferredMaxNodes;
+  out->arena_bounds = kDeferredMaxBounds;
+  out->leaf_bounds = static_cast<int>(face_bounds);
+  out->face_bounds = static_cast<int>(face_bounds);
+  const long long max_leaves_ll = static_cast<long long>(kDeferredMaxLeaves);
+  const long long poly_ub =
+      (lf > kLLMax / max_leaves_ll) ? kLLMax : (lf * max_leaves_ll);
+  const long long bound_ub =
+      (face_bounds > 0 && poly_ub > kLLMax / face_bounds) ? kLLMax : (poly_ub * face_bounds);
+  out->poly_ub = poly_ub;
+  out->bound_ub = bound_ub;
+  return true;
+}
+
 // ★ 三角形専用の旧入口。★ 値は一般版の b = 3 と【同じ】である（互換の特殊化）。
 inline bool derive_sizes(int f, DerivedSizes* out) { return derive_sizes_general(f, 3, out); }
 
@@ -223,6 +256,7 @@ class BooleanArena {
   bool defer_leaf_bsp_ = false;
   ember::CellLimits climits_ = {};
   std::vector<SoupFace> cfrag_;
+  std::vector<ember::FaceAabb> cfrag_aabb_;
   std::vector<BoundKind> cbk_;
   std::vector<int> cbi_;
   std::vector<CutPlaneRef> cbref_;
@@ -303,8 +337,11 @@ inline bool BooleanArena::create(const ArenaLimits& lim, BooleanArena* out, Aren
     b_for_sizes = 3 + lim.max_depth;
   }
   DerivedSizes sz;
-  if (!derive_sizes_general(f_for_sizes, b_for_sizes, &sz))
-    return fail(ArenaError::too_large);
+  if (!derive_sizes_general(f_for_sizes, b_for_sizes, &sz)) {
+    if (!(with_cells && lim.defer_leaf_bsp &&
+          derive_sizes_deferred(f_for_sizes, b_for_sizes, &sz)))
+      return fail(ArenaError::too_large);
+  }
 
   // ★ SupportPlane / EdgePlane は既定構築できないので、先に原型を作る
   Fallible<SupportPlane, PlaneEntryError> sp = detail::proto_support();
@@ -388,6 +425,7 @@ inline bool BooleanArena::create(const ArenaLimits& lim, BooleanArena* out, Aren
       if (ft < 1 || bt < 1 || ft > 0x7fffffffLL || bt > 0x7fffffffLL)
         return fail(ArenaError::too_large);
       out->cfrag_.assign(static_cast<std::size_t>(ft), SoupFace());
+      out->cfrag_aabb_.assign(static_cast<std::size_t>(ft), ember::aabb_unbounded());
       out->cbk_.assign(static_cast<std::size_t>(bt), BoundKind::support);
       out->cbi_.assign(static_cast<std::size_t>(bt), 0);
       CutPlaneRef cref0;
@@ -503,6 +541,7 @@ inline void BooleanArena::bind_cells(ember::CellWork* cw) {
   if (cw == nullptr) return;
   BooleanArena* self = this;
   cw->frag = self->cfrag_.empty() ? nullptr : self->cfrag_.data();
+  cw->frag_aabb = self->cfrag_aabb_.empty() ? nullptr : self->cfrag_aabb_.data();
   cw->frag_capacity = static_cast<int>(self->cfrag_.size());
   cw->bkind = self->cbk_.empty() ? nullptr : self->cbk_.data();
   cw->bindex = self->cbi_.empty() ? nullptr : self->cbi_.data();
@@ -522,6 +561,7 @@ inline void BooleanArena::bind_cells(ember::CellWork* cw) {
   cw->reserve_slots = 0;
   cw->permanent_base = self->cperm_base_;
   cw->permanent_slots = self->cperm_slots_;
+  cw->reserve_dirty = nullptr;
 }
 
 inline bool BooleanArena::reserve_output(const ember::BooleanCounts& c, ArenaError* err) {

@@ -6,7 +6,7 @@
 ember_bool --op <unite|intersect|subtract> --a <a.obj> --b <b.obj> --out <out.soup> \
            [--quantize-scale <int> --quantize-origin <x> <y> <z>] \
            [--max-faces <int>] [--leaf-threshold <int>] [--max-depth <int>] \
-           [--threads <int>] [--budget-preset fixed-v1] \
+           [--threads <int>] [--gpu] [--budget-preset fixed-v1] \
            [--assume-nsi] [--assume-nnc] \
            [--report <report.txt>] [--export-obj <mesh.obj>] [--dry-run]
 ```
@@ -20,7 +20,8 @@ ember_bool --op <unite|intersect|subtract> --a <a.obj> --b <b.obj> --out <out.so
 | `--out <file>` | *(required)* | Exact output in `ember-soup 3` plane-based format (published atomically via temp file + `fsync` + `rename`). |
 | `--export-obj <file>` | *(off)* | Optional approximate polygonal OBJ via staged rounding (visualization only; incompatible with `--dry-run`). |
 | `--report <file>` | stdout | Execution summary (polygon/bound counts, quantization transform, cell-tree stats including `early_discarded`). |
-| `--threads <N>` | `1` | Worker threads (`1..256`) for leaf-level parallel execution. Output is bit-for-bit deterministic across thread counts. |
+| `--threads <N>` | `1` | Worker threads (`1..256`) for §4.5.4 parallel tree-split and leaf-level execution. Output is bit-for-bit deterministic across thread counts. |
+| `--gpu` | off | Enable optional CUDA GPU leaf execution (requires `-DEMBER_ENABLE_CUDA=ON` and an available CUDA GPU; exits with `1` otherwise). Prints GPU hit-rate and stage timing telemetry (`gpu_h2d_ms`, `gpu_kernel_ms`, `gpu_d2h_ms`, `gpu_fallback_ms`). |
 | `--leaf-threshold <L>` | `25` | Cell-tree subdivision threshold (paper default $L = 25$). Inputs with $F_A + F_B \le L$ use the lightweight single-cell path. |
 | `--max-depth <D>` | `12` | Maximum subdivision depth (`1..60`). |
 | `--max-faces <N>` | `100000` | Input face budget guard. |

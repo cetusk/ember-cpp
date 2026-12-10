@@ -13,6 +13,35 @@ option(EMBER_BUILD_TESTS "A0 の試験をビルドする（スモークは常時
 option(EMBER_BUILD_BENCH "A0 ベンチをビルドする（Linux + msr PMU + CAP_PERFMON が要る）" OFF)
 # ツール（CLI）。★ Linux 先行（一般サイズ・セル木自動切替対応）。既定 OFF。
 option(EMBER_BUILD_TOOL "ember-bool（CLI）と単体・端から端までの試験をビルドする" OFF)
+# Stage 2 Optional CUDA GPU Backend（既定 OFF。CPU コア src/ember/*.hpp は一切変更しない）
+option(EMBER_ENABLE_CUDA "Optional CUDA GPU backend (requires nvcc, compiled with --fmad=false)" OFF)
+
+if(EMBER_ENABLE_CUDA)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+      set(CMAKE_CUDA_ARCHITECTURES "native")
+    else()
+      set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89")
+    endif()
+  endif()
+  enable_language(CUDA)
+  add_library(ember_cuda STATIC
+    src/ember_cuda/cuda_build_planes.cu
+    src/ember_cuda/cuda_leaf_engine.cu
+  )
+  target_include_directories(ember_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(ember_cuda PUBLIC ember_core)
+  set_target_properties(ember_cuda PROPERTIES
+    CUDA_STANDARD 17
+    CUDA_STANDARD_REQUIRED ON
+    CUDA_EXTENSIONS OFF
+  )
+  # ★ --fmad=false is MANDATORY so GPU IEEE-754 binary64 FP filters match CPU -ffp-contract=off
+  target_compile_options(ember_cuda PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:GNU,Clang>>:-Xcompiler=-Wall,-Wextra,-ffp-contract=off>
+  )
+endif()
 
 if(EMBER_BUILD_TESTS)
   enable_testing()
@@ -70,6 +99,10 @@ if(EMBER_BUILD_TOOL)
     add_executable(ember_bool tools/ember_bool_main.cpp)
     target_include_directories(ember_bool PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(ember_bool PRIVATE ember_core Threads::Threads)
+    if(EMBER_ENABLE_CUDA)
+      target_link_libraries(ember_bool PRIVATE ember_cuda)
+      target_compile_definitions(ember_bool PRIVATE EMBER_ENABLE_CUDA=1)
+    endif()
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       target_compile_options(ember_bool PRIVATE -Wall -Wextra -ffp-contract=off)
     endif()
@@ -97,6 +130,18 @@ if(EMBER_BUILD_TOOL)
                        ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/tool)
     else()
       message(NOTICE "ember: tool_end_to_end は bash 前提のため登録しない（未実行として記録）。")
+    endif()
+
+    if(EMBER_ENABLE_CUDA)
+      add_executable(ember_cuda_tests tests/test_cuda.cpp)
+      target_include_directories(ember_cuda_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+                                                          ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+      target_link_libraries(ember_cuda_tests PRIVATE ember_core ember_cuda Threads::Threads ${GMP_LIB})
+      target_compile_definitions(ember_cuda_tests PRIVATE EMBER_ENABLE_CUDA=1)
+      if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(ember_cuda_tests PRIVATE -Wall -Wextra -ffp-contract=off)
+      endif()
+      add_test(NAME cuda_unit COMMAND ember_cuda_tests)
     endif()
   endif()
 endif()

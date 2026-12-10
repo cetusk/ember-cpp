@@ -24,7 +24,7 @@ void usage() {
                "ember-bool --op <unite|intersect|subtract> --a <f> --b <f> --out <f>\n"
                "           [--quantize-scale <int> --quantize-origin <x> <y> <z>]\n"
                "           [--max-faces <int>] [--leaf-threshold <int>] [--max-depth <int>]\n"
-               "           [--threads <int>] [--budget-preset fixed-v1]\n"
+               "           [--threads <int>] [--gpu] [--budget-preset fixed-v1]\n"
                "           [--assume-nsi] [--assume-nnc]\n"
                "           [--report <f>] [--export-obj <f>] [--dry-run]\n"
                "  defaults: --max-faces %d --leaf-threshold %d --max-depth %d --threads %d\n",
@@ -122,6 +122,18 @@ int run_main(int argc, char** argv) {
     } else if (k == "--dry-run") {
       if (o.dry_run) { std::fprintf(stderr, "error: --dry-run given twice\n"); return 1; }
       o.dry_run = true;
+    } else if (k == "--gpu") {
+      if (o.use_gpu) { std::fprintf(stderr, "error: --gpu given twice\n"); return 1; }
+#ifndef EMBER_ENABLE_CUDA
+      std::fprintf(stderr, "error: --gpu requires a build configured with -DEMBER_ENABLE_CUDA=ON\n");
+      return 1;
+#else
+      if (!ember_cuda::cuda_is_available()) {
+        std::fprintf(stderr, "error: --gpu requested but no CUDA device is available\n");
+        return 1;
+      }
+      o.use_gpu = true;
+#endif
     } else if (k == "--assume-nsi") {
       if (have_nsi) { std::fprintf(stderr, "error: --assume-nsi given twice\n"); return 1; }
       have_nsi = true;
@@ -336,7 +348,7 @@ int run_main(int argc, char** argv) {
   Failure f;
   RunOutput ro;
   const Exit e = compute(qa, qb, o.op, o.dry_run, tr, budget_fixed_v1(), o.threads, &arena, &f, &ro,
-                         /*want_obj=*/!o.export_obj.empty(), o.assumptions);
+                         /*want_obj=*/!o.export_obj.empty(), o.assumptions, o.use_gpu);
   if (e != Exit::ok) {
     std::fprintf(stderr, "error: boolean failed (exit=%s", name_of(e));
     if (f.has_stage) std::fprintf(stderr, ", stage=%d", static_cast<int>(f.stage));
@@ -369,6 +381,22 @@ int run_main(int argc, char** argv) {
                     ro.cells.cells, ro.cells.splits, ro.cells.leaves, ro.cells.early_discarded,
                     ro.cells.depth_seen);
       ro.report_text += cbuf;
+    }
+    if (ro.used_gpu) {
+      char gbuf[1024];
+      const double hit = (ro.gpu.total_leaves > 0)
+                             ? (100.0 * static_cast<double>(ro.gpu.gpu_leaves) /
+                                static_cast<double>(ro.gpu.total_leaves))
+                             : 100.0;
+      std::snprintf(
+          gbuf, sizeof(gbuf),
+          "gpu_device %s\ngpu_leaves %d\ngpu_fallback_leaves %d\ngpu_hit_pct %.2f\n"
+          "gpu_pack_ms %.3f\ngpu_h2d_ms %.3f\ngpu_kernel_ms %.3f\ngpu_d2h_ms %.3f\n"
+          "gpu_unpack_ms %.3f\ngpu_fallback_ms %.3f\n",
+          ro.gpu.device_name.c_str(), ro.gpu.gpu_leaves, ro.gpu.fallback_leaves, hit,
+          ro.gpu.pack_ms, ro.gpu.h2d_ms, ro.gpu.kernel_ms, ro.gpu.d2h_ms, ro.gpu.unpack_ms,
+          ro.gpu.fallback_ms);
+      ro.report_text += gbuf;
     }
   }
 

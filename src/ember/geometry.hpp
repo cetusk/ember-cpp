@@ -6,12 +6,32 @@
 #ifndef EMBER_GEOMETRY_HPP
 #define EMBER_GEOMETRY_HPP
 
+#include <cfloat>
+#include <climits>
 #include <limits>
 
 #include "bounded_int.hpp"
 #include "fallible.hpp"
 
+// 浮動小数点フィルタの厳密 IEEE-754 binary64 静的ゲート（単体インクルード時も保護）
+#if defined(__FAST_MATH__) && __FAST_MATH__
+#error "ember: -ffast-math 系のビルドは strict binary64 フィルタ契約に反する"
+#endif
+#if defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+#error "ember: -ffinite-math-only は非有限の検査を消すため使えない"
+#endif
+#if defined(__ASSOCIATIVE_MATH__) && __ASSOCIATIVE_MATH__
+#error "ember: 再結合を許す最適化はフィルタ誤差上界に反する"
+#endif
+
 namespace ember {
+
+static_assert(FLT_EVAL_METHOD == 0, "ember: double の中間精度が binary64 でない");
+static_assert(std::numeric_limits<double>::is_iec559, "ember: double が IEC 559 でない");
+static_assert(std::numeric_limits<double>::radix == 2, "ember: double の基数が 2 でない");
+static_assert(std::numeric_limits<double>::digits == 53, "ember: double の仮数が 53 ビットでない");
+static_assert(std::numeric_limits<double>::max_exponent == 1024, "ember: max_exponent が 1024 でない");
+static_assert(sizeof(double) * CHAR_BIT == 64, "ember: double が 64 ビットでない");
 
 // A0-INPUT の上界（SPEC §0.2）。V = 2^26-1、N = 8V^2（55 ビット、int64 に収まる）。
 // D = 24V^3（83 ビット）は Entry::plane_offset_limit_d() が厳密に構成する。
@@ -436,9 +456,99 @@ inline EdgeEvalValue evaluate_at_integer_point(const EdgePlane& e, const Quantiz
   return add(add(t1, t2), e.d());  // B=54 -> B=55
 }
 
-// ---- OP-5: 同次点の平面分類（ARITHMETIC_BOUNDS §5） --------------------------
+// ---- OP-5: 同次点の平面分類（ARITHMETIC_BOUNDS §5 + Track I-2 厳密 FP フィルタ）-----
+
+namespace detail_fp_filter {
+
+// キャンセル無し BoundedInt<B> -> binary64 変換（|v| < 2^B, B <= 196）。
+// 任意の IEEE-754 丸めモードで相対誤差 <= 6 * 2^-52、符号完全一致、非溢れ・非非正規化を保証。
+template <int B>
+inline double to_double_no_cancel(const BoundedInt<B>& v) {
+  constexpr int k = BoundedInt<B>::limb_count;
+  if constexpr (k == 1) {
+    return static_cast<double>(static_cast<std::int64_t>(v.raw_limb(0)));
+  } else {
+    // 上位 2 有効肢からの非打消し変換（neg 不要、相対誤差 < 5e-16 << 1e-12）
+    const bool is_neg = v.is_negative_raw();
+    const std::uint64_t ext = is_neg ? ~static_cast<std::uint64_t>(0) : 0ULL;
+    int top = k - 1;
+    while (top > 0 && v.raw_limb(top) == ext &&
+           (((v.raw_limb(top - 1) >> 63) != 0) == is_neg)) {
+      --top;
+    }
+    if (top == 0) {
+      return static_cast<double>(static_cast<std::int64_t>(v.raw_limb(0)));
+    }
+    constexpr double kPow64 = 18446744073709551616.0;  // 2^64（binary64 で厳密）
+    double acc = static_cast<double>(static_cast<std::int64_t>(v.raw_limb(top))) * kPow64 +
+                 static_cast<double>(v.raw_limb(top - 1));
+    for (int i = top - 2; i >= 0; --i) {
+      acc *= kPow64;
+    }
+    return acc;
+  }
+}
+
+inline double dabs(double x) { return (x < 0.0) ? -x : x; }
+
+// 単一軸成分のみの SupportPlane に対する 2 段階判定（2 項 FP フィルタ + 厳密縮約幅経路、EMBER §4.5.5）。
+inline int classify_axis(const HomoCoord& x_axis, const NormalComp& n_axis,
+                         const HomoDenom& w, const PlaneOffset& d) {
+  const std::int64_t nv = static_cast<std::int64_t>(n_axis.raw_limb(0));
+  if (d.is_zero()) {
+    const int sx = x_axis.sign();
+    if (sx == 0) return 0;
+    return ((nv > 0) ? sx : -sx) * w.sign();
+  }
+  const double dw = to_double_no_cancel(w);
+  if (dw != 0.0) {
+    const double p1 = to_double_no_cancel(x_axis) * static_cast<double>(nv);
+    const double p4 = dw * to_double_no_cancel(d);
+    const double val = p1 + p4;
+    const double err = (dabs(p1) + dabs(p4)) * 1e-12;
+    if (val > err) return (dw > 0.0) ? 1 : -1;
+    if (val < -err) return (dw > 0.0) ? -1 : 1;
+  }
+  BoundedInt<251> t1;
+  if (nv == 1) t1 = BoundedInt<251>(x_axis);
+  else if (nv == -1) t1 = BoundedInt<251>(neg(x_axis));
+  else t1 = mul(x_axis, n_axis);
+  const BoundedInt<251> t4 = mul(w, d);
+  const BoundedInt<252> total = add(t1, t4);
+  return total.sign() * w.sign();
+}
+
+}  // namespace detail_fp_filter
 
 inline int classify(const HomogeneousPoint& h, const SupportPlane& s) {
+  // 軸平行平面（セル分割平面・箱面・軸経路平面）を先に 2 項経路へ分岐（EMBER §4.5.5）
+  if (s.b().is_zero() && s.c().is_zero())
+    return detail_fp_filter::classify_axis(h.x1(), s.a(), h.x4(), s.d());
+  if (s.a().is_zero() && s.c().is_zero())
+    return detail_fp_filter::classify_axis(h.x2(), s.b(), h.x4(), s.d());
+  if (s.a().is_zero() && s.b().is_zero())
+    return detail_fp_filter::classify_axis(h.x3(), s.c(), h.x4(), s.d());
+  // Stage 1: 誤差上界付き binary64 高速フィルタ（任意丸めモードで数学的誤判定ゼロ）。
+  // 最悪相対誤差 < 20 * 2^-52 (< 5e-15) に対し 200 倍以上の安全率 1e-12 で判定する。
+  {
+    const double dw = detail_fp_filter::to_double_no_cancel(h.x4());
+    if (dw != 0.0) {
+      const double p1 = detail_fp_filter::to_double_no_cancel(h.x1()) *
+                        detail_fp_filter::to_double_no_cancel(s.a());
+      const double p2 = detail_fp_filter::to_double_no_cancel(h.x2()) *
+                        detail_fp_filter::to_double_no_cancel(s.b());
+      const double p3 = detail_fp_filter::to_double_no_cancel(h.x3()) *
+                        detail_fp_filter::to_double_no_cancel(s.c());
+      const double p4 = dw * detail_fp_filter::to_double_no_cancel(s.d());
+      const double val = (p1 + p2) + (p3 + p4);
+      const double mag = detail_fp_filter::dabs(p1) + detail_fp_filter::dabs(p2) +
+                         detail_fp_filter::dabs(p3) + detail_fp_filter::dabs(p4);
+      const double err = mag * 1e-12;
+      if (val > err) return (dw > 0.0) ? 1 : -1;
+      if (val < -err) return (dw > 0.0) ? -1 : 1;
+    }
+  }
+  // Stage 2: 一般平面の完全厳密 BoundedInt<254> 経路
   BoundedInt<251> t1 = mul(h.x1(), s.a());  // 5.1
   BoundedInt<251> t2 = mul(h.x2(), s.b());
   BoundedInt<251> t3 = mul(h.x3(), s.c());
@@ -447,7 +557,7 @@ inline int classify(const HomogeneousPoint& h, const SupportPlane& s) {
   return total.sign() * h.x4().sign();  // 5.6
 }
 
-// ---- E1: EdgePlane による同次点の分類（SPEC 版0.9 §A4） ----------------------
+// ---- E1: EdgePlane による同次点の分類（SPEC 版0.9 §A4 + Track I-2 厳密 FP フィルタ）---
 //
 // axis() の成分は零なので、非零 2 成分だけを積む（A1・A2 と同じ理由）。
 // 符号の規約は A0 の classify と同じ（残差の符号 × 分母の符号）。
@@ -456,6 +566,24 @@ inline int classify(const HomogeneousPoint& h, const EdgePlane& e) {
   detail_a1::other_axes(e.axis(), i1, i2);
   const EdgeNormalComp* comp[3] = {&e.a(), &e.b(), &e.c()};
   const HomoCoord* x[3] = {&h.x1(), &h.x2(), &h.x3()};
+  // Stage 1: 誤差上界付き binary64 高速フィルタ（任意丸めモードで数学的誤判定ゼロ）
+  {
+    const double dw = detail_fp_filter::to_double_no_cancel(h.x4());
+    if (dw != 0.0) {
+      const double p1 = detail_fp_filter::to_double_no_cancel(*x[i1]) *
+                        detail_fp_filter::to_double_no_cancel(*comp[i1]);
+      const double p2 = detail_fp_filter::to_double_no_cancel(*x[i2]) *
+                        detail_fp_filter::to_double_no_cancel(*comp[i2]);
+      const double p4 = dw * detail_fp_filter::to_double_no_cancel(e.d());
+      const double val = (p1 + p2) + p4;
+      const double mag = detail_fp_filter::dabs(p1) + detail_fp_filter::dabs(p2) +
+                         detail_fp_filter::dabs(p4);
+      const double err = mag * 1e-12;
+      if (val > err) return (dw > 0.0) ? 1 : -1;
+      if (val < -err) return (dw > 0.0) ? -1 : 1;
+    }
+  }
+  // Stage 2: 完全厳密 BoundedInt<225> 経路
   const BoundedInt<223> t1 = mul(*x[i1], *comp[i1]);
   const BoundedInt<223> t2 = mul(*x[i2], *comp[i2]);
   const BoundedInt<222> t4 = mul(h.x4(), e.d());

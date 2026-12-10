@@ -209,33 +209,75 @@ BoundedInt<A> neg(const BoundedInt<A>& a) {
 template <int A, int C>
 BoundedInt<A + C> mul(const BoundedInt<A>& a, const BoundedInt<C>& b) {
   using R = BoundedInt<A + C>;
-  // 零短絡: 軸平行平面や疎な座標で零係数が頻出するため即座に零を返す
-  if (b.is_zero() || a.is_zero()) return R();
+  // Track I-2: 単肢高速経路（|a*b| <= (2^A-1)(2^C-1) < 2^63-1 ゆえ A+C<=63 は int64 乗算 1 回、
+  //   ka==1 && kb==1 かつ A+C>=64 は kr==2 確定で mul64 1 回のみ。数学的に完全同値）
   constexpr int ka = BoundedInt<A>::limb_count;
   constexpr int kb = BoundedInt<C>::limb_count;
+  if constexpr (A + C <= 63) {
+    const std::int64_t sa = static_cast<std::int64_t>(a.limb_[0]);
+    const std::int64_t sb = static_cast<std::int64_t>(b.limb_[0]);
+    R r;
+    r.limb_[0] = static_cast<std::uint64_t>(sa * sb);
+    assert(r.within_bound());
+    return r;
+  } else if constexpr (ka == 1 && kb == 1) {
+    static_assert(R::limb_count == 2, "ember: single-limb product >= 64 bits must be 2 limbs");
+    const std::int64_t sa = static_cast<std::int64_t>(a.limb_[0]);
+    const std::int64_t sb = static_cast<std::int64_t>(b.limb_[0]);
+    if (sa == 0 || sb == 0) return R();
+    const bool na = (sa < 0);
+    const bool nb = (sb < 0);
+    const std::uint64_t ua =
+        na ? (static_cast<std::uint64_t>(0) - static_cast<std::uint64_t>(sa))
+           : static_cast<std::uint64_t>(sa);
+    const std::uint64_t ub =
+        nb ? (static_cast<std::uint64_t>(0) - static_cast<std::uint64_t>(sb))
+           : static_cast<std::uint64_t>(sb);
+    std::uint64_t lo = 0, hi = 0;
+    detail::mul64(ua, ub, lo, hi);
+    R r;
+    r.limb_[0] = lo;
+    r.limb_[1] = hi;
+    if (na != nb) r = neg(r);
+    assert(r.within_bound());
+    return r;
+  }
+  // 零短絡: 軸平行平面や疎な座標で零係数が頻出するため即座に零を返す
+  if (b.is_zero() || a.is_zero()) return R();
   constexpr int kr = R::limb_count;
-  // (1) 絶対値化（契約範囲で安全）
+  // (1) 絶対値化（契約範囲で安全。符号は最上位肢の符号ビットのみで判定）
   std::uint64_t ua[static_cast<std::size_t>(ka)], ub[static_cast<std::size_t>(kb)];
-  const bool na = a.sign() < 0, nb = b.sign() < 0;
+  const bool na = a.is_negative_raw(), nb = b.is_negative_raw();
   {
     const BoundedInt<A> ma = na ? neg(a) : a;
     for (int i = 0; i < ka; ++i) ua[i] = ma.raw_limb(i);
     const BoundedInt<C> mb = nb ? neg(b) : b;
     for (int i = 0; i < kb; ++i) ub[i] = mb.raw_limb(i);
   }
-  // (2) 単一走査 schoolbook 蓄積（各 (i,j) 対で mul64 を高々 1 回だけ呼ぶ）。
-  //     carry = hi + c1 + c2 の非溢れ証明:
-  //       ai * bj <= (2^64-1)^2 = (2^64-2)*2^64 + 1。
-  //       hi == 2^64-2 のとき lo == 1 ゆえ prod[i+j] + lo + carry <= 2*(2^64-1) + 1 < 2*2^64 で
-  //       c1 + c2 <= 1、よって hi + c1 + c2 <= 2^64-1。
-  //       hi <= 2^64-3 のときは c1 + c2 <= 2 ゆえ hi + c1 + c2 <= 2^64-1。
-  //     数学的積 < 2^(A+C) <= 2^(64*kr) により kr 肢以上は 0。非負和ゆえ各繰上げ・上位積も 0。
+  // 有効肢長へ縮約し、±1 の乗算（軸平行平面・単位係数）を即決する
+  int na_eff = ka;
+  while (na_eff > 1 && ua[na_eff - 1] == 0) --na_eff;
+  int nb_eff = kb;
+  while (nb_eff > 1 && ub[nb_eff - 1] == 0) --nb_eff;
+  if (na_eff == 1 && ua[0] == 1) {
+    R r(b);
+    if (na) r = neg(r);
+    assert(r.within_bound());
+    return r;
+  }
+  if (nb_eff == 1 && ub[0] == 1) {
+    R r(a);
+    if (nb) r = neg(r);
+    assert(r.within_bound());
+    return r;
+  }
+  // (2) 単一走査 schoolbook 蓄積（有効肢対のみ）
   std::uint64_t prod[static_cast<std::size_t>(kr)] = {};
-  for (int i = 0; i < ka; ++i) {
+  for (int i = 0; i < na_eff; ++i) {
     const std::uint64_t ai = ua[i];
     if (ai == 0) continue;
     std::uint64_t carry = 0;
-    const int j_end = (kb < kr - i) ? kb : (kr - i);
+    const int j_end = (nb_eff < kr - i) ? nb_eff : (kr - i);
     for (int j = 0; j < j_end; ++j) {
       const std::uint64_t bj = ub[j];
       std::uint64_t lo = 0, hi = 0;
@@ -247,13 +289,12 @@ BoundedInt<A + C> mul(const BoundedInt<A>& a, const BoundedInt<C>& b) {
       carry = hi + static_cast<std::uint64_t>(c1) + static_cast<std::uint64_t>(c2);
     }
     if (i + j_end < kr) {
-      // 前行までに書かれた最高肢は (i-1)+kb = i+kb-1 < i+j_end なので prod[i+j_end] == 0
       prod[i + j_end] = carry;
     } else {
       assert(carry == 0);
     }
 #ifndef NDEBUG
-    for (int j = j_end; j < kb; ++j) assert(ub[j] == 0);
+    for (int j = j_end; j < nb_eff; ++j) assert(ub[j] == 0);
 #endif
   }
   R r;
@@ -264,10 +305,22 @@ BoundedInt<A + C> mul(const BoundedInt<A>& a, const BoundedInt<C>& b) {
   return r;
 }
 
-// 比較: sign(a - b)
+// 比較: sign(a - b)。同幅は減算せずに上位肢から直接 2 の補数比較する。
 template <int A, int C>
 int compare(const BoundedInt<A>& a, const BoundedInt<C>& b) {
-  return sub(a, b).sign();
+  if constexpr (A == C) {
+    const bool na = a.is_negative_raw();
+    const bool nb = b.is_negative_raw();
+    if (na != nb) return na ? -1 : 1;
+    for (int i = BoundedInt<A>::limb_count - 1; i >= 0; --i) {
+      const std::uint64_t la = a.raw_limb(i);
+      const std::uint64_t lb = b.raw_limb(i);
+      if (la != lb) return (la < lb) ? -1 : 1;
+    }
+    return 0;
+  } else {
+    return sub(a, b).sign();
+  }
 }
 
 }  // namespace ember
