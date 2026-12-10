@@ -544,6 +544,22 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
   CutPlaneRef* const saved_fer = work->face_edge_ref;
   const int saved_bcap = work->bound_capacity;
 
+  // ★★ F1（SPEC 版 0.17）: 基本入口契約を満たすときだけ、根の累積上限を boolean_build より前に照合する。
+  const bool entry_ok = a.count >= 0 && b.count >= 0 &&
+                        (a.count == 0 || a.tris != nullptr) && (b.count == 0 || b.tris != nullptr) &&
+                        a.count <= kBoolMaxFaces - b.count;
+  const int root_frags = entry_ok ? a.count + b.count : -1;   // ★ entry_ok なら 0..32。後の整合検査でも使う
+  if (entry_ok) {
+    if (static_cast<long long>(root_frags) > limits.max_fragments_total) {
+      at_cell(0, root_frags);
+      return F::failure(CellError::limit_fragments);
+    }
+    if (3LL * root_frags > limits.max_bounds_total) {
+      at_cell(0, root_frags);
+      return F::failure(CellError::limit_bounds);
+    }
+  }
+
   // --- [1] 大域の準備（第 1 段と同じ boolean_build を使う）---
   Box root_box;
   DefinedPoint root_ref;
@@ -559,21 +575,15 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
     return F::failure(CellError::build_failed);
   }
   const int total = built.value();
-  if (total == 0) return F::success(0);   // ★ 空入力は「成功の空出力」
-
-  // ★★ 根も【生成の前に】累積上限と照合する（§2.4 の手順 1。★ 分割時だけでは足りない）。
-  //   ★ 器の検査（平面プール・予約域・面片・境界・枠）より【先】に見る
-  //     （上限の判定が器の大きさや診断の有無に左右されないように）。
   long long root_bounds = 0;
   for (int i = 0; i < total; ++i) root_bounds += work->soup_faces[i].bounds.count;
-  if (static_cast<long long>(total) > limits.max_fragments_total) {
+  // ★ 内部整合（上限の検査ではない）: 事前に数えた根と、組み立てた根が一致すること。
+  //   ★ total == 0 の早期成功より前に置き、非空の入力を誤って空とする不整合を隠さない。
+  if (total != root_frags || root_bounds != 3LL * total) {
     at_cell(0, total);
-    return F::failure(CellError::limit_fragments);
+    return F::failure(CellError::invalid_input);
   }
-  if (root_bounds > limits.max_bounds_total) {
-    at_cell(0, total);
-    return F::failure(CellError::limit_bounds);
-  }
+  if (total == 0) return F::success(0);   // ★ 空入力は「成功の空出力」
 
   // --- 平面プールの配置（§1.4b）---
   const int R0 = pools->support_count;          // ★ 2F + 6

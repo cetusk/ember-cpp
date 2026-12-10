@@ -24,7 +24,7 @@
 namespace ember_tool {
 
 enum class ArenaError : unsigned char {
-  bad_limits,     // max_faces が範囲外
+  bad_limits,     // max_faces またはセル木 6 上限の二状態契約違反
   proto_failed,   // 器を埋める原型を作れない
   too_large,      // 導出上界を超える要求
   alloc_failed,   // 確保に失敗（bad_alloc / length_error）
@@ -33,7 +33,10 @@ enum class ArenaError : unsigned char {
 
 struct ArenaLimits {
   int max_faces;                 // 初版は ember::kBoolMaxFaces（32）
-  // ★★ 第 2 段（セル木）の器。★ max_cells が 0 なら【作らない】（第 1 段と同じ器になる）。
+  // ★★ 第 2 段（セル木）の器（F3: 二状態）。
+  //   6 上限がすべて 0 ならセル木を作らない（第 1 段と同じ器）。
+  //   それ以外は ember::cell_limits_valid かつ max_leaf_fragments <= max_faces を要求し、
+  //   一部だけ設定・負値・必須 4 上限の 0 は bad_limits で拒否する。
   //   ★ D は予約域の大きさを決めるので、確保の前に確定していること（設計案 §6-18）。
   int max_depth = 0;                  // D
   int max_cells = 0;                  // N（総セル数 = 2S + 1）
@@ -47,12 +50,6 @@ struct ArenaLimits {
   //     【従来と同じ器】を作る（三角形専用経路の互換）。
   int max_bounds_per_face = 3;
 };
-
-// ★ セル木を使うかどうか（★ 0 件の上限は「作らない」の意味）
-inline bool cells_enabled(const ArenaLimits& lim) {
-  return lim.max_cells > 0 && lim.max_leaf_fragments > 0 && lim.max_fragments_total > 0 &&
-         lim.max_bounds_total > 0;
-}
 
 // ★★ 注意: ここで一般化したのは【容量の導出】だけである。
 //   平面プール（`sup_` / `edg_`）は大域の元三角形の数に由来する大きさのままなので、
@@ -275,15 +272,14 @@ inline bool BooleanArena::create(const ArenaLimits& lim, BooleanArena* out, Aren
   // ★★ セル木を使うなら、面あたりの境界は分割で増える（b <= 3 + D。設計案 §2.2）。
   //   葉の作業域は「葉の面片数の上限 max_leaf_fragments」と「b = 3 + D」で決まる
   //   （★ 葉閾値 L ではない。L は分割するかどうかの判断にだけ使う）。
-  // ★ セル木の上限に【負の値】があれば、使う・使わないに依らず拒否する
-  //   （黙って「使わない」と読んで第 1 段の器を作らない。whole_execute の入口と同じく契約違反）
-  if (lim.max_depth < 0 || lim.max_cells < 0 || lim.leaf_threshold < 0 ||
-      lim.max_leaf_fragments < 0 || lim.max_fragments_total < 0 || lim.max_bounds_total < 0)
-    return fail(ArenaError::bad_limits);
-  const bool with_cells = cells_enabled(lim);
+  // ★★ F3: セル木 6 上限の二状態（全部 0 ＝ 使わない、それ以外は cell_limits_valid を要求）。
+  const bool all_zero = lim.max_depth == 0 && lim.max_cells == 0 && lim.leaf_threshold == 0 &&
+                        lim.max_leaf_fragments == 0 && lim.max_fragments_total == 0 &&
+                        lim.max_bounds_total == 0;
+  bool with_cells = false;
   int f_for_sizes = lim.max_faces;
   int b_for_sizes = lim.max_bounds_per_face;
-  if (with_cells) {
+  if (!all_zero) {
     // ★ 上限値の契約は `whole_execute` の入口と【同じ判定】を使う（ember::cell_limits_valid）
     ember::CellLimits cl;
     cl.max_depth = lim.max_depth;
@@ -294,6 +290,7 @@ inline bool BooleanArena::create(const ArenaLimits& lim, BooleanArena* out, Aren
     cl.max_bounds_total = lim.max_bounds_total;
     if (!ember::cell_limits_valid(cl)) return fail(ArenaError::bad_limits);
     if (lim.max_leaf_fragments > lim.max_faces) return fail(ArenaError::bad_limits);
+    with_cells = true;
     f_for_sizes = lim.max_leaf_fragments;
     b_for_sizes = 3 + lim.max_depth;
   }

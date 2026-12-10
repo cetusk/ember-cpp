@@ -111,11 +111,11 @@ inline Exit exit_of_result(const Fallible<T, ember::BooleanError>& r) {
 // ★★ セル木（第 2 段）の失敗を終了値へ写す（★ 終了値の意味を増やさない）。
 //   ★ 葉の失敗は、葉が返した BooleanError の意味をそのまま使う。
 //   ★ 資源上限は capacity（5）。
-//   ★★ 参照更新は【枯渇と異常を分ける】（仕様担当の裁定 §6）。第 1 段の葉の分類と同じ意味で写す:
+//   ★★ 参照更新は【枯渇と異常を分ける】（F2）。生成層エラーは元原因ごとに既存の終了値へ写す:
 //     - 候補の枯渇（Completion::exhausted）→ budget（6）＝ exhausted_leaf と同じ意味
-//     - 生成層のエラー（GenerationError）  → classification（8）＝ 第 1 段で classify_leaf の
-//       エラーを classification_failed にしているのと同じ意味（元の原因は Failure::gen に残す）
-//     - それ以外の完了値（propagated でも exhausted でもない）→ internal_contract（10）
+//     - insufficient_capacity → capacity（5）、winding_overflow → classification（8）、
+//       unsupported_fp_environment → bad_quantize（3）、
+//       invalid_input / internal_inconsistency / 元原因なし → internal_contract（10）
 
 // ★ Fallible<.., CellError> から理由を取り出す（★ Fallible は照合でしか理由を返さない）
 template <class T>
@@ -157,7 +157,16 @@ inline Exit exit_of_cell_error(ember::CellError e, const ember::CellFailure& cf)
     case E::split_failed: return Exit::arrangement;
     case E::vertex_failed: return Exit::arrangement;
     case E::reference_exhausted: return Exit::budget;
-    case E::reference_failed: return cf.has_gen ? Exit::classification : Exit::internal_contract;
+    case E::reference_failed:
+      if (!cf.has_gen) return Exit::internal_contract;
+      switch (cf.gen) {   // ★ 既定節を置かない（列挙が増えたら -Wswitch）
+        case GenerationError::insufficient_capacity: return Exit::capacity;
+        case GenerationError::winding_overflow: return Exit::classification;
+        case GenerationError::unsupported_fp_environment: return Exit::bad_quantize;
+        case GenerationError::invalid_input: return Exit::internal_contract;
+        case GenerationError::internal_inconsistency: return Exit::internal_contract;
+      }
+      return Exit::internal_contract;
   }
   return Exit::internal_contract;   // ★ 到達しない（列挙を網羅している）
 }

@@ -76,6 +76,66 @@ bool check_at(bool cond, const char* file, int line, const char* expr) {
 
 #define CHECK(cond) check_at((cond), __FILE__, __LINE__, #cond)
 
+// ★ 固有ラベル付きの検査と評価回数表（番人用の g_count とは別の表。F1〜F3 版6 §4.1）
+std::map<std::string, long> g_label_counts;
+
+void label_table_reset() { g_label_counts.clear(); }
+
+bool check_label_at(const char* label, bool cond, const char* file, int line, const char* expr) {
+  ++g_label_counts[label];
+  if (!cond) {
+    ++g_failures;
+    std::printf("CHECK FAIL [%s]: %s:%d: %s\n", label, file, line, expr);
+  }
+  return cond;
+}
+
+#define CHECK_L(label, cond) check_label_at((label), (cond), __FILE__, __LINE__, #cond)
+
+bool verify_label_table(const char* test_name, const std::vector<std::string>& expected) {
+  bool ok = true;
+  std::map<std::string, bool> known;
+  for (const std::string& name : expected) {
+    known[name] = true;
+    const auto it = g_label_counts.find(name);
+    const long cnt = (it == g_label_counts.end()) ? 0 : it->second;
+    if (cnt != 1) {
+      ++g_failures;
+      std::printf("LABEL COUNT FAIL %s %ld\n", name.c_str(), cnt);
+      ok = false;
+    }
+  }
+  for (const auto& kv : g_label_counts) {
+    if (known.find(kv.first) == known.end()) {
+      ++g_failures;
+      std::printf("LABEL COUNT FAIL %s %ld\n", kv.first.c_str(), kv.second);
+      ok = false;
+    }
+  }
+  std::printf("LABELS %s %zu\n", test_name, expected.size());
+  return ok;
+}
+
+const char* cell_error_name(ember::CellError e) {
+  using E = ember::CellError;
+  switch (e) {
+    case E::invalid_input: return "invalid_input";
+    case E::build_failed: return "build_failed";
+    case E::insufficient_capacity: return "insufficient_capacity";
+    case E::limit_depth: return "limit_depth";
+    case E::limit_cells: return "limit_cells";
+    case E::limit_fragments: return "limit_fragments";
+    case E::limit_bounds: return "limit_bounds";
+    case E::limit_planes: return "limit_planes";
+    case E::split_failed: return "split_failed";
+    case E::reference_exhausted: return "reference_exhausted";
+    case E::reference_failed: return "reference_failed";
+    case E::leaf_failed: return "leaf_failed";
+    case E::vertex_failed: return "vertex_failed";
+  }
+  return "unknown";
+}
+
 using namespace ember_tool;
 
 // ★ 保存形式の見出し行（★ 長さを手で書かないための唯一の出どころ）
@@ -1148,6 +1208,7 @@ void t_cells_regions() {
 // ★★ 上限は「演算の前」に効かなければ意味がない。★ それぞれ【別の理由】で落ちること、
 //   および **診断ポインタが無くても累積上限が効くこと**（R5 の検出器）を見る。
 void t_cells_limits() {
+  label_table_reset();
   bool all = true;
   std::vector<RawTri> ra, rb;
   box_tris(0, 0, 0, 2, 2, 2, &ra);
@@ -1155,8 +1216,8 @@ void t_cells_limits() {
   const Transform tr = reg::identity();
   std::vector<ember::TriangleInput> qa, qb;
   int bad = -1;
-  all = CHECK(quantize_mesh(tr, ra, &qa, &bad) == QuantizeError::ok) && all;
-  all = CHECK(quantize_mesh(tr, rb, &qb, &bad) == QuantizeError::ok) && all;
+  all = CHECK_L("L_pre_q1", quantize_mesh(tr, ra, &qa, &bad) == QuantizeError::ok) && all;
+  all = CHECK_L("L_pre_q2", quantize_mesh(tr, rb, &qb, &bad) == QuantizeError::ok) && all;
   ember::MeshInput A, B;
   A.tris = qa.data(); A.count = static_cast<int>(qa.size());
   B.tris = qb.data(); B.count = static_cast<int>(qb.size());
@@ -1175,295 +1236,523 @@ void t_cells_limits() {
     return BooleanArena::create(lim, arena, &ae);
   };
   BooleanArena arena, big;
-  if (!CHECK(make(12, &arena))) return;
-  if (!CHECK(make(24, &big))) return;
+  const bool mk12 = CHECK_L("L_pre_mk12", make(12, &arena));
+  const bool mk24 = CHECK_L("L_pre_mk24", make(24, &big));
+  all = mk12 && mk24 && all;
 
-  // ★ 上限だけを絞って呼ぶ（★ 器の不足と上限の発火を分ける）。
-  //   frag_cap >= 0 なら、面片アリーナの容量を【わざと小さく】見せる（順序の検出器）。
-  const auto call = [&](BooleanArena& ar, const ember::CellLimits& cl, bool with_diag,
-                        ember::CellFailure* cf, ember::CellDiagnostics* cd_out = nullptr,
-                        int frag_cap = -1, int sup_cap = -1, int frame_cap = -1) {
-    ember::PlanePools pools;
-    ember::BooleanWork work;
-    ember::OutputSoup out;
-    ember::CellWork cw;
-    ar.bind(&pools, &work, &out);
-    ar.bind_cells(&cw);
-    if (frag_cap >= 0) cw.frag_capacity = frag_cap;
-    if (sup_cap >= 0) pools.support_capacity = sup_cap;     // ★ 予約域を埋め切れない平面プール
-    if (frame_cap >= 0) cw.frame_capacity = frame_cap;      // ★ 枠が足りない明示スタック
-    ember::BooleanDiagnostics bd;
-    ember::CellDiagnostics cd;
-    ember::cell_failure_reset(cf);
-    const auto r = ember::whole_execute(A, B, ember::BoolOp::unite, ember::BooleanPass::count, cl,
-                                        budget_fixed_v1(), &pools, &work, &cw, &out, &bd,
-                                        with_diag ? &cd : nullptr, cf);
-    if (cd_out != nullptr) *cd_out = cd;
-    return r;
-  };
-  const ember::CellLimits base = arena.cell_limits();
-  const ember::CellLimits base24 = big.cell_limits();
-  all = CHECK(base.leaf_threshold == 12 && base.max_leaf_fragments == 12) && all;
-  all = CHECK(base24.leaf_threshold == 12 && base24.max_leaf_fragments == 24) && all;
-
-  // (a) 正の基準: この上限なら通る（24 面片の根を 12 面片以下へ分ける）
-  {
-    ember::CellFailure cf;
-    ember::CellDiagnostics cd;
-    all = CHECK(call(arena, base, true, &cf, &cd).ok()) && all;
-    all = CHECK(cd.splits >= 1) && all;
-  }
-  // (b) ★★ S1 の検出器: 葉閾値 L と葉の資源上限は【別の制御】である。
-  //   同じ上限 24 のまま、L = 12 なら分割し、L = 24 なら根を葉にする。
-  //   ★ 両者を 1 つの値で兼ねる実装では、この 2 つを同時に表せない。
-  {
-    ember::CellFailure cf;
-    ember::CellDiagnostics cd;
-    all = CHECK(call(big, base24, true, &cf, &cd).ok()) && all;
-    all = CHECK(cd.splits >= 1 && cd.leaves >= 2) && all;
-    ember::CellLimits cl = base24;
-    cl.leaf_threshold = 24;
-    ember::CellFailure cf2;
-    ember::CellDiagnostics cd2;
-    all = CHECK(call(big, cl, true, &cf2, &cd2).ok()) && all;
-    all = CHECK(cd2.splits == 0 && cd2.leaves == 1 && cd2.cells == 1) && all;
-  }
-  // (c) 葉の資源上限（★ L = 24 で根を葉にすると決めた後、上限 6 を超えるので失敗）
-  {
-    ember::CellLimits cl = base;
-    cl.leaf_threshold = 24;
-    cl.max_leaf_fragments = 6;
-    ember::CellFailure cf;
-    const auto r = call(arena, cl, true, &cf);
-    all = CHECK(r.has_error(ember::CellError::limit_fragments)) && all;
-    all = CHECK(cf.has_cell && cf.fragments == 24 && cf.depth == 0) && all;
-  }
-  // (d) ★★ S3 の検出器: 深さの上限は【分割すると決めた後】に検査し、葉へ戻らず失敗する。
-  //   24 面片・L = 12・D = 0 → 分割を決めた時点で limit_depth（★ 深さで葉にしない）。
-  {
-    ember::CellLimits cl = base;
-    cl.max_depth = 0;
-    ember::CellFailure cf;
-    const auto r = call(arena, cl, true, &cf);
-    all = CHECK(r.has_error(ember::CellError::limit_depth)) && all;
-    all = CHECK(cf.has_cell && cf.depth == 0 && cf.fragments == 24) && all;
-    // ★ 葉の上限を十分に大きくしても（器 24）、深さで葉にはならない
-    ember::CellLimits cl2 = base24;
-    cl2.max_depth = 0;
-    ember::CellFailure cf2;
-    all = CHECK(call(big, cl2, true, &cf2).has_error(ember::CellError::limit_depth)) && all;
-  }
-  // (e) セル数の上限（★ 分割しようとした時点で落ちる）
-  {
-    ember::CellLimits cl = base;
-    cl.max_cells = 1;
-    ember::CellFailure cf;
-    all = CHECK(call(arena, cl, true, &cf).has_error(ember::CellError::limit_cells)) && all;
-    all = CHECK(cf.has_cell && cf.depth == 0) && all;
-  }
-  // (f) 累積の面片数（★ 根 24 ＋ 子 24 = 48 なので 30 では足りない。分割の時点で落ちる）
-  {
-    ember::CellLimits cl = base;
-    cl.max_fragments_total = 30;
-    ember::CellFailure cf;
-    all = CHECK(call(arena, cl, true, &cf).has_error(ember::CellError::limit_fragments)) && all;
-    all = CHECK(cf.has_cell && cf.depth == 0 && cf.fragments == 24) && all;
-    // ★★ R5 の検出器: 診断ポインタが無くても【同じ上限】が効くこと
-    ember::CellFailure cf2;
-    all = CHECK(call(arena, cl, false, &cf2).has_error(ember::CellError::limit_fragments)) && all;
-  }
-  // (g) 累積の境界数（★ 根だけで 72、子で +72）
-  {
-    ember::CellLimits cl = base;
-    cl.max_bounds_total = 100;
-    ember::CellFailure cf;
-    all = CHECK(call(arena, cl, true, &cf).has_error(ember::CellError::limit_bounds)) && all;
-    all = CHECK(cf.has_cell && cf.depth == 0 && cf.fragments == 24) && all;
-    ember::CellFailure cf2;
-    all = CHECK(call(arena, cl, false, &cf2).has_error(ember::CellError::limit_bounds)) && all;
-  }
-  // (h) ★★ S4 の検出器: 根の累積量も【生成の前に】上限と照合する。
-  //   根は 24 面片 / 72 境界。上限 23 / 71 なら根で落ちる（★ 分割時だけの検査では通ってしまう）。
-  //   ★ 根を葉にする設定（L = 24・器 24）にして、分割の検査に頼れないようにする。
-  {
-    ember::CellLimits cl = base24;
-    cl.leaf_threshold = 24;
-    cl.max_fragments_total = 23;
-    ember::CellFailure cf;
-    all = CHECK(call(big, cl, true, &cf).has_error(ember::CellError::limit_fragments)) && all;
-    all = CHECK(cf.has_cell && cf.depth == 0 && cf.fragments == 24) && all;
-    ember::CellFailure cf2;
-    all = CHECK(call(big, cl, false, &cf2).has_error(ember::CellError::limit_fragments)) && all;
-    // ★ 上限ちょうど（24）は通す（追加の要らない根）
-    cl.max_fragments_total = 24;
-    cl.max_bounds_total = 72;
-    ember::CellFailure cf3;
-    all = CHECK(call(big, cl, true, &cf3).ok()) && all;
-    // 境界
-    ember::CellLimits cb = base24;
-    cb.leaf_threshold = 24;
-    cb.max_bounds_total = 71;
-    ember::CellFailure cf4;
-    all = CHECK(call(big, cb, true, &cf4).has_error(ember::CellError::limit_bounds)) && all;
-    ember::CellFailure cf5;
-    all = CHECK(call(big, cb, false, &cf5).has_error(ember::CellError::limit_bounds)) && all;
-    // ★ 器の容量と独立であること: 面片アリーナを 10 に見せても、上限の理由が先に出る
-    ember::CellLimits c23 = cl;
-    c23.max_fragments_total = 23;
-    ember::CellFailure cf6;
-    all = CHECK(call(big, c23, true, &cf6, nullptr, 10)
-                    .has_error(ember::CellError::limit_fragments)) && all;
-    // ★ 対照: 上限が足りていれば、同じ小さな器は容量不足で落ちる（★ 上の検査が器を見ていない証拠）
-    ember::CellFailure cf7;
-    all = CHECK(call(big, cl, true, &cf7, nullptr, 10)
-                    .has_error(ember::CellError::insufficient_capacity)) && all;
-    all = CHECK(cf7.has_cell && cf7.depth == 0 && cf7.fragments == 24) && all;
-    // ★ 平面プール（予約域の充填）と枠の器についても同じ順序を見る。
-    //   支持 48 ＋ 根の箱 6 ＝ 54 枚までは組立てが通り、予約域 6(D+1) = 30 枚の充填で足りなくなる器（59）。
-    ember::CellFailure cf8, cf9, cf10, cf11;
-    all = CHECK(call(big, c23, true, &cf8, nullptr, -1, 59)
-                    .has_error(ember::CellError::limit_fragments)) && all;
-    all = CHECK(call(big, cl, true, &cf9, nullptr, -1, 59)
-                    .has_error(ember::CellError::insufficient_capacity)) && all;
-    all = CHECK(call(big, c23, true, &cf10, nullptr, -1, -1, 0)
-                    .has_error(ember::CellError::limit_fragments)) && all;
-    all = CHECK(call(big, cl, true, &cf11, nullptr, -1, -1, 0)
-                    .has_error(ember::CellError::insufficient_capacity)) && all;
-  }
-  // (j) ★★ S2 の検出器: 分割位置が入力面の平面と一致しても【避けない】。
-  //   重なる 2 箱 A = [-1,1]^3 / B = [0,2]^3。根箱は各軸 1 広げた [-2,3]^3 で、
-  //   内部の整数 -1 / 0 / 1 / 2 は【全部】入力面の平面に一致する。
-  //   近似重心は互いに相手の AABB の内側（0 と 1）にあるので分離候補は出ず、フォールバックになる。
-  //   ★ 一致を避ける実装では no_position → 根がそのまま葉（splits == 0）になる。
-  //   ★ 仕様担当の静的対照 [-1,0]^3 / [0,1]^3 は、実装の規則では【分離候補が採用される】
-  //     （x=0 で A の全面片が負側だけへ出る）ので、この検出器には使えなかった（実測）。
-  //   ★ ここで見るのは【分割が採用されたこと】だけ。★ その後の分類の成否は §7 の残件で、この試験は問わない。
-  {
-    std::vector<RawTri> sa, sb;
-    box_tris(-1, -1, -1, 1, 1, 1, &sa);
-    box_tris(0, 0, 0, 2, 2, 2, &sb);
-    std::vector<ember::TriangleInput> pa, pb;
-    int bad2 = -1;
-    all = CHECK(quantize_mesh(tr, sa, &pa, &bad2) == QuantizeError::ok) && all;
-    all = CHECK(quantize_mesh(tr, sb, &pb, &bad2) == QuantizeError::ok) && all;
-    ember::MeshInput SA, SB;
-    SA.tris = pa.data(); SA.count = static_cast<int>(pa.size());
-    SB.tris = pb.data(); SB.count = static_cast<int>(pb.size());
-    ember::PlanePools pools;
-    ember::BooleanWork work;
-    ember::OutputSoup out;
-    ember::CellWork cw;
-    big.bind(&pools, &work, &out);
-    big.bind_cells(&cw);
-    ember::BooleanDiagnostics bd;
-    ember::CellDiagnostics cd;
-    ember::CellFailure cf;
-    const auto r = ember::whole_execute(SA, SB, ember::BoolOp::unite, ember::BooleanPass::count,
-                                        base24, budget_fixed_v1(), &pools, &work, &cw, &out, &bd,
-                                        &cd, &cf);
-    all = CHECK(cd.splits >= 1 && cd.split_fallback >= 1) && all;
-    std::printf("cells_limits(j): overlapping boxes ok=%d splits=%lld fallback=%lld\n",
-                r.ok() ? 1 : 0, cd.splits, cd.split_fallback);
-  }
-  // (i) 契約違反（★ 上限そのものが不正）。★ 器の作成と同じ判定（cell_limits_valid）
-  {
-    const auto bad = [&](ember::CellLimits cl) {
-      ember::CellFailure cf;
-      return call(arena, cl, true, &cf).has_error(ember::CellError::invalid_input);
+  if (mk12 && mk24) {
+    // ★ 上限だけを絞って呼ぶ（★ 器の不足と上限の発火を分ける）。
+    //   各 *_cap >= 0 なら、対応する器の容量を【わざと小さく】見せる（順序の検出器）。
+    const auto call = [&](BooleanArena& ar, const ember::CellLimits& cl, bool with_diag,
+                          ember::CellFailure* cf, ember::CellDiagnostics* cd_out = nullptr,
+                          int frag_cap = -1, int sup_cap = -1, int frame_cap = -1,
+                          int face_cap = -1, int bound_cap = -1, int cw_bound_cap = -1,
+                          const ember::MeshInput* custom_a = nullptr,
+                          const ember::MeshInput* custom_b = nullptr) {
+      ember::PlanePools pools;
+      ember::BooleanWork work;
+      ember::OutputSoup out;
+      ember::CellWork cw;
+      ar.bind(&pools, &work, &out);
+      ar.bind_cells(&cw);
+      if (frag_cap >= 0) cw.frag_capacity = frag_cap;
+      if (sup_cap >= 0) pools.support_capacity = sup_cap;     // ★ 予約域／プールが足りない平面プール
+      if (frame_cap >= 0) cw.frame_capacity = frame_cap;      // ★ 枠が足りない明示スタック
+      if (face_cap >= 0) work.face_capacity = face_cap;       // ★ 第 1 段の面容量（C1）
+      if (bound_cap >= 0) work.bound_capacity = bound_cap;    // ★ 第 1 段の境界容量（C2）
+      if (cw_bound_cap >= 0) cw.bound_capacity = cw_bound_cap;  // ★ セル木の境界容量（C4）
+      ember::BooleanDiagnostics bd;
+      ember::CellDiagnostics cd;
+      ember::cell_failure_reset(cf);
+      const ember::MeshInput& ma = (custom_a != nullptr) ? *custom_a : A;
+      const ember::MeshInput& mb = (custom_b != nullptr) ? *custom_b : B;
+      const auto r = ember::whole_execute(ma, mb, ember::BoolOp::unite, ember::BooleanPass::count,
+                                          cl, budget_fixed_v1(), &pools, &work, &cw, &out, &bd,
+                                          with_diag ? &cd : nullptr, cf);
+      if (cd_out != nullptr) *cd_out = cd;
+      return r;
     };
-    ember::CellLimits c1 = base; c1.max_leaf_fragments = 0;   all = CHECK(bad(c1)) && all;
-    ember::CellLimits c2 = base; c2.leaf_threshold = -1;      all = CHECK(bad(c2)) && all;
-    ember::CellLimits c3 = base; c3.max_fragments_total = 0;  all = CHECK(bad(c3)) && all;
-    ember::CellLimits c4 = base; c4.max_bounds_total = -5;    all = CHECK(bad(c4)) && all;
-    ember::CellLimits c5 = base; c5.max_depth = ember::kCellMaxDepth + 1;
-    all = CHECK(bad(c5)) && all;
-    ember::CellLimits c6 = base; c6.max_cells = 0;            all = CHECK(bad(c6)) && all;
-    // ★ 器の側も同じ値を拒む
-    ArenaLimits lim;
-    lim.max_faces = 32; lim.max_depth = 4; lim.max_cells = 32;
-    lim.leaf_threshold = -1; lim.max_leaf_fragments = 12;
-    lim.max_fragments_total = 4096; lim.max_bounds_total = 16384;
-    BooleanArena bad_arena;
-    ArenaError ae = ArenaError::proto_failed;
-    all = CHECK(!BooleanArena::create(lim, &bad_arena, &ae) && ae == ArenaError::bad_limits) && all;
-    // ★ 負の値は「セル木を使わない」とは読まない（黙って第 1 段の器を作らない）。6 項目それぞれ。
-    for (int k = 0; k < 6; ++k) {
-      ArenaLimits neg;
-      neg.max_faces = 32;
-      if (k == 0) neg.max_depth = -1;
-      if (k == 1) neg.max_cells = -1;
-      if (k == 2) neg.leaf_threshold = -1;
-      if (k == 3) neg.max_leaf_fragments = -1;
-      if (k == 4) neg.max_fragments_total = -1;
-      if (k == 5) neg.max_bounds_total = -5;
-      BooleanArena neg_arena;
-      ArenaError ae2 = ArenaError::proto_failed;
-      all = CHECK(!BooleanArena::create(neg, &neg_arena, &ae2) && ae2 == ArenaError::bad_limits) && all;
+    const ember::CellLimits base = arena.cell_limits();
+    const ember::CellLimits base24 = big.cell_limits();
+    all = CHECK_L("L_pre_base", base.leaf_threshold == 12 && base.max_leaf_fragments == 12) && all;
+    all = CHECK_L("L_pre_big", base24.leaf_threshold == 12 && base24.max_leaf_fragments == 24) && all;
+
+    // (a) 正の基準: この上限なら通る（24 面片の根を 12 面片以下へ分ける）
+    {
+      ember::CellFailure cf;
+      ember::CellDiagnostics cd;
+      all = CHECK_L("L_a_ok", call(arena, base, true, &cf, &cd).ok()) && all;
+      all = CHECK_L("L_a_split", cd.splits >= 1) && all;
+    }
+    // (b) ★★ S1 の検出器: 葉閾値 L と葉の資源上限は【別の制御】である。
+    {
+      ember::CellFailure cf;
+      ember::CellDiagnostics cd;
+      all = CHECK_L("L_b_ok12", call(big, base24, true, &cf, &cd).ok()) && all;
+      all = CHECK_L("L_b_split12", cd.splits >= 1 && cd.leaves >= 2) && all;
+      ember::CellLimits cl = base24;
+      cl.leaf_threshold = 24;
+      ember::CellFailure cf2;
+      ember::CellDiagnostics cd2;
+      all = CHECK_L("L_b_ok24", call(big, cl, true, &cf2, &cd2).ok()) && all;
+      all = CHECK_L("L_b_leaf24", cd2.splits == 0 && cd2.leaves == 1 && cd2.cells == 1) && all;
+    }
+    // (c) 葉の資源上限（★ L = 24 で根を葉にすると決めた後、上限 6 を超えるので失敗）
+    {
+      ember::CellLimits cl = base;
+      cl.leaf_threshold = 24;
+      cl.max_leaf_fragments = 6;
+      ember::CellFailure cf;
+      const auto r = call(arena, cl, true, &cf);
+      all = CHECK_L("L_c_err", r.has_error(ember::CellError::limit_fragments)) && all;
+      all = CHECK_L("L_c_pos", cf.has_cell && cf.fragments == 24 && cf.depth == 0) && all;
+    }
+    // (d) ★★ S3 の検出器: 深さの上限は【分割すると決めた後】に検査し、葉へ戻らず失敗する。
+    {
+      ember::CellLimits cl = base;
+      cl.max_depth = 0;
+      ember::CellFailure cf;
+      const auto r = call(arena, cl, true, &cf);
+      all = CHECK_L("L_d_err", r.has_error(ember::CellError::limit_depth)) && all;
+      all = CHECK_L("L_d_pos", cf.has_cell && cf.depth == 0 && cf.fragments == 24) && all;
+      ember::CellLimits cl2 = base24;
+      cl2.max_depth = 0;
+      ember::CellFailure cf2;
+      all = CHECK_L("L_d_big", call(big, cl2, true, &cf2).has_error(ember::CellError::limit_depth)) && all;
+    }
+    // (e) セル数の上限（★ 分割しようとした時点で落ちる）
+    {
+      ember::CellLimits cl = base;
+      cl.max_cells = 1;
+      ember::CellFailure cf;
+      all = CHECK_L("L_e_err", call(arena, cl, true, &cf).has_error(ember::CellError::limit_cells)) && all;
+      all = CHECK_L("L_e_pos", cf.has_cell && cf.depth == 0) && all;
+    }
+    // (f) 累積の面片数（★ 根 24 ＋ 子 24 = 48 なので 30 では足りない。分割の時点で落ちる）
+    {
+      ember::CellLimits cl = base;
+      cl.max_fragments_total = 30;
+      ember::CellFailure cf;
+      all = CHECK_L("L_f_err", call(arena, cl, true, &cf).has_error(ember::CellError::limit_fragments)) && all;
+      all = CHECK_L("L_f_pos", cf.has_cell && cf.depth == 0 && cf.fragments == 24) && all;
+      ember::CellFailure cf2;
+      all = CHECK_L("L_f_nodiag", call(arena, cl, false, &cf2).has_error(ember::CellError::limit_fragments)) && all;
+    }
+    // (g) 累積の境界数（★ 根だけで 72、子で +72）
+    {
+      ember::CellLimits cl = base;
+      cl.max_bounds_total = 100;
+      ember::CellFailure cf;
+      all = CHECK_L("L_g_err", call(arena, cl, true, &cf).has_error(ember::CellError::limit_bounds)) && all;
+      all = CHECK_L("L_g_pos", cf.has_cell && cf.depth == 0 && cf.fragments == 24) && all;
+      ember::CellFailure cf2;
+      all = CHECK_L("L_g_nodiag", call(arena, cl, false, &cf2).has_error(ember::CellError::limit_bounds)) && all;
+    }
+    // (h) ★★ S4 / F1 の検出器: 根の累積量も【生成の前（boolean_build より前）】に上限と照合する。
+    {
+      ember::CellLimits cl = base24;
+      cl.leaf_threshold = 24;
+      cl.max_fragments_total = 23;
+      ember::CellFailure cf;
+      all = CHECK_L("L_h_cf_err", call(big, cl, true, &cf).has_error(ember::CellError::limit_fragments)) && all;
+      all = CHECK_L("L_h_cf_pos", cf.has_cell && cf.depth == 0 && cf.fragments == 24) && all;
+      ember::CellFailure cf2;
+      all = CHECK_L("L_h_cf2", call(big, cl, false, &cf2).has_error(ember::CellError::limit_fragments)) && all;
+      // ★ 上限ちょうど（24 / 72）は通す
+      cl.max_fragments_total = 24;
+      cl.max_bounds_total = 72;
+      ember::CellFailure cf3;
+      all = CHECK_L("L_h_cf3", call(big, cl, true, &cf3).ok()) && all;
+      // 境界
+      ember::CellLimits cb = base24;
+      cb.leaf_threshold = 24;
+      cb.max_bounds_total = 71;
+      ember::CellFailure cf4;
+      all = CHECK_L("L_h_cf4", call(big, cb, true, &cf4).has_error(ember::CellError::limit_bounds)) && all;
+      ember::CellFailure cf5;
+      all = CHECK_L("L_h_cf5", call(big, cb, false, &cf5).has_error(ember::CellError::limit_bounds)) && all;
+      // ★ 器の容量と独立であること: 面片アリーナ 10
+      ember::CellLimits c23 = cl;
+      c23.max_fragments_total = 23;
+      ember::CellFailure cf6;
+      all = CHECK_L("L_h_cf6", call(big, c23, true, &cf6, nullptr, 10)
+                                   .has_error(ember::CellError::limit_fragments)) && all;
+      ember::CellFailure cf7;
+      all = CHECK_L("L_h_cf7_err", call(big, cl, true, &cf7, nullptr, 10)
+                                       .has_error(ember::CellError::insufficient_capacity)) && all;
+      all = CHECK_L("L_h_cf7_pos", cf7.has_cell && cf7.depth == 0 && cf7.fragments == 24) && all;
+      // ★ 平面プール（予約域の充填 59）と枠（0）
+      ember::CellFailure cf8, cf9, cf10, cf11;
+      all = CHECK_L("L_h_cf8", call(big, c23, true, &cf8, nullptr, -1, 59)
+                                   .has_error(ember::CellError::limit_fragments)) && all;
+      all = CHECK_L("L_h_cf9", call(big, cl, true, &cf9, nullptr, -1, 59)
+                                   .has_error(ember::CellError::insufficient_capacity)) && all;
+      all = CHECK_L("L_h_cf10", call(big, c23, true, &cf10, nullptr, -1, -1, 0)
+                                    .has_error(ember::CellError::limit_fragments)) && all;
+      all = CHECK_L("L_h_cf11", call(big, cl, true, &cf11, nullptr, -1, -1, 0)
+                                    .has_error(ember::CellError::insufficient_capacity)) && all;
+
+      // ★ F1 新規対照 C1〜C4（第 1 段の器 3 経路 ＋ セル木境界）
+      ember::CellLimits c71 = cl;
+      c71.max_bounds_total = 71;
+      {
+        // C1 / C1': work.face_capacity = 20
+        ember::CellFailure c1f, c1pf;
+        const auto r1 = call(big, c23, true, &c1f, nullptr, -1, -1, -1, 20);
+        all = CHECK_L("L_h_C1_err", r1.has_error(ember::CellError::limit_fragments)) && all;
+        all = CHECK_L("L_h_C1_pos", c1f.has_cell && c1f.depth == 0 && c1f.fragments == 24) && all;
+        const auto r1p = call(big, cl, true, &c1pf, nullptr, -1, -1, -1, 20);
+        all = CHECK_L("L_h_C1p", r1p.has_error(ember::CellError::build_failed) && c1pf.has_bool &&
+                                     c1pf.boolean_error == ember::BooleanError::insufficient_capacity) && all;
+      }
+      {
+        // C2 / C2': work.bound_capacity = 71
+        ember::CellFailure c2f, c2pf;
+        const auto r2 = call(big, c71, true, &c2f, nullptr, -1, -1, -1, -1, 71);
+        all = CHECK_L("L_h_C2_err", r2.has_error(ember::CellError::limit_bounds)) && all;
+        all = CHECK_L("L_h_C2_pos", c2f.has_cell && c2f.depth == 0 && c2f.fragments == 24) && all;
+        const auto r2p = call(big, cl, true, &c2pf, nullptr, -1, -1, -1, -1, 71);
+        all = CHECK_L("L_h_C2p", r2p.has_error(ember::CellError::build_failed) && c2pf.has_bool &&
+                                     c2pf.boolean_error == ember::BooleanError::insufficient_capacity) && all;
+      }
+      {
+        // C3 / C3': pools.support_capacity = 10
+        ember::CellFailure c3f, c3pf;
+        const auto r3 = call(big, c23, true, &c3f, nullptr, -1, 10);
+        all = CHECK_L("L_h_C3_err", r3.has_error(ember::CellError::limit_fragments)) && all;
+        all = CHECK_L("L_h_C3_pos", c3f.has_cell && c3f.depth == 0 && c3f.fragments == 24) && all;
+        const auto r3p = call(big, cl, true, &c3pf, nullptr, -1, 10);
+        all = CHECK_L("L_h_C3p", r3p.has_error(ember::CellError::build_failed) && c3pf.has_bool &&
+                                     c3pf.boolean_error == ember::BooleanError::insufficient_capacity) && all;
+      }
+      {
+        // C4 / C4': cw.bound_capacity = 71
+        ember::CellFailure c4f, c4pf;
+        const auto r4 = call(big, c71, true, &c4f, nullptr, -1, -1, -1, -1, -1, 71);
+        all = CHECK_L("L_h_C4_err", r4.has_error(ember::CellError::limit_bounds)) && all;
+        all = CHECK_L("L_h_C4_pos", c4f.has_cell && c4f.depth == 0 && c4f.fragments == 24) && all;
+        const auto r4p = call(big, cl, true, &c4pf, nullptr, -1, -1, -1, -1, -1, 71);
+        all = CHECK_L("L_h_C4p_err", r4p.has_error(ember::CellError::insufficient_capacity)) && all;
+        all = CHECK_L("L_h_C4p_pos", c4pf.has_cell && c4pf.depth == 0 && c4pf.fragments == 24) && all;
+      }
+      // ★ F1 新規対照 O1〜O3（TriangleInput を直接組んで whole_execute を呼ぶ）
+      {
+        // O1: 基本入口違反（36 面 > 32）＋ 低上限 23 → build_failed(invalid_input), !has_cell, exit 10
+        std::vector<ember::TriangleInput> qa36 = qa;
+        qa36.insert(qa36.end(), qa.begin(), qa.end());
+        ember::MeshInput A36;
+        A36.tris = qa36.data();
+        A36.count = static_cast<int>(qa36.size());  // 24 + 12 = 36
+        ember::CellFailure o1f;
+        const auto ro1 = call(big, c23, true, &o1f, nullptr, -1, -1, -1, -1, -1, -1, &A36, &B);
+        const Exit eo1 = exit_of_cell(ro1, o1f);
+        const bool l1 = CHECK_L("L_h_O1_err", ro1.has_error(ember::CellError::build_failed));
+        const bool l2 = CHECK_L("L_h_O1_bool",
+                                o1f.has_bool && o1f.boolean_error == ember::BooleanError::invalid_input);
+        const bool l3 = CHECK_L("L_h_O1_nocell", !o1f.has_cell);
+        const bool l4 = CHECK_L("L_h_O1_exit", eo1 == Exit::internal_contract);
+        all = l1 && l2 && l3 && l4 && all;
+        if (!(l1 && l2 && l3 && l4)) {
+          const ember::CellError ce = cell_error_of(ro1);
+          std::printf("O1 STATE error=%s has_cell=%d depth=%d frags=%d has_bool=%d exit=%d\n",
+                      cell_error_name(ce), o1f.has_cell ? 1 : 0, o1f.depth, o1f.fragments,
+                      o1f.has_bool ? 1 : 0, static_cast<int>(eo1));
+        }
+      }
+      {
+        // O2 / O2': 基本入口を満たす退化（24 面のうち 1 枚が一直線）＋ 低上限 23 → limit_fragments (5)
+        std::vector<ember::TriangleInput> qdeg = qa;
+        qdeg[0].v[0][0] = 0; qdeg[0].v[0][1] = 0; qdeg[0].v[0][2] = 0;
+        qdeg[0].v[1][0] = 1; qdeg[0].v[1][1] = 0; qdeg[0].v[1][2] = 0;
+        qdeg[0].v[2][0] = 2; qdeg[0].v[2][1] = 0; qdeg[0].v[2][2] = 0;
+        ember::MeshInput Adeg;
+        Adeg.tris = qdeg.data();
+        Adeg.count = static_cast<int>(qdeg.size());
+        ember::CellFailure o2f, o2pf;
+        const auto ro2 = call(big, c23, true, &o2f, nullptr, -1, -1, -1, -1, -1, -1, &Adeg, &B);
+        all = CHECK_L("L_h_O2_err", ro2.has_error(ember::CellError::limit_fragments)) && all;
+        all = CHECK_L("L_h_O2_pos", o2f.has_cell && o2f.depth == 0 && o2f.fragments == 24) && all;
+        all = CHECK_L("L_h_O2_exit", exit_of_cell(ro2, o2f) == Exit::capacity) && all;
+        const auto ro2p = call(big, cl, true, &o2pf, nullptr, -1, -1, -1, -1, -1, -1, &Adeg, &B);
+        all = CHECK_L("L_h_O2p", ro2p.has_error(ember::CellError::build_failed) && o2pf.has_bool &&
+                                     o2pf.boolean_error == ember::BooleanError::invalid_input) && all;
+      }
+      {
+        // O3 / O3': 基本入口を満たす座標範囲外（V = 2^26 - 1）＋ 低上限 23 → limit_fragments (5)
+        std::vector<ember::TriangleInput> qoor = qa;
+        qoor[0].v[0][0] = (1LL << 26) - 1;
+        ember::MeshInput Aoor;
+        Aoor.tris = qoor.data();
+        Aoor.count = static_cast<int>(qoor.size());
+        ember::CellFailure o3f, o3pf;
+        const auto ro3 = call(big, c23, true, &o3f, nullptr, -1, -1, -1, -1, -1, -1, &Aoor, &B);
+        all = CHECK_L("L_h_O3_err", ro3.has_error(ember::CellError::limit_fragments)) && all;
+        all = CHECK_L("L_h_O3_pos", o3f.has_cell && o3f.depth == 0 && o3f.fragments == 24) && all;
+        all = CHECK_L("L_h_O3_exit", exit_of_cell(ro3, o3f) == Exit::capacity) && all;
+        const auto ro3p = call(big, cl, true, &o3pf, nullptr, -1, -1, -1, -1, -1, -1, &Aoor, &B);
+        all = CHECK_L("L_h_O3p", ro3p.has_error(ember::CellError::build_failed) && o3pf.has_bool &&
+                                     o3pf.boolean_error == ember::BooleanError::invalid_input) && all;
+      }
+    }
+    // (j) ★★ S2 の検出器: 分割位置が入力面の平面と一致しても【避けない】。
+    {
+      std::vector<RawTri> sa, sb;
+      box_tris(-1, -1, -1, 1, 1, 1, &sa);
+      box_tris(0, 0, 0, 2, 2, 2, &sb);
+      std::vector<ember::TriangleInput> pa, pb;
+      int bad2 = -1;
+      all = CHECK_L("L_j_q1", quantize_mesh(tr, sa, &pa, &bad2) == QuantizeError::ok) && all;
+      all = CHECK_L("L_j_q2", quantize_mesh(tr, sb, &pb, &bad2) == QuantizeError::ok) && all;
+      ember::MeshInput SA, SB;
+      SA.tris = pa.data(); SA.count = static_cast<int>(pa.size());
+      SB.tris = pb.data(); SB.count = static_cast<int>(pb.size());
+      ember::PlanePools pools;
+      ember::BooleanWork work;
+      ember::OutputSoup out;
+      ember::CellWork cw;
+      big.bind(&pools, &work, &out);
+      big.bind_cells(&cw);
+      ember::BooleanDiagnostics bd;
+      ember::CellDiagnostics cd;
+      ember::CellFailure cf;
+      const auto r = ember::whole_execute(SA, SB, ember::BoolOp::unite, ember::BooleanPass::count,
+                                          base24, budget_fixed_v1(), &pools, &work, &cw, &out, &bd,
+                                          &cd, &cf);
+      all = CHECK_L("L_j_split", cd.splits >= 1 && cd.split_fallback >= 1) && all;
+      std::printf("cells_limits(j): overlapping boxes ok=%d splits=%lld fallback=%lld\n",
+                  r.ok() ? 1 : 0, cd.splits, cd.split_fallback);
+    }
+    // (i) 契約違反（★ 上限そのものが不正）と F3 二状態対照
+    {
+      const auto bad_cl = [&](ember::CellLimits cl) {
+        ember::CellFailure cf;
+        return call(arena, cl, true, &cf).has_error(ember::CellError::invalid_input);
+      };
+      ember::CellLimits c1 = base; c1.max_leaf_fragments = 0;   all = CHECK_L("L_i_c1", bad_cl(c1)) && all;
+      ember::CellLimits c2 = base; c2.leaf_threshold = -1;      all = CHECK_L("L_i_c2", bad_cl(c2)) && all;
+      ember::CellLimits c3 = base; c3.max_fragments_total = 0;  all = CHECK_L("L_i_c3", bad_cl(c3)) && all;
+      ember::CellLimits c4 = base; c4.max_bounds_total = -5;    all = CHECK_L("L_i_c4", bad_cl(c4)) && all;
+      ember::CellLimits c5 = base; c5.max_depth = ember::kCellMaxDepth + 1;
+      all = CHECK_L("L_i_c5", bad_cl(c5)) && all;
+      ember::CellLimits c6 = base; c6.max_cells = 0;            all = CHECK_L("L_i_c6", bad_cl(c6)) && all;
+      // ★ 器の側も同じ値を拒む（L = -1）
+      ArenaLimits lim;
+      lim.max_faces = 32; lim.max_depth = 4; lim.max_cells = 32;
+      lim.leaf_threshold = -1; lim.max_leaf_fragments = 12;
+      lim.max_fragments_total = 4096; lim.max_bounds_total = 16384;
+      BooleanArena bad_arena;
+      ArenaError ae = ArenaError::proto_failed;
+      all = CHECK_L("L_i_arenaL", !BooleanArena::create(lim, &bad_arena, &ae) &&
+                                      ae == ArenaError::bad_limits) && all;
+      // ★ 負の値 6 項目それぞれ（k = 0..5）
+      const char* const neg_labels[6] = {"L_i_neg_0", "L_i_neg_1", "L_i_neg_2",
+                                         "L_i_neg_3", "L_i_neg_4", "L_i_neg_5"};
+      for (int k = 0; k < 6; ++k) {
+        ArenaLimits neg;
+        neg.max_faces = 32;
+        if (k == 0) neg.max_depth = -1;
+        if (k == 1) neg.max_cells = -1;
+        if (k == 2) neg.leaf_threshold = -1;
+        if (k == 3) neg.max_leaf_fragments = -1;
+        if (k == 4) neg.max_fragments_total = -1;
+        if (k == 5) neg.max_bounds_total = -5;
+        BooleanArena neg_arena;
+        ArenaError ae2 = ArenaError::proto_failed;
+        all = CHECK_L(neg_labels[k], !BooleanArena::create(neg, &neg_arena, &ae2) &&
+                                         ae2 == ArenaError::bad_limits) && all;
+      }
+      // ★ F3 新規負対照: 6 項目のうち 1 つだけ 1、他は 0（L_i_part_0..5）
+      const char* const part_labels[6] = {"L_i_part_0", "L_i_part_1", "L_i_part_2",
+                                          "L_i_part_3", "L_i_part_4", "L_i_part_5"};
+      for (int k = 0; k < 6; ++k) {
+        ArenaLimits part;
+        part.max_faces = 32;
+        if (k == 0) part.max_depth = 1;
+        if (k == 1) part.max_cells = 1;
+        if (k == 2) part.leaf_threshold = 1;
+        if (k == 3) part.max_leaf_fragments = 1;
+        if (k == 4) part.max_fragments_total = 1;
+        if (k == 5) part.max_bounds_total = 1;
+        BooleanArena part_arena;
+        ArenaError ae_p = ArenaError::proto_failed;
+        all = CHECK_L(part_labels[k], !BooleanArena::create(part, &part_arena, &ae_p) &&
+                                          ae_p == ArenaError::bad_limits) && all;
+      }
+      // ★ F3 新規負対照: 有効な値から必須 4 上限の 1 つだけ 0（L_i_zero_0..3）
+      const char* const zero_labels[4] = {"L_i_zero_0", "L_i_zero_1", "L_i_zero_2", "L_i_zero_3"};
+      for (int k = 0; k < 4; ++k) {
+        ArenaLimits zl;
+        zl.max_faces = 32; zl.max_depth = 4; zl.max_cells = 32;
+        zl.leaf_threshold = 12; zl.max_leaf_fragments = 12;
+        zl.max_fragments_total = 4096; zl.max_bounds_total = 16384;
+        if (k == 0) zl.max_cells = 0;
+        if (k == 1) zl.max_leaf_fragments = 0;
+        if (k == 2) zl.max_fragments_total = 0;
+        if (k == 3) zl.max_bounds_total = 0;
+        BooleanArena z_arena;
+        ArenaError ae_z = ArenaError::proto_failed;
+        all = CHECK_L(zero_labels[k], !BooleanArena::create(zl, &z_arena, &ae_z) &&
+                                          ae_z == ArenaError::bad_limits) && all;
+      }
+      // ★ F3 新規正対照: 全部 0 / 有効 6 項目 / D=0・L=0 / D=61 / D=60
+      {
+        ArenaLimits zall;
+        zall.max_faces = 32;
+        BooleanArena a0;
+        ArenaError ae0 = ArenaError::proto_failed;
+        all = CHECK_L("L_i_zero_all", BooleanArena::create(zall, &a0, &ae0) && !a0.cells()) && all;
+      }
+      {
+        ArenaLimits pall;
+        pall.max_faces = 32; pall.max_depth = 4; pall.max_cells = 32;
+        pall.leaf_threshold = 12; pall.max_leaf_fragments = 12;
+        pall.max_fragments_total = 4096; pall.max_bounds_total = 16384;
+        BooleanArena ap;
+        ArenaError aep = ArenaError::proto_failed;
+        all = CHECK_L("L_i_pos_all", BooleanArena::create(pall, &ap, &aep) && ap.cells()) && all;
+      }
+      {
+        ArenaLimits d0l0;
+        d0l0.max_faces = 32; d0l0.max_depth = 0; d0l0.max_cells = 32;
+        d0l0.leaf_threshold = 0; d0l0.max_leaf_fragments = 12;
+        d0l0.max_fragments_total = 4096; d0l0.max_bounds_total = 16384;
+        BooleanArena ad0;
+        ArenaError aed0 = ArenaError::proto_failed;
+        all = CHECK_L("L_i_pos_D0L0", BooleanArena::create(d0l0, &ad0, &aed0) && ad0.cells()) && all;
+      }
+      {
+        ArenaLimits d61;
+        d61.max_faces = 32; d61.max_depth = ember::kCellMaxDepth + 1; d61.max_cells = 1;
+        d61.leaf_threshold = 0; d61.max_leaf_fragments = 1;
+        d61.max_fragments_total = 1; d61.max_bounds_total = 3;
+        BooleanArena ad61;
+        ArenaError aed61 = ArenaError::proto_failed;
+        all = CHECK_L("L_i_arena_D61", !BooleanArena::create(d61, &ad61, &aed61) &&
+                                           aed61 == ArenaError::bad_limits) && all;
+      }
+      {
+        ArenaLimits d60;
+        d60.max_faces = 32; d60.max_depth = ember::kCellMaxDepth; d60.max_cells = 1;
+        d60.leaf_threshold = 0; d60.max_leaf_fragments = 1;
+        d60.max_fragments_total = 1; d60.max_bounds_total = 3;
+        BooleanArena ad60;
+        ArenaError aed60 = ArenaError::proto_failed;
+        all = CHECK_L("L_i_arena_D60", BooleanArena::create(d60, &ad60, &aed60) && ad60.cells()) && all;
+      }
     }
   }
+
+  const std::vector<std::string> expected_L = {
+      "L_pre_q1", "L_pre_q2", "L_pre_mk12", "L_pre_mk24", "L_pre_base", "L_pre_big",
+      "L_a_ok", "L_a_split",
+      "L_b_ok12", "L_b_split12", "L_b_ok24", "L_b_leaf24",
+      "L_c_err", "L_c_pos",
+      "L_d_err", "L_d_pos", "L_d_big",
+      "L_e_err", "L_e_pos",
+      "L_f_err", "L_f_pos", "L_f_nodiag",
+      "L_g_err", "L_g_pos", "L_g_nodiag",
+      "L_h_cf_err", "L_h_cf_pos", "L_h_cf2", "L_h_cf3", "L_h_cf4", "L_h_cf5",
+      "L_h_cf6", "L_h_cf7_err", "L_h_cf7_pos", "L_h_cf8", "L_h_cf9", "L_h_cf10", "L_h_cf11",
+      "L_h_C1_err", "L_h_C1_pos", "L_h_C1p",
+      "L_h_C2_err", "L_h_C2_pos", "L_h_C2p",
+      "L_h_C3_err", "L_h_C3_pos", "L_h_C3p",
+      "L_h_C4_err", "L_h_C4_pos", "L_h_C4p_err", "L_h_C4p_pos",
+      "L_h_O1_err", "L_h_O1_bool", "L_h_O1_nocell", "L_h_O1_exit",
+      "L_h_O2_err", "L_h_O2_pos", "L_h_O2_exit", "L_h_O2p",
+      "L_h_O3_err", "L_h_O3_pos", "L_h_O3_exit", "L_h_O3p",
+      "L_i_c1", "L_i_c2", "L_i_c3", "L_i_c4", "L_i_c5", "L_i_c6",
+      "L_i_arenaL",
+      "L_i_neg_0", "L_i_neg_1", "L_i_neg_2", "L_i_neg_3", "L_i_neg_4", "L_i_neg_5",
+      "L_i_part_0", "L_i_part_1", "L_i_part_2", "L_i_part_3", "L_i_part_4", "L_i_part_5",
+      "L_i_zero_0", "L_i_zero_1", "L_i_zero_2", "L_i_zero_3",
+      "L_i_zero_all", "L_i_pos_all", "L_i_pos_D0L0", "L_i_arena_D61", "L_i_arena_D60",
+      "L_j_q1", "L_j_q2", "L_j_split"};
+  all = verify_label_table("t_cells_limits", expected_L) && all;
   if (all) bump("tool_cells_limits");
 }
 
 // ---- ⑤⑥ セル木の失敗 → 終了値の写しと、元原因の引継ぎ ----------------------------
 //
-// ★★ `exit_of_cell`（`exit_of_cell_error`）の全分岐を【直接】照合する（★ 版 1 では試験から 1 度も呼んでいなかった）。
-// ★★ 仕様担当の裁定 §6: 参照更新の【枯渇】（budget 6）と【生成層の異常】（classification 8）を分ける。
+// ★★ `exit_of_cell`（`exit_of_cell_error`）の全分岐を【直接】照合する。
+// ★★ F2: 参照更新の枯渇（budget 6）と生成層エラーの原因別写像（5 / 8 / 3 / 10）を直接表明する。
 // ★ 後半は `compute` を通し、セル側の元原因（理由・深さ・面片数・段）が Failure まで届くことを見る。
 //   ★ 保存へ進まないことは見ていない（compute は保存しない。CLI 側の試験の受け持ち）。
 void t_cells_exit_map() {
+  label_table_reset();
   bool all = true;
   using E = ember::CellError;
   using F = Fallible<int, E>;
   ember::CellFailure cf;
   ember::cell_failure_reset(&cf);
   const auto ex = [&](E e) { return exit_of_cell(F::failure(e), cf); };
-  all = CHECK(exit_of_cell(F::success(0), cf) == Exit::ok) && all;
-  all = CHECK(ex(E::invalid_input) == Exit::internal_contract) && all;
-  all = CHECK(ex(E::build_failed) == Exit::internal_contract) && all;   // ★ 原因を持たないとき
-  all = CHECK(ex(E::insufficient_capacity) == Exit::capacity) && all;
-  all = CHECK(ex(E::limit_depth) == Exit::capacity) && all;
-  all = CHECK(ex(E::limit_cells) == Exit::capacity) && all;
-  all = CHECK(ex(E::limit_fragments) == Exit::capacity) && all;
-  all = CHECK(ex(E::limit_bounds) == Exit::capacity) && all;
-  all = CHECK(ex(E::limit_planes) == Exit::capacity) && all;
-  all = CHECK(ex(E::split_failed) == Exit::arrangement) && all;
-  all = CHECK(ex(E::vertex_failed) == Exit::arrangement) && all;
-  all = CHECK(ex(E::reference_exhausted) == Exit::budget) && all;
-  all = CHECK(ex(E::reference_failed) == Exit::internal_contract) && all;   // ★ 原因なし
-  all = CHECK(ex(E::leaf_failed) == Exit::classification) && all;          // ★ 原因なし
-  // ★ 参照更新の生成層エラー → classification（第 1 段の classify_leaf のエラーと同じ意味）
+  all = CHECK_L("X_ok", exit_of_cell(F::success(0), cf) == Exit::ok) && all;
+  all = CHECK_L("X_invalid", ex(E::invalid_input) == Exit::internal_contract) && all;
+  all = CHECK_L("X_build_nocause", ex(E::build_failed) == Exit::internal_contract) && all;
+  all = CHECK_L("X_cap", ex(E::insufficient_capacity) == Exit::capacity) && all;
+  all = CHECK_L("X_ldepth", ex(E::limit_depth) == Exit::capacity) && all;
+  all = CHECK_L("X_lcells", ex(E::limit_cells) == Exit::capacity) && all;
+  all = CHECK_L("X_lfrag", ex(E::limit_fragments) == Exit::capacity) && all;
+  all = CHECK_L("X_lbounds", ex(E::limit_bounds) == Exit::capacity) && all;
+  all = CHECK_L("X_lplanes", ex(E::limit_planes) == Exit::capacity) && all;
+  all = CHECK_L("X_split", ex(E::split_failed) == Exit::arrangement) && all;
+  all = CHECK_L("X_vertex", ex(E::vertex_failed) == Exit::arrangement) && all;
+  all = CHECK_L("X_ref_exh", ex(E::reference_exhausted) == Exit::budget) && all;
+  all = CHECK_L("X_ref_nocause", ex(E::reference_failed) == Exit::internal_contract) && all;
+  all = CHECK_L("X_leaf_nocause", ex(E::leaf_failed) == Exit::classification) && all;
+  // ★ F2: 参照更新の生成層エラーは元原因ごとに写す（5 / 8 / 3 / 10）
   {
+    const auto ex_gen = [](GenerationError ge) {
+      ember::CellFailure g;
+      ember::cell_failure_reset(&g);
+      g.has_gen = true;
+      g.gen = ge;
+      return exit_of_cell(F::failure(E::reference_failed), g);
+    };
+    all = CHECK_L("X_gen_cap", ex_gen(GenerationError::insufficient_capacity) == Exit::capacity) && all;
+    all = CHECK_L("X_gen_wind", ex_gen(GenerationError::winding_overflow) == Exit::classification) && all;
+    all = CHECK_L("X_gen_fp", ex_gen(GenerationError::unsupported_fp_environment) == Exit::bad_quantize) && all;
+    all = CHECK_L("X_gen_invalid", ex_gen(GenerationError::invalid_input) == Exit::internal_contract) && all;
+    all = CHECK_L("X_gen_internal", ex_gen(GenerationError::internal_inconsistency) == Exit::internal_contract) && all;
+    // ★ 枯渇は原因の有無によらず budget
     ember::CellFailure g;
     ember::cell_failure_reset(&g);
     g.has_gen = true;
     g.gen = GenerationError::insufficient_capacity;
-    all = CHECK(exit_of_cell(F::failure(E::reference_failed), g) == Exit::classification) && all;
-    // ★ 枯渇は原因の有無によらず budget
-    all = CHECK(exit_of_cell(F::failure(E::reference_exhausted), g) == Exit::budget) && all;
+    all = CHECK_L("X_ref_exh_withgen", exit_of_cell(F::failure(E::reference_exhausted), g) == Exit::budget) && all;
   }
   // ★ 葉・根の失敗は、保持した BooleanError の意味をそのまま使う（6 値すべて）
   {
-    const ember::BooleanError be[] = {
+    const ember::BooleanError be[6] = {
         ember::BooleanError::invalid_input,        ember::BooleanError::insufficient_capacity,
         ember::BooleanError::arrangement_failed,   ember::BooleanError::classification_failed,
         ember::BooleanError::exhausted_leaf,       ember::BooleanError::scan_mismatch};
-    for (ember::BooleanError b : be) {
+    const char* const leaf_labels[6] = {"X_bool_leaf_0", "X_bool_leaf_1", "X_bool_leaf_2",
+                                        "X_bool_leaf_3", "X_bool_leaf_4", "X_bool_leaf_5"};
+    const char* const build_labels[6] = {"X_bool_build_0", "X_bool_build_1", "X_bool_build_2",
+                                         "X_bool_build_3", "X_bool_build_4", "X_bool_build_5"};
+    for (int i = 0; i < 6; ++i) {
       ember::CellFailure g;
       ember::cell_failure_reset(&g);
       g.has_bool = true;
-      g.boolean_error = b;
-      all = CHECK(exit_of_cell(F::failure(E::leaf_failed), g) == exit_of(b)) && all;
-      all = CHECK(exit_of_cell(F::failure(E::build_failed), g) == exit_of(b)) && all;
+      g.boolean_error = be[i];
+      all = CHECK_L(leaf_labels[i], exit_of_cell(F::failure(E::leaf_failed), g) == exit_of(be[i])) && all;
+      all = CHECK_L(build_labels[i], exit_of_cell(F::failure(E::build_failed), g) == exit_of(be[i])) && all;
     }
   }
-  // ★ 理由の取り出しが全値で往復すること（★ 列挙の件数との一致は status.hpp の static_assert が見る）
+  // ★ 理由の取り出しが全値で往復すること
   {
-    const E es[] = {E::invalid_input,   E::build_failed,        E::insufficient_capacity,
-                    E::limit_depth,     E::limit_cells,         E::limit_fragments,
-                    E::limit_bounds,    E::limit_planes,        E::split_failed,
-                    E::reference_exhausted, E::reference_failed, E::leaf_failed,
-                    E::vertex_failed};
-    for (E e : es) all = CHECK(cell_error_of(F::failure(e)) == e) && all;
+    const E es[13] = {E::invalid_input,   E::build_failed,        E::insufficient_capacity,
+                      E::limit_depth,     E::limit_cells,         E::limit_fragments,
+                      E::limit_bounds,    E::limit_planes,        E::split_failed,
+                      E::reference_exhausted, E::reference_failed, E::leaf_failed,
+                      E::vertex_failed};
+    const char* const rt_labels[13] = {
+        "X_roundtrip_0", "X_roundtrip_1", "X_roundtrip_2", "X_roundtrip_3",
+        "X_roundtrip_4", "X_roundtrip_5", "X_roundtrip_6", "X_roundtrip_7",
+        "X_roundtrip_8", "X_roundtrip_9", "X_roundtrip_10", "X_roundtrip_11",
+        "X_roundtrip_12"};
+    for (int i = 0; i < 13; ++i)
+      all = CHECK_L(rt_labels[i], cell_error_of(F::failure(es[i])) == es[i]) && all;
   }
   // ★ adopt_cell: セル側の元原因が Failure へ写ること
   {
@@ -1475,10 +1764,11 @@ void t_cells_exit_map() {
     Failure f;
     failure_reset(&f);
     adopt_cell(&f, E::reference_failed, g);
-    all = CHECK(f.has_cell && f.cell == E::reference_failed && f.cell_depth == 3 &&
-                f.cell_fragments == 17) && all;
-    all = CHECK(f.has_gen && f.gen == GenerationError::winding_overflow) && all;
-    all = CHECK(f.has_vertex && f.vertex == VertexEnumError::no_unique_intersection) && all;
+    all = CHECK_L("X_adopt_cell", f.has_cell && f.cell == E::reference_failed &&
+                                      f.cell_depth == 3 && f.cell_fragments == 17) && all;
+    all = CHECK_L("X_adopt_gen", f.has_gen && f.gen == GenerationError::winding_overflow) && all;
+    all = CHECK_L("X_adopt_vertex",
+                  f.has_vertex && f.vertex == VertexEnumError::no_unique_intersection) && all;
   }
   // ★ adopt_cell: 葉・根の失敗では、保持した BooleanFailure（段・BSP・生成層）を写す
   {
@@ -1493,11 +1783,14 @@ void t_cells_exit_map() {
     Failure f;
     failure_reset(&f);
     adopt_cell(&f, E::leaf_failed, g);
-    all = CHECK(f.has_stage && f.stage == ember::BooleanStage::classification) && all;
-    all = CHECK(f.has_gen && f.gen == GenerationError::internal_inconsistency) && all;
-    all = CHECK(f.cell == E::leaf_failed && f.cell_depth == 1 && f.cell_fragments == 5) && all;
+    all = CHECK_L("X_adoptb_stage",
+                  f.has_stage && f.stage == ember::BooleanStage::classification) && all;
+    all = CHECK_L("X_adoptb_gen",
+                  f.has_gen && f.gen == GenerationError::internal_inconsistency) && all;
+    all = CHECK_L("X_adoptb_cell",
+                  f.cell == E::leaf_failed && f.cell_depth == 1 && f.cell_fragments == 5) && all;
   }
-  // ★ compute を通す: 深さの上限で落ちる設定（24 面片・L = 12・D = 0）
+  // ★ compute を通す: 深さの上限で落ちる設定（24 面片・L = 12・D = 0）と 36 面の build_failed
   {
     std::vector<RawTri> ra, rb;
     box_tris(0, 0, 0, 2, 2, 2, &ra);
@@ -1505,47 +1798,68 @@ void t_cells_exit_map() {
     const Transform tr = reg::identity();
     std::vector<ember::TriangleInput> qa, qb;
     int bad = -1;
-    all = CHECK(quantize_mesh(tr, ra, &qa, &bad) == QuantizeError::ok) && all;
-    all = CHECK(quantize_mesh(tr, rb, &qb, &bad) == QuantizeError::ok) && all;
+    all = CHECK_L("X_cmp_q1", quantize_mesh(tr, ra, &qa, &bad) == QuantizeError::ok) && all;
+    all = CHECK_L("X_cmp_q2", quantize_mesh(tr, rb, &qb, &bad) == QuantizeError::ok) && all;
     ArenaLimits lim;
     lim.max_faces = 32; lim.max_depth = 0; lim.max_cells = 32;
     lim.leaf_threshold = 12; lim.max_leaf_fragments = 12;
     lim.max_fragments_total = 4096; lim.max_bounds_total = 16384;
     BooleanArena arena;
     ArenaError ae = ArenaError::bad_limits;
-    if (!CHECK(BooleanArena::create(lim, &arena, &ae))) return;
-    Failure f;
-    RunOutput ro;
-    const Exit e = compute(qa, qb, ember::BoolOp::unite, false, tr, &arena, &f, &ro, false);
-    all = CHECK(e == Exit::capacity && f.code == Exit::capacity) && all;
-    all = CHECK(f.has_cell && f.cell == E::limit_depth && f.cell_depth == 0 &&
-                f.cell_fragments == 24) && all;
-    all = CHECK(!f.has_stage) && all;   // ★ セル側の資源上限は段を持たない（元原因は f.cell）
-    // ★ 旧版にあった「件数 0・本文が空」の検査は外した（compute が冒頭で 0・空にするので常に真だった）
+    const bool ok_a1 = CHECK_L("X_cmp_arena", BooleanArena::create(lim, &arena, &ae));
+    all = ok_a1 && all;
+    if (ok_a1) {
+      Failure f;
+      RunOutput ro;
+      const Exit e = compute(qa, qb, ember::BoolOp::unite, false, tr, &arena, &f, &ro, false);
+      all = CHECK_L("X_cmp_exit", e == Exit::capacity && f.code == Exit::capacity) && all;
+      all = CHECK_L("X_cmp_cell", f.has_cell && f.cell == E::limit_depth && f.cell_depth == 0 &&
+                                      f.cell_fragments == 24) && all;
+      all = CHECK_L("X_cmp_nostage", !f.has_stage) && all;
 
-    // ★ 根の組立ての失敗（36 面）: boolean_build の固定の門 kBoolMaxFaces（32）で invalid_input になり、
-    //   終了値は internal_contract。★ 第 1 段と同じく段は build。セルに入る前なので深さ・面片数は持たない
-    std::vector<RawTri> rc;
-    box_tris(10, 10, 10, 12, 12, 12, &rc);
-    std::vector<ember::TriangleInput> qc;
-    all = CHECK(quantize_mesh(tr, rc, &qc, &bad) == QuantizeError::ok) && all;
-    std::vector<ember::TriangleInput> qa2 = qa;
-    qa2.insert(qa2.end(), qc.begin(), qc.end());
-    ArenaLimits lim2 = lim;
-    lim2.max_depth = 4;
-    BooleanArena arena2;
-    if (!CHECK(BooleanArena::create(lim2, &arena2, &ae))) return;
-    Failure f2;
-    RunOutput ro2;
-    const Exit e2 = compute(qa2, qb, ember::BoolOp::unite, false, tr, &arena2, &f2, &ro2, false);
-    all = CHECK(e2 == Exit::internal_contract && f2.code == e2) && all;
-    all = CHECK(f2.has_cell && f2.cell == E::build_failed && f2.cell_depth == -1 &&
-                f2.cell_fragments == -1) && all;
-    all = CHECK(f2.has_stage && f2.stage == ember::BooleanStage::build) && all;
-    if (e2 != Exit::internal_contract || !f2.has_stage)
-      std::printf("cells_exit_map: build failure exit=%d has_stage=%d\n", static_cast<int>(e2),
-                  f2.has_stage ? 1 : 0);
+      std::vector<RawTri> rc;
+      box_tris(10, 10, 10, 12, 12, 12, &rc);
+      std::vector<ember::TriangleInput> qc;
+      all = CHECK_L("X_bld_q", quantize_mesh(tr, rc, &qc, &bad) == QuantizeError::ok) && all;
+      std::vector<ember::TriangleInput> qa2 = qa;
+      qa2.insert(qa2.end(), qc.begin(), qc.end());
+      ArenaLimits lim2 = lim;
+      lim2.max_depth = 4;
+      BooleanArena arena2;
+      const bool ok_a2 = CHECK_L("X_bld_arena", BooleanArena::create(lim2, &arena2, &ae));
+      all = ok_a2 && all;
+      if (ok_a2) {
+        Failure f2;
+        RunOutput ro2;
+        const Exit e2 = compute(qa2, qb, ember::BoolOp::unite, false, tr, &arena2, &f2, &ro2, false);
+        all = CHECK_L("X_bld_exit", e2 == Exit::internal_contract && f2.code == e2) && all;
+        all = CHECK_L("X_bld_cell", f2.has_cell && f2.cell == E::build_failed &&
+                                        f2.cell_depth == -1 && f2.cell_fragments == -1) && all;
+        all = CHECK_L("X_bld_stage", f2.has_stage && f2.stage == ember::BooleanStage::build) && all;
+        if (e2 != Exit::internal_contract || !f2.has_stage)
+          std::printf("cells_exit_map: build failure exit=%d has_stage=%d\n", static_cast<int>(e2),
+                      f2.has_stage ? 1 : 0);
+      }
+    }
   }
+
+  const std::vector<std::string> expected_X = {
+      "X_ok", "X_invalid", "X_build_nocause", "X_cap", "X_ldepth", "X_lcells",
+      "X_lfrag", "X_lbounds", "X_lplanes", "X_split", "X_vertex", "X_ref_exh",
+      "X_ref_nocause", "X_leaf_nocause",
+      "X_gen_cap", "X_gen_wind", "X_gen_fp", "X_gen_invalid", "X_gen_internal",
+      "X_ref_exh_withgen",
+      "X_bool_leaf_0", "X_bool_leaf_1", "X_bool_leaf_2", "X_bool_leaf_3", "X_bool_leaf_4", "X_bool_leaf_5",
+      "X_bool_build_0", "X_bool_build_1", "X_bool_build_2", "X_bool_build_3", "X_bool_build_4", "X_bool_build_5",
+      "X_roundtrip_0", "X_roundtrip_1", "X_roundtrip_2", "X_roundtrip_3",
+      "X_roundtrip_4", "X_roundtrip_5", "X_roundtrip_6", "X_roundtrip_7",
+      "X_roundtrip_8", "X_roundtrip_9", "X_roundtrip_10", "X_roundtrip_11",
+      "X_roundtrip_12",
+      "X_adopt_cell", "X_adopt_gen", "X_adopt_vertex",
+      "X_adoptb_stage", "X_adoptb_gen", "X_adoptb_cell",
+      "X_cmp_q1", "X_cmp_q2", "X_cmp_arena", "X_cmp_exit", "X_cmp_cell", "X_cmp_nostage",
+      "X_bld_q", "X_bld_arena", "X_bld_exit", "X_bld_cell", "X_bld_stage"};
+  all = verify_label_table("t_cells_exit_map", expected_X) && all;
   if (all) bump("tool_cells_exit_map");
 }
 
