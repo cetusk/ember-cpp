@@ -25,6 +25,7 @@ void usage() {
                "           [--quantize-scale <int> --quantize-origin <x> <y> <z>]\n"
                "           [--max-faces <int>] [--leaf-threshold <int>] [--max-depth <int>]\n"
                "           [--threads <int>] [--budget-preset fixed-v1]\n"
+               "           [--assume-nsi] [--assume-nnc]\n"
                "           [--report <f>] [--export-obj <f>] [--dry-run]\n"
                "  defaults: --max-faces %d --leaf-threshold %d --max-depth %d --threads %d\n",
                kDefaultCliMaxFaces, kDefaultCliLeafThreshold, kDefaultCliMaxDepth,
@@ -93,7 +94,7 @@ int run_main(int argc, char** argv) {
   std::string org_s[3];
   bool have_scale = false, have_origin = false, have_preset = false;
   bool have_max_faces = false, have_leaf_thresh = false, have_max_depth = false;
-  bool have_threads = false;
+  bool have_threads = false, have_nsi = false, have_nnc = false;
   bool seen_op = false, seen_a = false, seen_b = false, seen_out = false;
   bool seen_report = false, seen_export = false;
   for (int i = 1; i < argc; ++i) {
@@ -121,6 +122,16 @@ int run_main(int argc, char** argv) {
     } else if (k == "--dry-run") {
       if (o.dry_run) { std::fprintf(stderr, "error: --dry-run given twice\n"); return 1; }
       o.dry_run = true;
+    } else if (k == "--assume-nsi") {
+      if (have_nsi) { std::fprintf(stderr, "error: --assume-nsi given twice\n"); return 1; }
+      have_nsi = true;
+      o.assumptions.nsi_a = true;
+      o.assumptions.nsi_b = true;
+    } else if (k == "--assume-nnc") {
+      if (have_nnc) { std::fprintf(stderr, "error: --assume-nnc given twice\n"); return 1; }
+      have_nnc = true;
+      o.assumptions.nnc_a = true;
+      o.assumptions.nnc_b = true;
     } else if (k == "--quantize-scale" && need(1)) {
       if (have_scale) { std::fprintf(stderr, "error: --quantize-scale given twice\n"); return 1; }
       scale_s = argv[++i]; have_scale = true;
@@ -151,6 +162,11 @@ int run_main(int argc, char** argv) {
   // ★ --dry-run と --export-obj の同時指定は拒否する（黙って無視しない）
   if (o.dry_run && !o.export_obj.empty()) {
     std::fprintf(stderr, "error: --dry-run and --export-obj cannot be combined\n");
+    return 1;
+  }
+  // ★ --assume-nnc は自己交差なし（--assume-nsi）を前提とする（暗黙に有効化しない）
+  if (have_nnc && !have_nsi) {
+    std::fprintf(stderr, "error: --assume-nnc requires --assume-nsi\n");
     return 1;
   }
   if (have_scale) {
@@ -320,7 +336,7 @@ int run_main(int argc, char** argv) {
   Failure f;
   RunOutput ro;
   const Exit e = compute(qa, qb, o.op, o.dry_run, tr, budget_fixed_v1(), o.threads, &arena, &f, &ro,
-                         /*want_obj=*/!o.export_obj.empty());
+                         /*want_obj=*/!o.export_obj.empty(), o.assumptions);
   if (e != Exit::ok) {
     std::fprintf(stderr, "error: boolean failed (exit=%s", name_of(e));
     if (f.has_stage) std::fprintf(stderr, ", stage=%d", static_cast<int>(f.stage));
@@ -349,8 +365,9 @@ int run_main(int argc, char** argv) {
     if (ro.used_cells) {
       char cbuf[256];
       std::snprintf(cbuf, sizeof(cbuf),
-                    "cells %lld\nsplits %lld\nleaves %lld\ndepth_seen %lld\n",
-                    ro.cells.cells, ro.cells.splits, ro.cells.leaves, ro.cells.depth_seen);
+                    "cells %lld\nsplits %lld\nleaves %lld\nearly_discarded %lld\ndepth_seen %lld\n",
+                    ro.cells.cells, ro.cells.splits, ro.cells.leaves, ro.cells.early_discarded,
+                    ro.cells.depth_seen);
       ro.report_text += cbuf;
     }
   }

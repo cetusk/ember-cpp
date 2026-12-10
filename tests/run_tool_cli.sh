@@ -389,6 +389,38 @@ else
 fi
 if [ "$par_ok" = "1" ]; then bump "cli_general_gt32_parallel_deterministic"; fi
 
+# ★ Track H: --assume-nsi / --assume-nnc の不正引数拒否
+bad_assume_ok=1
+rc=$(run --op unite --a "$A" --b "$B" --out "$WORK/bad_nnc.soup" --assume-nnc)
+if ! check "--assume-nnc 単独拒否" "$rc" "1" || [ -e "$WORK/bad_nnc.soup" ]; then bad_assume_ok=0; fi
+rc=$(run --op unite --a "$A" --b "$B" --out "$WORK/bad_nsi2.soup" --assume-nsi --assume-nsi)
+if ! check "--assume-nsi 重複拒否" "$rc" "1" || [ -e "$WORK/bad_nsi2.soup" ]; then bad_assume_ok=0; fi
+rc=$(run --op unite --a "$A" --b "$B" --out "$WORK/bad_nnc2.soup" --assume-nsi --assume-nnc --assume-nnc)
+if ! check "--assume-nnc 重複拒否" "$rc" "1" || [ -e "$WORK/bad_nnc2.soup" ]; then bad_assume_ok=0; fi
+if [ "$bad_assume_ok" = "1" ]; then bump "cli_bad_assume_flags"; fi
+
+# ★ Track H: --assume-nsi / --assume-nnc の 3 演算バイト完全一致と early_discarded 報告
+assume_ok=1
+for op in unite intersect subtract; do
+  rc1=$(run --op "$op" --a "$WORK/subbox_a.obj" --b "$WORK/subbox_b.obj" \
+            --out "$WORK/gt32_nsi_$op.soup" --assume-nsi --report "$WORK/gt32_nsi_$op.txt")
+  rc2=$(run --op "$op" --a "$WORK/subbox_a.obj" --b "$WORK/subbox_b.obj" \
+            --out "$WORK/gt32_nnc_$op.soup" --assume-nsi --assume-nnc --threads 2)
+  if ! check "60面 op=$op --assume-nsi exit" "$rc1" "0" \
+     || ! check "60面 op=$op --assume-nsi --assume-nnc exit" "$rc2" "0"; then
+    assume_ok=0
+    continue
+  fi
+  if ! cmp -s "$WORK/gt32_$op.soup" "$WORK/gt32_nsi_$op.soup" \
+     || ! cmp -s "$WORK/gt32_$op.soup" "$WORK/gt32_nnc_$op.soup" \
+     || ! grep -qE '^early_discarded [0-9]+$' "$WORK/gt32_nsi_$op.txt"; then
+    failures=$(( failures + 1 ))
+    echo "CHECK FAIL: 60面 op=$op --assume-nsi/--assume-nnc の一致または early_discarded 報告が不正"
+    assume_ok=0
+  fi
+done
+if [ "$assume_ok" = "1" ]; then bump "cli_assume_nsi_nnc_exact"; fi
+
 # ★ 60 面セル木経路の近似 export
 rc=$(run --op unite --a "$WORK/subbox_a.obj" --b "$WORK/subbox_b.obj" \
          --out "$WORK/gt32_x.soup" --export-obj "$WORK/gt32_x.obj")
@@ -504,6 +536,7 @@ required=(
   cli_too_many_faces cli_bad_max_faces cli_bad_cell_opts cli_bad_threads
   cli_general_gt32_ops cli_general_gt32_deterministic
   cli_general_gt32_parallel_deterministic
+  cli_bad_assume_flags cli_assume_nsi_nnc_exact
   cli_general_gt32_export_obj cli_max_faces_custom_limit
   cli_same_input_allowed
   cli_path_probe_failed cli_probe_failed_before_save cli_read_failed_unpublished
@@ -516,9 +549,9 @@ if [ "${#count[@]}" -gt 0 ]; then
   for k in "${!count[@]}"; do printf '%-32s %d\n' "$k" "${count[$k]}"; done
 fi
 # ★ 名簿そのものが縮んでいないこと（名簿を空にすれば無検査で緑になる）
-if [ "${#required[@]}" -lt 35 ]; then
+if [ "${#required[@]}" -lt 37 ]; then
   failures=$(( failures + 1 ))
-  echo "ROSTER FAIL: required の件数 ${#required[@]} < 35"
+  echo "ROSTER FAIL: required の件数 ${#required[@]} < 37"
 fi
 for name in "${required[@]}"; do
   if [ "${count[$name]:-0}" -le 0 ]; then

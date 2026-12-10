@@ -163,6 +163,17 @@ inline void boolean_diag_reset(BooleanDiagnostics* d) {
 //     ★ boolean_build は【入力が空でも】末尾の番兵 face_bound_begin[0] を書く。
 //     すなわち「空入力なら作業域の配列を 1 つも触らない」という旧来の性質は【無くなった】。
 
+// ---- 入力仮定（EMBER §4.5.1 の明示オプトイン。既定はすべて false = 一般 PWN 契約）----
+//   nsi_a / nsi_b: 各メッシュに自己交差・共面重複がない（単一メッシュ葉の対 BSP を省略可）
+//   nnc_a / nnc_b: 上に加え、入れ子成分がなく一貫した向きを持つ閉多様体（単一メッシュ葉の分類を 1 面片に集約可）
+//   ★ nnc_* は対応する nsi_* も true のときだけ有効になる。
+struct InputAssumptions {
+  bool nsi_a = false;
+  bool nnc_a = false;
+  bool nsi_b = false;
+  bool nnc_b = false;
+};
+
 // ---- 作業域（呼出側所有）------------------------------------------------------
 struct BooleanWork {
   BspArena arena;   // ★ branch_counts は面ごとに 0 へ戻す（bsp_init は初期化しない）
@@ -462,7 +473,9 @@ inline Fallible<int, BooleanError> cell_execute(const LocalContext& ctx, int fac
                                                 BooleanPass pass, const CandidateBudget& budget,
                                                 PlanePools* pools, BooleanWork* work,
                                                 OutputSoup* out, BooleanDiagnostics* diag,
-                                                BooleanFailure* fail) {
+                                                BooleanFailure* fail,
+                                                const InputAssumptions& assumptions =
+                                                    InputAssumptions()) {
   using F = Fallible<int, BooleanError>;
   namespace d6 = detail_a6;
   // ★ 契約 (14): 入口契約の違反は【build 段の材料の不備】として報告する。
@@ -563,6 +576,162 @@ inline Fallible<int, BooleanError> cell_execute(const LocalContext& ctx, int fac
     if (ctx.reference.def[i] < 0 || ctx.reference.def[i] >= pools->support_count)
       return entry_fail(BooleanError::invalid_input);
 
+  // ★ 単一メッシュ葉の判定（EMBER §4.5.1 NSI/NNC オプトイン用）
+  bool all_a = true;
+  bool all_b = true;
+  for (int i = 0; i < total; ++i) {
+    if (ctx.soup.faces[i].id < faces_a) all_b = false;
+    else all_a = false;
+    if (!all_a && !all_b) break;
+  }
+  const bool use_nsi = (all_a && assumptions.nsi_a) || (all_b && assumptions.nsi_b);
+  const bool use_nnc = use_nsi && ((all_a && assumptions.nnc_a) || (all_b && assumptions.nnc_b));
+
+  // ★ 保守的純整数 AABB（EMBER §4.5.5。動的確保なし、偽離隔ゼロ保証）。
+  //   use_nnc 時は対 BSP なし・分類も 1 回だけなので AABB 事前列挙のほうが重く省略する。
+  constexpr int kAabbStackMax = 128;
+  FaceAabb aabbs[kAabbStackMax];
+  const bool use_aabb = (!use_nnc && total <= kAabbStackMax);
+  if (use_aabb) {
+    for (int i = 0; i < total; ++i) {
+      const SoupFace& fi = ctx.soup.faces[i];
+      if (work->ws.vertices != nullptr && work->ws.vertex_capacity >= fi.bounds.count) {
+        PolygonBounds fb = fi.bounds;
+        fb.edges = ctx.pl.edges;
+        fb.supports = ctx.pl.supports;
+        Fallible<int, VertexEnumError> ev =
+            enumerate_vertices(ctx.pl.supports[fi.support_index], fb, work->ws.vertices,
+                               work->ws.vertex_capacity);
+        if (ev.ok() && ev.value() >= 3) {
+          FaceAabb bx = point_aabb(work->ws.vertices[0].point());
+          for (int vi = 1; vi < ev.value(); ++vi)
+            bx = aabb_union(bx, point_aabb(work->ws.vertices[vi].point()));
+          aabbs[i] = bx;
+        } else {
+          aabbs[i] = aabb_unbounded();
+        }
+      } else {
+        aabbs[i] = aabb_unbounded();
+      }
+    }
+  }
+  LocalContext ctx_local = ctx;
+  if (use_aabb) ctx_local.face_aabbs = aabbs;
+
+  if (use_nsi) {
+    bool nnc_published = false;
+    std::int64_t nnc_wf[kBoolDim] = {0, 0};
+    std::int64_t nnc_wb[kBoolDim] = {0, 0};
+    for (int t = 0; t < total; ++t) {
+      const PolygonBounds& fb = ctx.soup.faces[t].bounds;
+      if (diag != nullptr) {
+        diag->faces += 1;
+        diag->leaves += 1;
+        diag->leaves_valid += 1;
+      }
+      if (fb.count > work->leaf_capacity) {
+        if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::arrangement; }
+        return F::failure(BooleanError::insufficient_capacity);
+      }
+
+      LeafOutcome outcome;
+      outcome.published = false;
+      std::int64_t wf[kBoolDim] = {0, 0};
+      std::int64_t wb[kBoolDim] = {0, 0};
+      if (!use_nnc || t == 0) {
+        for (int i = 0; i < fb.count; ++i) {
+          work->leaf_kind[i] = fb.kind[i];
+          work->leaf_index[i] = fb.index[i];
+        }
+        PolygonBounds lb;
+        lb.kind = work->leaf_kind;
+        lb.index = work->leaf_index;
+        lb.edges = ctx.pl.edges;
+        lb.supports = ctx.pl.supports;
+        lb.count = fb.count;
+
+        GenerationDiagnostics gd;
+        work->ws.store.used = work->ws.store.prefix_count;
+        Fallible<Completion, GenerationError> r =
+            classify_leaf(ctx_local, budget, ctx.soup.faces[t].support_index, lb, true, &work->ws,
+                          &outcome, wf, wb, nullptr, nullptr, &gd);
+        if (!r.ok()) {
+          if (fail != nullptr) {
+            fail->has_stage = true;
+            fail->stage = BooleanStage::classification;
+            fail->has_gen = true;
+            fail->gen = d6::gen_error_of_completion(r);
+          }
+          return F::failure(BooleanError::classification_failed);
+        }
+        if (r.value() == Completion::exhausted) {
+          if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::classification; }
+          return F::failure(BooleanError::exhausted_leaf);
+        }
+        if (diag != nullptr) diag->invalid_excluded += gd.invalid_excluded;
+        if (use_nnc) {
+          nnc_published = outcome.published;
+          for (int k = 0; k < kBoolDim; ++k) {
+            nnc_wf[k] = wf[k];
+            nnc_wb[k] = wb[k];
+          }
+        }
+      } else {
+        outcome.published = nnc_published;
+        for (int k = 0; k < kBoolDim; ++k) {
+          wf[k] = nnc_wf[k];
+          wb[k] = nnc_wb[k];
+        }
+      }
+      if (!outcome.published) continue;
+      if (diag != nullptr) diag->published += 1;
+
+      const bool in_f = d6::indicator(wf, op);
+      const bool in_b = d6::indicator(wb, op);
+      if (in_f == in_b) {
+        if (diag != nullptr) diag->dropped += 1;
+        continue;
+      }
+      const bool flip = in_f;
+      if (diag != nullptr) {
+        if (flip) diag->flipped += 1;
+        else diag->kept += 1;
+      }
+
+      if (pass == BooleanPass::fill) {
+        if (out->poly_count >= out->poly_capacity) {
+          if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::output; }
+          return F::failure(BooleanError::insufficient_capacity);
+        }
+        if (fb.count > out->bound_capacity - out->bound_count) {
+          if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::output; }
+          return F::failure(BooleanError::insufficient_capacity);
+        }
+        OutputPolygon& p = out->polys[out->poly_count];
+        p.support_index = flip ? (ctx.soup.faces[t].support_index + 1)
+                               : ctx.soup.faces[t].support_index;
+        p.bounds_begin = out->bound_count;
+        p.bounds_count = fb.count;
+        for (int i = 0; i < fb.count; ++i) {
+          const int src = flip ? (fb.count - 1 - i) : i;
+          out->bound_kind[out->bound_count + i] = fb.kind[src];
+          out->bound_index[out->bound_count + i] = fb.index[src];
+        }
+        out->bound_count += fb.count;
+        out->poly_count += 1;
+      } else {
+        const int kIntMax = std::numeric_limits<int>::max();
+        if (out->poly_count == kIntMax || fb.count > kIntMax - out->bound_count) {
+          if (fail != nullptr) { fail->has_stage = true; fail->stage = BooleanStage::output; }
+          return F::failure(BooleanError::insufficient_capacity);
+        }
+        out->poly_count += 1;
+        out->bound_count += fb.count;
+      }
+    }
+    return F::success(out->poly_count);
+  }
+
   for (int t = 0; t < total; ++t) {
     // ★ bsp_init は branch_counts を初期化しない（bsp.hpp:38）。面ごとに戻す。
     for (int i = 0; i < 5; ++i) work->arena.branch_counts[i] = 0;
@@ -579,6 +748,7 @@ inline Fallible<int, BooleanError> cell_execute(const LocalContext& ctx, int fac
 
     for (int o = 0; o < total; ++o) {
       if (o == t) continue;  // ★ 自己面は挿入対象から除く
+      if (use_aabb && aabb_disjoint(aabbs[t], aabbs[o])) continue;  // ★ 厳密保守 AABB 離隔
       CutPlaneRef osup;
       osup.kind = BoundKind::support;
       osup.index = ctx.soup.faces[o].support_index;          // ★ U3: 並び順ではなく大域索引
@@ -641,8 +811,8 @@ inline Fallible<int, BooleanError> cell_execute(const LocalContext& ctx, int fac
       std::int64_t wb[kBoolDim] = {0, 0};
       work->ws.store.used = work->ws.store.prefix_count;  // ★ 巻戻し先は呼出開始時 used
       Fallible<Completion, GenerationError> r =
-          classify_leaf(ctx, budget, ctx.soup.faces[t].support_index, lb, node.valid, &work->ws,
-                        &outcome, wf, wb, nullptr, nullptr, &gd);
+          classify_leaf(ctx_local, budget, ctx.soup.faces[t].support_index, lb, node.valid,
+                        &work->ws, &outcome, wf, wb, nullptr, nullptr, &gd);
       if (!r.ok()) {
         if (fail != nullptr) {
           fail->has_stage = true;
@@ -741,7 +911,9 @@ inline Fallible<int, BooleanError> boolean_execute(const MeshInput& a, const Mes
                                                    const CandidateBudget& budget,
                                                    PlanePools* pools, BooleanWork* work,
                                                    OutputSoup* out, BooleanDiagnostics* diag,
-                                                   BooleanFailure* fail) {
+                                                   BooleanFailure* fail,
+                                                   const InputAssumptions& assumptions =
+                                                       InputAssumptions()) {
   using F = Fallible<int, BooleanError>;
   namespace d6 = detail_a6;
   boolean_diag_reset(diag);
@@ -790,7 +962,7 @@ inline Fallible<int, BooleanError> boolean_execute(const MeshInput& a, const Mes
 
   // ★ U1: ここから先は一般の葉の入口へ委譲する（★ 振る舞いは変えない）
   return cell_execute(ctx, a.count, static_cast<long long>(total), op, pass, budget, pools, work,
-                      out, diag, fail);
+                      out, diag, fail, assumptions);
 }
 
 // ---- ★ 二走査の公開手順（R1。公開の責任を API 側へ置く）----------------------
@@ -810,7 +982,9 @@ inline Fallible<BooleanCounts, BooleanError> boolean_count(const MeshInput& a, c
                                                            const CandidateBudget& budget,
                                                            PlanePools* pools, BooleanWork* work,
                                                            BooleanDiagnostics* diag,
-                                                           BooleanFailure* fail) {
+                                                           BooleanFailure* fail,
+                                                           const InputAssumptions& assumptions =
+                                                               InputAssumptions()) {
   using F = Fallible<BooleanCounts, BooleanError>;
   OutputSoup probe;
   probe.polys = nullptr;
@@ -820,8 +994,8 @@ inline Fallible<BooleanCounts, BooleanError> boolean_count(const MeshInput& a, c
   probe.bound_index = nullptr;
   probe.bound_capacity = 0;
   probe.bound_count = 0;
-  Fallible<int, BooleanError> r =
-      boolean_execute(a, b, op, BooleanPass::count, budget, pools, work, &probe, diag, fail);
+  Fallible<int, BooleanError> r = boolean_execute(a, b, op, BooleanPass::count, budget, pools, work,
+                                                  &probe, diag, fail, assumptions);
   if (!r.ok()) return F::failure(detail_a6::error_of_bool(r));
   BooleanCounts c;
   c.poly_count = probe.poly_count;
@@ -833,7 +1007,8 @@ inline Fallible<BooleanCounts, BooleanError> boolean_count(const MeshInput& a, c
 inline Fallible<BooleanCounts, BooleanError> boolean_publish(
     const MeshInput& a, const MeshInput& b, BoolOp op, const CandidateBudget& budget,
     const BooleanCounts& expected, PlanePools* pools, BooleanWork* work, OutputSoup* out,
-    BooleanDiagnostics* diag, BooleanFailure* fail) {
+    BooleanDiagnostics* diag, BooleanFailure* fail,
+    const InputAssumptions& assumptions = InputAssumptions()) {
   using F = Fallible<BooleanCounts, BooleanError>;
   boolean_failure_reset(fail);
   boolean_diag_reset(diag);  // ★ 事前検査で落ちても、呼出側に古い診断を読ませない
@@ -849,8 +1024,8 @@ inline Fallible<BooleanCounts, BooleanError> boolean_publish(
     out->bound_count = 0;
     return F::failure(BooleanError::insufficient_capacity);
   }
-  Fallible<int, BooleanError> r =
-      boolean_execute(a, b, op, BooleanPass::fill, budget, pools, work, out, diag, fail);
+  Fallible<int, BooleanError> r = boolean_execute(a, b, op, BooleanPass::fill, budget, pools, work,
+                                                  out, diag, fail, assumptions);
   if (!r.ok()) {
     out->poly_count = 0;  // ★ 未公開。部分出力を読ませない
     out->bound_count = 0;

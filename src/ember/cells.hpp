@@ -62,6 +62,7 @@ struct CellDiagnostics {
   long long cells;            // 処理したセルの数
   long long splits;           // 採用した分割の数
   long long leaves;           // 葉にしたセルの数
+  long long early_discarded;  // EMBER §4.5.2 早期棄却したセルの数（出力寄与ゼロが確定）
   long long fragments_made;   // 累積で作った面片
   long long bounds_made;      // 累積で作った境界
   long long depth_seen;       // 到達した最大の深さ
@@ -71,7 +72,7 @@ struct CellDiagnostics {
 };
 inline void cell_diag_reset(CellDiagnostics* d) {
   if (d == nullptr) return;
-  d->cells = 0; d->splits = 0; d->leaves = 0;
+  d->cells = 0; d->splits = 0; d->leaves = 0; d->early_discarded = 0;
   d->fragments_made = 0; d->bounds_made = 0; d->depth_seen = 0;
   d->split_separating = 0; d->split_fallback = 0; d->candidates_tried = 0;
 }
@@ -558,10 +559,34 @@ inline void cell_tree_plan_reset(CellTreePlan* p) {
 // ★ 戻り値は出力多角形の数（= out->poly_count）。
 namespace detail_cells {
 
+// EMBER §4.5.2 Subdivision Early-Out:
+// セル内に片側のメッシュ面片しか存在しないとき、もう一方のメッシュの巻き数はセル全域で
+// w_ref の値に固定される（trace_path はセル内 soup の寄与しか足せないため代数的恒等式）。
+// 指示関数 indicator(w, op) が残存メッシュ側の巻き数に依存せず定数となるセルは、
+// 出力ポリゴンを 1 枚も生まないため分割・葉実行とも完全に省略できる。
+inline bool cell_early_discard(BoolOp op, bool has_a, bool has_b,
+                               const std::int64_t w_ref[kBoolDim]) {
+  if (!has_a && !has_b) return true;
+  if (has_a && !has_b) {
+    const bool in_b = (w_ref[1] != 0);
+    if (op == BoolOp::unite) return in_b;
+    if (op == BoolOp::intersect) return !in_b;
+    return in_b;  // subtract: A && !B
+  }
+  if (!has_a && has_b) {
+    const bool in_a = (w_ref[0] != 0);
+    if (op == BoolOp::unite) return in_a;
+    if (op == BoolOp::intersect) return !in_a;
+    return !in_a;  // subtract: A && !B
+  }
+  return false;
+}
+
 inline Fallible<int, CellError> run_cell_tree(
     const MeshInput& a, const MeshInput& b, BoolOp op, BooleanPass pass, bool collect_only,
-    const CellLimits& limits, const CandidateBudget& budget, PlanePools* pools, BooleanWork* work,
-    CellWork* cw, OutputSoup* out, CellLeafJob* leaves, int leaf_capacity, CellTreePlan* plan_out,
+    bool enable_early_out, const InputAssumptions& assumptions, const CellLimits& limits,
+    const CandidateBudget& budget, PlanePools* pools, BooleanWork* work, CellWork* cw,
+    OutputSoup* out, CellLeafJob* leaves, int leaf_capacity, CellTreePlan* plan_out,
     BooleanDiagnostics* bdiag, CellDiagnostics* cdiag, CellFailure* fail) {
   using F = Fallible<int, CellError>;
   namespace d = detail_cells;
@@ -571,13 +596,15 @@ inline Fallible<int, CellError> run_cell_tree(
   cell_tree_plan_reset(plan_out);
   if (pools == nullptr || work == nullptr || cw == nullptr)
     return F::failure(CellError::invalid_input);
+  if (!collect_only || enable_early_out) {
+    if (op != BoolOp::unite && op != BoolOp::intersect && op != BoolOp::subtract)
+      return F::failure(CellError::invalid_input);
+  }
   if (collect_only) {
     if (leaves == nullptr || plan_out == nullptr || leaf_capacity < 0)
       return F::failure(CellError::invalid_input);
   } else {
     if (out == nullptr) return F::failure(CellError::invalid_input);
-    if (op != BoolOp::unite && op != BoolOp::intersect && op != BoolOp::subtract)
-      return F::failure(CellError::invalid_input);
     if (pass != BooleanPass::count && pass != BooleanPass::fill)
       return F::failure(CellError::invalid_input);
   }
@@ -738,6 +765,21 @@ inline Fallible<int, CellError> run_cell_tree(
     pl.edges = pools->edges;
     pl.supports = pools->supports;
 
+    // --- EMBER §4.5.2 Subdivision Early-Out（常に厳密・追加仮定ゼロ）---
+    if (enable_early_out) {
+      bool has_a = false;
+      bool has_b = false;
+      for (int i = 0; i < fcount; ++i) {
+        if (frag[i].id < a.count) has_a = true;
+        else has_b = true;
+        if (has_a && has_b) break;
+      }
+      if (cell_early_discard(op, has_a, has_b, frame.w_ref)) {
+        if (cdiag != nullptr) cdiag->early_discarded += 1;
+        continue;
+      }
+    }
+
     // --- 葉にするか分割するか（§2.4 の順序）---
     bool make_leaf = (fcount <= limits.leaf_threshold);   // ★ 停止条件 1（葉閾値 L）
     SplitChoice choice;
@@ -889,7 +931,7 @@ inline Fallible<int, CellError> run_cell_tree(
       boolean_failure_reset(&bf);
       Fallible<int, BooleanError> r =
           cell_execute(ctx, a.count, static_cast<long long>(total), op, pass, budget, pools, work,
-                       out, bdiag, &bf);
+                       out, bdiag, &bf, assumptions);
       // ★ 成否によらず、差し替えた 3 項目を元へ戻す
       work->face_bound_begin = saved_fbb;
       work->face_edge_ref = saved_fer;
@@ -1136,20 +1178,36 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
                                               const CandidateBudget& budget, PlanePools* pools,
                                               BooleanWork* work, CellWork* cw, OutputSoup* out,
                                               BooleanDiagnostics* bdiag, CellDiagnostics* cdiag,
-                                              CellFailure* fail) {
-  return detail_cells::run_cell_tree(a, b, op, pass, /*collect_only=*/false, limits, budget, pools,
+                                              CellFailure* fail,
+                                              const InputAssumptions& assumptions =
+                                                  InputAssumptions()) {
+  return detail_cells::run_cell_tree(a, b, op, pass, /*collect_only=*/false,
+                                     /*enable_early_out=*/true, assumptions, limits, budget, pools,
                                      work, cw, out, nullptr, 0, nullptr, bdiag, cdiag, fail);
 }
 
-// ★ セル木分割と葉ジョブ収集のみを 1 回行う入口（無確保・無スレッド）。
+// ★ セル木分割と葉ジョブ収集のみを 1 回行う入口（op 付き・EMBER §4.5.2 早期棄却有効）。
 //   戻り値は収集した葉数（= plan_out->leaf_count）。
+inline Fallible<int, CellError> whole_build_leaves(
+    const MeshInput& a, const MeshInput& b, BoolOp op, const CellLimits& limits,
+    const CandidateBudget& budget, PlanePools* pools, BooleanWork* work, CellWork* cw,
+    CellLeafJob* leaves, int leaf_capacity, CellTreePlan* plan_out, CellDiagnostics* cdiag,
+    CellFailure* fail) {
+  return detail_cells::run_cell_tree(a, b, op, BooleanPass::count, /*collect_only=*/true,
+                                     /*enable_early_out=*/true, InputAssumptions(), limits, budget,
+                                     pools, work, cw, nullptr, leaves, leaf_capacity, plan_out,
+                                     nullptr, cdiag, fail);
+}
+
+// ★ 旧互換入口（op を受け取らないため早期棄却なし）。
 inline Fallible<int, CellError> whole_build_leaves(
     const MeshInput& a, const MeshInput& b, const CellLimits& limits, const CandidateBudget& budget,
     PlanePools* pools, BooleanWork* work, CellWork* cw, CellLeafJob* leaves, int leaf_capacity,
     CellTreePlan* plan_out, CellDiagnostics* cdiag, CellFailure* fail) {
   return detail_cells::run_cell_tree(a, b, BoolOp::unite, BooleanPass::count, /*collect_only=*/true,
-                                     limits, budget, pools, work, cw, nullptr, leaves,
-                                     leaf_capacity, plan_out, nullptr, cdiag, fail);
+                                     /*enable_early_out=*/false, InputAssumptions(), limits, budget,
+                                     pools, work, cw, nullptr, leaves, leaf_capacity, plan_out,
+                                     nullptr, cdiag, fail);
 }
 
 // ★ 収集済みの 1 葉を実行する入口（無確保・無スレッド）。
@@ -1160,7 +1218,7 @@ inline Fallible<int, BooleanError> execute_leaf_job(
     const CandidateBudget& budget, const CellWork& shared_cw, PlanePools* local_pools,
     BooleanWork* local_work, SoupFace* local_faces, int local_faces_cap, int* local_leaf_begin,
     int local_leaf_begin_cap, OutputSoup* leaf_out, BooleanDiagnostics* bdiag,
-    BooleanFailure* bfail) {
+    BooleanFailure* bfail, const InputAssumptions& assumptions = InputAssumptions()) {
   using F = Fallible<int, BooleanError>;
   const auto entry_fail = [&](BooleanError e) {
     if (bfail != nullptr) { bfail->has_stage = true; bfail->stage = BooleanStage::build; }
@@ -1250,7 +1308,7 @@ inline Fallible<int, BooleanError> execute_leaf_job(
 
   Fallible<int, BooleanError> r =
       cell_execute(ctx, plan.faces_a, static_cast<long long>(plan.total_faces), op, pass, budget,
-                   local_pools, local_work, leaf_out, bdiag, bfail);
+                   local_pools, local_work, leaf_out, bdiag, bfail, assumptions);
 
   local_work->face_bound_begin = saved_fbb;
   local_work->face_edge_ref = saved_fer;

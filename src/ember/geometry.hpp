@@ -6,6 +6,8 @@
 #ifndef EMBER_GEOMETRY_HPP
 #define EMBER_GEOMETRY_HPP
 
+#include <limits>
+
 #include "bounded_int.hpp"
 #include "fallible.hpp"
 
@@ -465,6 +467,142 @@ inline int classify(const HomogeneousPoint& h, const EdgePlane& e) {
 inline EdgePlane negate_plane(const EdgePlane& e) {
   // neg(0) == 0 なので axis() の成分は零のまま。幅も B27 / B54 のまま。
   return EdgePlane(neg(e.a()), neg(e.b()), neg(e.c()), neg(e.d()), e.axis());
+}
+
+// ---- 保守的純整数 AABB（浮動小数点不使用・偽の離隔ゼロ保証）----------------------
+//
+// 同次点 (x, y, z, w) の各座標 x/w に対し、整数区間 [lo, hi] を
+//   lo <= x/w <= hi  （実数上で常に成立）
+// となるように純整数シフト・除算のみで算出する。表現範囲を超える場合は bounded=false
+// （無界扱い → aabb_disjoint は常に false）へ安全に倒す。
+struct FaceAabb {
+  std::int64_t lo[3];
+  std::int64_t hi[3];
+  bool bounded;
+};
+
+namespace detail_aabb {
+
+inline int msb_u64(std::uint64_t v) {
+  int r = 0;
+  if (v >> 32) { v >>= 32; r += 32; }
+  if (v >> 16) { v >>= 16; r += 16; }
+  if (v >> 8) { v >>= 8; r += 8; }
+  if (v >> 4) { v >>= 4; r += 4; }
+  if (v >> 2) { v >>= 2; r += 2; }
+  if (v >> 1) { r += 1; }
+  return r;
+}
+
+// 非零絶対値 mag の最上位 1 ビット位置（0 始まり）。零なら -1。
+template <int B>
+inline int msb_pos(const BoundedInt<B>& mag) {
+  for (int i = BoundedInt<B>::limb_count - 1; i >= 0; --i) {
+    const std::uint64_t w = mag.raw_limb(i);
+    if (w != 0) return i * 64 + msb_u64(w);
+  }
+  return -1;
+}
+
+// floor(mag / 2^shift) を uint64_t として取り出す（呼出側が msb_pos(mag) - shift <= 61 を保証）。
+template <int B>
+inline std::uint64_t extract_u64_shifted(const BoundedInt<B>& mag, int shift) {
+  const int limb_idx = shift / 64;
+  const int bit_off = shift % 64;
+  std::uint64_t res = 0;
+  if (limb_idx < BoundedInt<B>::limb_count) res = mag.raw_limb(limb_idx) >> bit_off;
+  if (bit_off != 0 && limb_idx + 1 < BoundedInt<B>::limb_count)
+    res |= mag.raw_limb(limb_idx + 1) << (64 - bit_off);
+  return res;
+}
+
+// 実数 x/w を包含する整数区間 [*out_lo, *out_hi] を算出する。
+// 失敗（w == 0 または商が 2^62 級に大きい）時は false を返す。
+inline bool coord_interval(const HomoCoord& x, const HomoDenom& w, std::int64_t* out_lo,
+                           std::int64_t* out_hi) {
+  const int sw = w.sign();
+  if (sw == 0) return false;
+  const int sx = x.sign();
+  if (sx == 0) {
+    *out_lo = 0;
+    *out_hi = 0;
+    return true;
+  }
+  const bool neg_val = (sx != sw);
+  const HomoCoord ax = (sx < 0) ? neg(x) : x;
+  const HomoDenom aw = (sw < 0) ? neg(w) : w;
+  const int msb_w = msb_pos(aw);
+  const int msb_x = msb_pos(ax);
+  if (msb_w < 0 || msb_x < 0) return false;
+
+  const int shift = (msb_w > 30) ? (msb_w - 30) : 0;
+  if (msb_x - shift >= 62) return false;
+
+  std::uint64_t q_lo = 0;
+  std::uint64_t q_hi = 0;
+  if (shift == 0) {
+    const std::uint64_t x_hi = ax.raw_limb(0);
+    const std::uint64_t w_hi = aw.raw_limb(0);  // 1 <= w_hi < 2^31
+    q_lo = x_hi / w_hi;
+    q_hi = (x_hi + (w_hi - 1u)) / w_hi;  // x_hi < 2^62, w_hi < 2^31 ゆえ非溢れ
+  } else {
+    const std::uint64_t w_hi = extract_u64_shifted(aw, shift);  // 2^30 <= w_hi < 2^31
+    const std::uint64_t x_hi = (msb_x >= shift) ? extract_u64_shifted(ax, shift) : 0ULL;
+    // x_hi * 2^shift <= |x| < (x_hi + 1) * 2^shift, w_hi * 2^shift <= |w| < (w_hi + 1) * 2^shift
+    // よって floor(x_hi / (w_hi + 1)) <= |x|/|w| <= ceil((x_hi + 1) / w_hi) = floor((x_hi + w_hi) / w_hi)
+    q_lo = x_hi / (w_hi + 1u);
+    q_hi = (x_hi + w_hi) / w_hi;  // x_hi < 2^62, w_hi < 2^31 ゆえ非溢れ
+  }
+  // q_hi <= x_hi + 1 <= 2^62 < INT64_MAX ゆえ負符号反転も INT64_MIN に達しない
+  if (!neg_val) {
+    *out_lo = static_cast<std::int64_t>(q_lo);
+    *out_hi = static_cast<std::int64_t>(q_hi);
+  } else {
+    *out_lo = -static_cast<std::int64_t>(q_hi);
+    *out_hi = -static_cast<std::int64_t>(q_lo);
+  }
+  return true;
+}
+
+}  // namespace detail_aabb
+
+inline FaceAabb aabb_unbounded() {
+  FaceAabb b;
+  for (int i = 0; i < 3; ++i) {
+    b.lo[i] = std::numeric_limits<std::int64_t>::min();
+    b.hi[i] = std::numeric_limits<std::int64_t>::max();
+  }
+  b.bounded = false;
+  return b;
+}
+
+inline FaceAabb point_aabb(const HomogeneousPoint& p) {
+  FaceAabb b;
+  const HomoCoord* coords[3] = {&p.x1(), &p.x2(), &p.x3()};
+  for (int i = 0; i < 3; ++i) {
+    if (!detail_aabb::coord_interval(*coords[i], p.x4(), &b.lo[i], &b.hi[i]))
+      return aabb_unbounded();
+  }
+  b.bounded = true;
+  return b;
+}
+
+inline FaceAabb aabb_union(const FaceAabb& a, const FaceAabb& b) {
+  if (!a.bounded || !b.bounded) return aabb_unbounded();
+  FaceAabb r;
+  for (int i = 0; i < 3; ++i) {
+    r.lo[i] = (a.lo[i] < b.lo[i]) ? a.lo[i] : b.lo[i];
+    r.hi[i] = (a.hi[i] > b.hi[i]) ? a.hi[i] : b.hi[i];
+  }
+  r.bounded = true;
+  return r;
+}
+
+// 厳密不等号による保守的離隔判定（境界接触・1 点接触でも false を返し偽離隔を起こさない）。
+inline bool aabb_disjoint(const FaceAabb& a, const FaceAabb& b) {
+  if (!a.bounded || !b.bounded) return false;
+  return a.hi[0] < b.lo[0] || b.hi[0] < a.lo[0] || a.hi[1] < b.lo[1] || b.hi[1] < a.lo[1] ||
+         a.hi[2] < b.lo[2] || b.hi[2] < a.lo[2];
 }
 
 }  // namespace ember

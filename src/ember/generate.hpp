@@ -378,6 +378,7 @@ struct LocalContext {
   DefinedPoint reference;  // 非表面の参照点
   const std::int64_t* w_ref;  // n 要素。読取り専用
   int dim;                    // n >= 1
+  const FaceAabb* face_aabbs = nullptr;  // 任意: soup.count 要素の保守的整数 AABB（nullptr で無効）
 };
 
 // 葉の分類の結果。published が偽なら wf / wb を読まない。
@@ -1337,7 +1338,7 @@ inline Fallible<TraceStatus, TraceError> run_trace(const LocalContext& ctx, Work
   out.wb = ws->w + 2 * ctx.dim;
   out.capacity = ctx.dim;
   bump(diag, diag == nullptr ? nullptr : &diag->trace_calls);
-  return trace_path(ctx.soup, ctx.pl, ctx.w_ref, ws->segs, seg_count, target, out);
+  return trace_path(ctx.soup, ctx.pl, ctx.w_ref, ws->segs, seg_count, target, out, ctx.face_aabbs);
 }
 
 // 核の失敗を生成層の失敗へ写す。★ 正しく作った入力を拒まれたら生成側の不整合とする。
@@ -1499,45 +1500,78 @@ inline Fallible<Completion, GenerationError> classify_leaf(
     }
     if (!ip.value()) break;  // 内点候補が尽きた
 
-    // 1. 安価な軸経路を先に試す（作れない配置では置換へ落ちる）
-    if (path_left > 0) {
-      d::consume_path_candidate(diag, &path_left);
-      const int mark = d::store_mark(*ws);
-      int seg_count = 0;
-      bool built = d::build_axis_path(ws, ctx.reference, target_point, diag, &seg_count);
-      if (built)
-        built = d::clip_path_to_box(ctx, ws, seg_count, ctx.reference.slot.point(),
-                                    target_point.slot.point(), diag);
-      if (!built && d::store_full(*ws)) {
-        d::note_error(diag, GenerationError::insufficient_capacity);
-        d::report_budget(out_budget, interior_left, path_left);
-        d::store_rewind(ws, base_mark);
-        return F::failure(GenerationError::insufficient_capacity);
+    // 1. 安価な軸経路を動く軸の異なる順列（1 / 2 / 6 通り）で先に試す
+    //    （表現不能なら即座に打ち切って 36 置換へ落ちる）
+    {
+      int moving[3] = {0, 0, 0};
+      int nm = 0;
+      for (int a = 0; a < 3; ++a)
+        if (!d::coord_equal(ctx.reference.slot.point(), target_point.slot.point(), a))
+          moving[nm++] = a;
+      int axis_orders[6][3] = {};
+      int n_orders = 0;
+      int order_len = nm;
+      if (nm == 0) {
+        axis_orders[0][0] = 0;
+        axis_orders[0][1] = 1;
+        axis_orders[0][2] = 2;
+        n_orders = 1;
+        order_len = 3;
+      } else if (nm == 1) {
+        axis_orders[0][0] = moving[0];
+        n_orders = 1;
+      } else if (nm == 2) {
+        axis_orders[0][0] = moving[0];
+        axis_orders[0][1] = moving[1];
+        axis_orders[1][0] = moving[1];
+        axis_orders[1][1] = moving[0];
+        n_orders = 2;
+      } else {
+        for (int p = 0; p < 6; ++p) d::permutation_of(p, axis_orders[p]);
+        n_orders = 6;
       }
-      if (built) {
-        Fallible<bool, GenerationError> ev =
-            d::evaluate_path(ctx, ws, seg_count, &target, out_wf, out_wb, diag);
-        if (!ev.ok()) {  // ★ 異常終了でも一時枠を回収し、消費済みの予算を返す
-          const GenerationError ge = d::error_of_gen(ev);
+      for (int oi = 0; oi < n_orders && path_left > 0; ++oi) {
+        d::consume_path_candidate(diag, &path_left);
+        const int mark = d::store_mark(*ws);
+        int seg_count = 0;
+        bool not_repr = false;
+        bool built = d::build_axis_path_order(ws, ctx.reference, target_point, axis_orders[oi],
+                                              order_len, diag, &seg_count, &not_repr);
+        if (built)
+          built = d::clip_path_to_box(ctx, ws, seg_count, ctx.reference.slot.point(),
+                                      target_point.slot.point(), diag);
+        if (!built && d::store_full(*ws)) {
+          d::note_error(diag, GenerationError::insufficient_capacity);
           d::report_budget(out_budget, interior_left, path_left);
           d::store_rewind(ws, base_mark);
-          return F::failure(ge);
+          return F::failure(GenerationError::insufficient_capacity);
         }
-        if (ev.value()) {
-          outcome->published = true;
-          // ★ 採用した内点を呼出側の器へ写す（診断の有無に依らない製品の出口）。
-          //   HomogeneousPoint は値型なので、この後の巻き戻しでも壊れない。
-          if (out_interior != nullptr && target_point.slot.written())
-            out_interior->assign(target_point.slot.point());
-          if (out_budget != nullptr) {
-            out_budget->interior_left = interior_left;
-            out_budget->path_left = path_left;
+        if (built) {
+          Fallible<bool, GenerationError> ev =
+              d::evaluate_path(ctx, ws, seg_count, &target, out_wf, out_wb, diag);
+          if (!ev.ok()) {  // ★ 異常終了でも一時枠を回収し、消費済みの予算を返す
+            const GenerationError ge = d::error_of_gen(ev);
+            d::report_budget(out_budget, interior_left, path_left);
+            d::store_rewind(ws, base_mark);
+            return F::failure(ge);
           }
-          d::store_rewind(ws, base_mark);
-          return F::success(Completion::classified);
+          if (ev.value()) {
+            outcome->published = true;
+            // ★ 採用した内点を呼出側の器へ写す（診断の有無に依らない製品の出口）。
+            //   HomogeneousPoint は値型なので、この後の巻き戻しでも壊れない。
+            if (out_interior != nullptr && target_point.slot.written())
+              out_interior->assign(target_point.slot.point());
+            if (out_budget != nullptr) {
+              out_budget->interior_left = interior_left;
+              out_budget->path_left = path_left;
+            }
+            d::store_rewind(ws, base_mark);
+            return F::success(Completion::classified);
+          }
         }
+        d::store_rewind(ws, mark);
+        if (!built && not_repr) break;
       }
-      d::store_rewind(ws, mark);
     }
 
     // 2. 定義三平面の置換（36 順列）
@@ -1855,40 +1889,73 @@ inline Fallible<Completion, GenerationError> classify_leaf(
           }
           if (!ip.value()) break;
 
-          if (r_path_left > 0) {
-            d::consume_path_candidate(diag, &r_path_left);
-            const int mark = d::store_mark(*ws);
-            int seg_count = 0;
-            bool built = d::build_axis_path(ws, relay_ctx.reference, target_point, diag, &seg_count);
-            if (built)
-              built = d::clip_path_to_box(relay_ctx, ws, seg_count,
-                                          relay_ctx.reference.slot.point(),
-                                          target_point.slot.point(), diag);
-            if (!built && d::store_full(*ws)) {
-              d::note_error(diag, GenerationError::insufficient_capacity);
-              d::report_budget(out_budget, s1_interior_left, s1_path_left);
-              d::store_rewind(ws, base_mark);
-              return F::failure(GenerationError::insufficient_capacity);
+          {
+            int moving[3] = {0, 0, 0};
+            int nm = 0;
+            for (int a = 0; a < 3; ++a)
+              if (!d::coord_equal(relay_ctx.reference.slot.point(), target_point.slot.point(), a))
+                moving[nm++] = a;
+            int axis_orders[6][3] = {};
+            int n_orders = 0;
+            int order_len = nm;
+            if (nm == 0) {
+              axis_orders[0][0] = 0;
+              axis_orders[0][1] = 1;
+              axis_orders[0][2] = 2;
+              n_orders = 1;
+              order_len = 3;
+            } else if (nm == 1) {
+              axis_orders[0][0] = moving[0];
+              n_orders = 1;
+            } else if (nm == 2) {
+              axis_orders[0][0] = moving[0];
+              axis_orders[0][1] = moving[1];
+              axis_orders[1][0] = moving[1];
+              axis_orders[1][1] = moving[0];
+              n_orders = 2;
+            } else {
+              for (int p = 0; p < 6; ++p) d::permutation_of(p, axis_orders[p]);
+              n_orders = 6;
             }
-            if (built) {
-              Fallible<bool, GenerationError> ev =
-                  d::evaluate_path(relay_ctx, ws, seg_count, &target, out_wf, out_wb, diag);
-              if (!ev.ok()) {
-                const GenerationError ge = d::error_of_gen(ev);
+            for (int oi = 0; oi < n_orders && r_path_left > 0; ++oi) {
+              d::consume_path_candidate(diag, &r_path_left);
+              const int mark = d::store_mark(*ws);
+              int seg_count = 0;
+              bool not_repr = false;
+              bool built = d::build_axis_path_order(ws, relay_ctx.reference, target_point,
+                                                    axis_orders[oi], order_len, diag, &seg_count,
+                                                    &not_repr);
+              if (built)
+                built = d::clip_path_to_box(relay_ctx, ws, seg_count,
+                                            relay_ctx.reference.slot.point(),
+                                            target_point.slot.point(), diag);
+              if (!built && d::store_full(*ws)) {
+                d::note_error(diag, GenerationError::insufficient_capacity);
                 d::report_budget(out_budget, s1_interior_left, s1_path_left);
                 d::store_rewind(ws, base_mark);
-                return F::failure(ge);
+                return F::failure(GenerationError::insufficient_capacity);
               }
-              if (ev.value()) {
-                outcome->published = true;
-                if (out_interior != nullptr && target_point.slot.written())
-                  out_interior->assign(target_point.slot.point());
-                d::report_budget(out_budget, s1_interior_left, s1_path_left);
-                d::store_rewind(ws, base_mark);
-                return F::success(Completion::classified);
+              if (built) {
+                Fallible<bool, GenerationError> ev =
+                    d::evaluate_path(relay_ctx, ws, seg_count, &target, out_wf, out_wb, diag);
+                if (!ev.ok()) {
+                  const GenerationError ge = d::error_of_gen(ev);
+                  d::report_budget(out_budget, s1_interior_left, s1_path_left);
+                  d::store_rewind(ws, base_mark);
+                  return F::failure(ge);
+                }
+                if (ev.value()) {
+                  outcome->published = true;
+                  if (out_interior != nullptr && target_point.slot.written())
+                    out_interior->assign(target_point.slot.point());
+                  d::report_budget(out_budget, s1_interior_left, s1_path_left);
+                  d::store_rewind(ws, base_mark);
+                  return F::success(Completion::classified);
+                }
               }
+              d::store_rewind(ws, mark);
+              if (!built && not_repr) break;
             }
-            d::store_rewind(ws, mark);
           }
 
           for (int pr = 0; pr < 6 && r_path_left > 0; ++pr) {

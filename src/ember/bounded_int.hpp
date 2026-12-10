@@ -205,73 +205,60 @@ BoundedInt<A> neg(const BoundedInt<A>& a) {
   return r;
 }
 
-// 乗算: (A, C) -> A+C。符号・絶対値方式 + 列蓄積（ARITHMETIC_BOUNDS §8.3）
+// 乗算: (A, C) -> A+C。符号・絶対値方式 + 単一走査 schoolbook 蓄積（ARITHMETIC_BOUNDS §8.3）
 template <int A, int C>
 BoundedInt<A + C> mul(const BoundedInt<A>& a, const BoundedInt<C>& b) {
   using R = BoundedInt<A + C>;
+  // 零短絡: 軸平行平面や疎な座標で零係数が頻出するため即座に零を返す
+  if (b.is_zero() || a.is_zero()) return R();
   constexpr int ka = BoundedInt<A>::limb_count;
   constexpr int kb = BoundedInt<C>::limb_count;
   constexpr int kr = R::limb_count;
   // (1) 絶対値化（契約範囲で安全）
   std::uint64_t ua[static_cast<std::size_t>(ka)], ub[static_cast<std::size_t>(kb)];
-  bool na = a.sign() < 0, nb = b.sign() < 0;
+  const bool na = a.sign() < 0, nb = b.sign() < 0;
   {
-    BoundedInt<A> ma = na ? neg(a) : a;
+    const BoundedInt<A> ma = na ? neg(a) : a;
     for (int i = 0; i < ka; ++i) ua[i] = ma.raw_limb(i);
-    BoundedInt<C> mb = nb ? neg(b) : b;
+    const BoundedInt<C> mb = nb ? neg(b) : b;
     for (int i = 0; i < kb; ++i) ub[i] = mb.raw_limb(i);
   }
-  // (3) 列蓄積: 列 t は「i+j==t の積の lo」「i+j==t-1 の積の hi」「前列の繰上げ」を合算。
-  //     1 列は「lo（<= min(ka,kb) 項）」「前列の hi（<= min(ka,kb) 項）」「前列の繰上げ（1 項）」の和。
-  //     適用範囲（SPEC「保証範囲の補足」）: 幅表 §8.3 の「最大 9 項」は
-  //       入力が各 4 肢以下の組合せに対する上界である。型上許される A+C <= 512 では
-  //       min(A,C) <= 256 なので min(ka,kb) <= 5、すなわち lo 最大 5 項・hi 最大 5 項・
-  //       繰上げ 1 項の【最大 11 項】。列総和は 11*(2^64-1) < 2^68。
-  //       初期繰上げ 0 から carry_next < 16 を仮定すると次の繰上げも 10 以下となり、
-  //       2 肢蓄積（acc0 / acc1）の帰納は維持できる。
-  //     これは列蓄積の補足証明であり、512 ビット範囲の全 API の認定ではない。
-  R r;
-  std::uint64_t carry_next = 0;  // acc1 相当（< 2^4）
-  for (int t = 0; t < kr; ++t) {
-    std::uint64_t acc0 = carry_next, acc1 = 0;
-    unsigned c;
-    // i+j == t の lo
-    for (int i = (t - kb + 1 > 0 ? t - kb + 1 : 0); i <= (t < ka - 1 ? t : ka - 1); ++i) {
-      std::uint64_t lo, hi;
-      detail::mul64(ua[i], ub[t - i], lo, hi);
-      c = 0;
-      acc0 = detail::add64(acc0, lo, c);
-      acc1 += c;
+  // (2) 単一走査 schoolbook 蓄積（各 (i,j) 対で mul64 を高々 1 回だけ呼ぶ）。
+  //     carry = hi + c1 + c2 の非溢れ証明:
+  //       ai * bj <= (2^64-1)^2 = (2^64-2)*2^64 + 1。
+  //       hi == 2^64-2 のとき lo == 1 ゆえ prod[i+j] + lo + carry <= 2*(2^64-1) + 1 < 2*2^64 で
+  //       c1 + c2 <= 1、よって hi + c1 + c2 <= 2^64-1。
+  //       hi <= 2^64-3 のときは c1 + c2 <= 2 ゆえ hi + c1 + c2 <= 2^64-1。
+  //     数学的積 < 2^(A+C) <= 2^(64*kr) により kr 肢以上は 0。非負和ゆえ各繰上げ・上位積も 0。
+  std::uint64_t prod[static_cast<std::size_t>(kr)] = {};
+  for (int i = 0; i < ka; ++i) {
+    const std::uint64_t ai = ua[i];
+    if (ai == 0) continue;
+    std::uint64_t carry = 0;
+    const int j_end = (kb < kr - i) ? kb : (kr - i);
+    for (int j = 0; j < j_end; ++j) {
+      const std::uint64_t bj = ub[j];
+      std::uint64_t lo = 0, hi = 0;
+      if (bj != 0) detail::mul64(ai, bj, lo, hi);
+      unsigned c1 = 0, c2 = 0;
+      std::uint64_t s = detail::add64(prod[i + j], lo, c1);
+      s = detail::add64(s, carry, c2);
+      prod[i + j] = s;
+      carry = hi + static_cast<std::uint64_t>(c1) + static_cast<std::uint64_t>(c2);
     }
-    // i+j == t-1 の hi
-    if (t >= 1) {
-      int s = t - 1;
-      for (int i = (s - kb + 1 > 0 ? s - kb + 1 : 0); i <= (s < ka - 1 ? s : ka - 1); ++i) {
-        std::uint64_t lo, hi;
-        detail::mul64(ua[i], ub[s - i], lo, hi);
-        c = 0;
-        acc0 = detail::add64(acc0, hi, c);
-        acc1 += c;
-      }
+    if (i + j_end < kr) {
+      // 前行までに書かれた最高肢は (i-1)+kb = i+kb-1 < i+j_end なので prod[i+j_end] == 0
+      prod[i + j_end] = carry;
+    } else {
+      assert(carry == 0);
     }
-    r.limb_[t] = acc0;
-    carry_next = acc1;
-  }
-  // 数学的積 < 2^(A+C) により kr 列より上は 0（ARITHMETIC_BOUNDS §8.3）。
-  // 列 kr に入るはずの量（最終列の繰上げと、i+j >= kr-1 の積の hi / i+j >= kr の積の lo）は
-  // すべて非負なので、総和 0 ⇔ 各項 0。項ごとに検査する。
-  assert(carry_next == 0);
 #ifndef NDEBUG
-  for (int i = 0; i < ka; ++i)
-    for (int j = 0; j < kb; ++j) {
-      if (i + j < kr - 1) continue;
-      std::uint64_t lo, hi;
-      detail::mul64(ua[i], ub[j], lo, hi);
-      if (i + j >= kr - 1) assert(hi == 0 || i + j + 1 < kr);
-      if (i + j >= kr) assert(lo == 0);
-    }
+    for (int j = j_end; j < kb; ++j) assert(ub[j] == 0);
 #endif
-  // (4) 符号付け
+  }
+  R r;
+  for (int t = 0; t < kr; ++t) r.limb_[t] = prod[t];
+  // (3) 符号付け
   if (na != nb) r = neg(r);
   assert(r.within_bound());
   return r;

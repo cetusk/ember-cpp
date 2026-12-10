@@ -202,7 +202,8 @@ inline Fallible<TraceStatus, TraceError> trace_path(const Soup& soup, const Plan
                                                     const std::int64_t* w_ref,
                                                     const PathSegment* segs, int seg_count,
                                                     const SurfaceTarget* target,
-                                                    const TraceOut& out) {
+                                                    const TraceOut& out,
+                                                    const FaceAabb* face_aabbs = nullptr) {
   using F = Fallible<TraceStatus, TraceError>;
   namespace d5 = detail_a5;
 
@@ -234,12 +235,20 @@ inline Fallible<TraceStatus, TraceError> trace_path(const Soup& soup, const Plan
     if (d5::parallel_pair(pl, sg.line_a, sg.line_b)) return F::failure(TraceError::degenerate_line);
 
     const bool last = (i == seg_count - 1);
+    const FaceAabb seg_aabb = (face_aabbs != nullptr)
+                                  ? aabb_union(point_aabb(sg.start.point()),
+                                               point_aabb(sg.end.point()))
+                                  : aabb_unbounded();
     for (int fi = 0; fi < soup.count; ++fi) {
+      if (face_aabbs != nullptr && aabb_disjoint(seg_aabb, face_aabbs[fi])) continue;
       const SoupFace& f = soup.faces[fi];
       const SupportPlane& sf = pl.supports[f.support_index];
 
       const int s_start = classify(sg.start.point(), sf);
       const int s_end = classify(sg.end.point(), sf);
+
+      // 厳密同側: 線分 [start, end] 上で支持平面の符号は不変かつ非零（交点なし）
+      if ((s_start > 0 && s_end > 0) || (s_start < 0 && s_end < 0)) continue;
 
       // ★ 開始点が多角形の閉領域上なら不適格（表面終点の面でも先に見る）
       if (s_start == 0 && d5::locate_in_polygon(sg.start.point(), pl, f.bounds) <= 0)
@@ -325,8 +334,11 @@ inline Fallible<TraceStatus, TraceError> trace_path(const Soup& soup, const Plan
     out.wb[k] = out.w[k];
   }
   // ★ D が「空集合」と「和が 0」は別。到達面が 1 枚も無いのは対象と soup の整合不成立。
+  const FaceAabb end_aabb =
+      (face_aabbs != nullptr) ? point_aabb(lastseg.end.point()) : aabb_unbounded();
   int reached = 0;
   for (int fi = 0; fi < soup.count; ++fi) {
+    if (face_aabbs != nullptr && aabb_disjoint(end_aabb, face_aabbs[fi])) continue;
     const SoupFace& f = soup.faces[fi];
     const SupportPlane& sf = pl.supports[f.support_index];
     if (classify(lastseg.end.point(), sf) != 0) continue;  // その面の上にない

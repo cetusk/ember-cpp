@@ -3554,6 +3554,192 @@ void t_cells_parallel_one_pass() {
   if (all) bump("tool_cells_parallel_one_pass");
 }
 
+// ---- Track H: EMBER §4.5 最適化（保守的整数 AABB・早期棄却・NSI/NNC）の不変性 ----
+void t_paper_opt_invariance() {
+  bool all = true;
+
+  // (1) 純整数 FaceAabb の厳密包含性（大域分母 > 2^64 を含む斜交 3 平面交点と境界接触）
+  {
+    const auto check_point_aabb = [&](const ember::HomogeneousPoint& pt) {
+      const ember::FaceAabb ab = ember::point_aabb(pt);
+      if (!CHECK(ab.bounded)) return false;
+      const int sw = pt.x4().sign();
+      if (!CHECK(sw != 0)) return false;
+      const ember::HomoDenom aw = (sw < 0) ? ember::neg(pt.x4()) : pt.x4();
+      const ember::HomoCoord* xs[3] = {&pt.x1(), &pt.x2(), &pt.x3()};
+      bool ok = true;
+      for (int axis = 0; axis < 3; ++axis) {
+        const ember::HomoCoord sx = (sw < 0) ? ember::neg(*xs[axis]) : *xs[axis];
+        ember::BoundedInt<64> lo_b, hi_b;
+        ok = CHECK(ember::BoundedInt<64>::try_from_i64(ab.lo[axis], lo_b)) && ok;
+        ok = CHECK(ember::BoundedInt<64>::try_from_i64(ab.hi[axis], hi_b)) && ok;
+        const ember::BoundedInt<232> lhs = ember::mul(lo_b, aw);
+        const ember::BoundedInt<232> rhs = ember::mul(hi_b, aw);
+        ok = CHECK(ember::compare(lhs, sx) <= 0) && ok;
+        ok = CHECK(ember::compare(sx, rhs) <= 0) && ok;
+        // 量子化域内の交点では幅 <= 2 単位のタイトさ
+        ok = CHECK(ab.hi[axis] - ab.lo[axis] <= 2) && ok;
+      }
+      return ok;
+    };
+
+    // 斜交 3 平面（法線が 10^10 級 → 分母 w が 2^90 を超える shift > 0 経路）
+    ember::BoundedInt<55> a1, b1, c1, a2, b2, c2, a3, b3, c3;
+    ember::BoundedInt<83> d1, d2, d3;
+    bool mk = true;
+    mk = ember::BoundedInt<55>::try_from_i64(1000000007LL, a1) && mk;
+    mk = ember::BoundedInt<55>::try_from_i64(-333333331LL, b1) && mk;
+    mk = ember::BoundedInt<55>::try_from_i64(777777773LL, c1) && mk;
+    mk = ember::BoundedInt<83>::try_from_i64(-123456789012345LL, d1) && mk;
+    mk = ember::BoundedInt<55>::try_from_i64(555555557LL, a2) && mk;
+    mk = ember::BoundedInt<55>::try_from_i64(1000000009LL, b2) && mk;
+    mk = ember::BoundedInt<55>::try_from_i64(-222222227LL, c2) && mk;
+    mk = ember::BoundedInt<83>::try_from_i64(987654321098765LL, d2) && mk;
+    mk = ember::BoundedInt<55>::try_from_i64(-444444443LL, a3) && mk;
+    mk = ember::BoundedInt<55>::try_from_i64(666666667LL, b3) && mk;
+    mk = ember::BoundedInt<55>::try_from_i64(1000000033LL, c3) && mk;
+    mk = ember::BoundedInt<83>::try_from_i64(-555555555555555LL, d3) && mk;
+    all = CHECK(mk) && all;
+    if (mk) {
+      const auto sp1 = ember::Entry::make_plane(a1, b1, c1, d1);
+      const auto sp2 = ember::Entry::make_plane(a2, b2, c2, d2);
+      const auto sp3 = ember::Entry::make_plane(a3, b3, c3, d3);
+      all = CHECK(sp1.ok() && sp2.ok() && sp3.ok()) && all;
+      if (sp1.ok() && sp2.ok() && sp3.ok()) {
+        const auto hp = ember::intersect_3_planes(sp1.value(), sp2.value(), sp3.value());
+        all = CHECK(hp.ok()) && all;
+        if (hp.ok()) {
+          all = CHECK(check_point_aabb(hp.value())) && all;
+          // 符号反転した平面組（負の分母 w < 0）でも同じ包含性
+          const auto hpn =
+              ember::intersect_3_planes(ember::negate_plane(sp1.value()), sp2.value(), sp3.value());
+          all = CHECK(hpn.ok()) && all;
+          if (hpn.ok()) all = CHECK(check_point_aabb(hpn.value())) && all;
+        }
+      }
+    }
+
+    // shift == 0（小分母）と零座標の検証
+    ember::Coord c0, c1p, cm3, c7;
+    bool mk0 = ember::Coord::try_from_i64(0, c0) && ember::Coord::try_from_i64(1, c1p) &&
+               ember::Coord::try_from_i64(-3, cm3) && ember::Coord::try_from_i64(7, c7);
+    all = CHECK(mk0) && all;
+    if (mk0) {
+      const auto px = ember::Entry::make_plane(c1p, c0, c0, cm3);  // x = 3
+      const auto py = ember::Entry::make_plane(c0, c1p, c0, c0);   // y = 0
+      const auto pz = ember::Entry::make_plane(c0, c0, c1p, c7);   // z = -7
+      if (px.ok() && py.ok() && pz.ok()) {
+        const auto hp0 = ember::intersect_3_planes(px.value(), py.value(), pz.value());
+        all = CHECK(hp0.ok()) && all;
+        if (hp0.ok()) {
+          all = CHECK(check_point_aabb(hp0.value())) && all;
+          const ember::FaceAabb ab0 = ember::point_aabb(hp0.value());
+          all = CHECK(ab0.lo[0] == 3 && ab0.hi[0] == 3) && all;
+          all = CHECK(ab0.lo[1] == 0 && ab0.hi[1] == 0) && all;
+          all = CHECK(ab0.lo[2] == -7 && ab0.hi[2] == -7) && all;
+        }
+      }
+    }
+
+    // 接触（偽離隔なし）・厳密分離・無界伝播
+    ember::FaceAabb b1a = {{0, 0, 0}, {5, 5, 5}, true};
+    ember::FaceAabb b_touch = {{5, 0, 0}, {10, 5, 5}, true};
+    ember::FaceAabb b_sep = {{6, 0, 0}, {10, 5, 5}, true};
+    ember::FaceAabb b_unb = ember::aabb_unbounded();
+    all = CHECK(!ember::aabb_disjoint(b1a, b_touch)) && all;
+    all = CHECK(ember::aabb_disjoint(b1a, b_sep)) && all;
+    all = CHECK(!ember::aabb_disjoint(b1a, b_unb)) && all;
+    all = CHECK(!ember::aabb_union(b1a, b_unb).bounded) && all;
+  }
+
+  // (2) EMBER §4.5.2 早期棄却 + §4.5.1 NSI/NNC の厳密一致検証（60 面・3 演算・1/2 スレッド）
+  {
+    std::vector<RawTri> ra, rb;
+    subdiv_box_tris(0, 0, 0, 8, 8, 8, &ra);
+    box_tris(4, 4, 4, 12, 12, 12, &rb);
+    const Transform tr = reg::identity();
+    std::vector<ember::TriangleInput> qa, qb;
+    int bad = -1;
+    all = CHECK(quantize_mesh(tr, ra, &qa, &bad) == QuantizeError::ok) && all;
+    all = CHECK(quantize_mesh(tr, rb, &qb, &bad) == QuantizeError::ok) && all;
+
+    ArenaLimits lim;
+    lim.max_faces = 64;
+    lim.max_depth = 8;
+    lim.max_cells = 256;
+    lim.leaf_threshold = 12;
+    lim.max_leaf_fragments = 24;
+    lim.max_fragments_total = 4096;
+    lim.max_bounds_total = 32768;
+    lim.defer_leaf_bsp = true;
+    BooleanArena arena;
+    ArenaError ae = ArenaError::bad_limits;
+    all = CHECK(BooleanArena::create(lim, &arena, &ae)) && all;
+
+    const ember::BoolOp ops[3] = {ember::BoolOp::unite, ember::BoolOp::intersect,
+                                  ember::BoolOp::subtract};
+    ember::InputAssumptions a_none;
+    ember::InputAssumptions a_nsi = {true, false, true, false};
+    ember::InputAssumptions a_nnc = {true, true, true, true};
+    ember::InputAssumptions a_nnc_only = {false, true, false, true};  // nsi=false ゆえ安全に無視
+
+    for (int oi = 0; oi < 3; ++oi) {
+      const ember::BoolOp op = ops[oi];
+      Failure f0, f1, f2, f3, f4;
+      RunOutput r0, r1, r2, r3, r4;
+      all = CHECK(compute(qa, qb, op, false, tr, budget_fixed_v1(), 1, &arena, &f0, &r0, false,
+                          a_none) == Exit::ok) && all;
+      // intersect / subtract では単一メッシュセルの早期棄却が実際に発火することを確認
+      if (op != ember::BoolOp::unite) all = CHECK(r0.cells.early_discarded >= 1) && all;
+
+      // NSI / NSI+NNC（1/2 スレッド）/ NNC単独ガード がすべて既定とバイト完全一致
+      all = CHECK(compute(qa, qb, op, false, tr, budget_fixed_v1(), 1, &arena, &f1, &r1, false,
+                          a_nsi) == Exit::ok) && all;
+      all = CHECK(compute(qa, qb, op, false, tr, budget_fixed_v1(), 1, &arena, &f2, &r2, false,
+                          a_nnc) == Exit::ok) && all;
+      all = CHECK(compute(qa, qb, op, false, tr, budget_fixed_v1(), 2, &arena, &f3, &r3, false,
+                          a_nnc) == Exit::ok) && all;
+      all = CHECK(compute(qa, qb, op, false, tr, budget_fixed_v1(), 1, &arena, &f4, &r4, false,
+                          a_nnc_only) == Exit::ok) && all;
+      all = CHECK(r1.exact_text == r0.exact_text) && all;
+      all = CHECK(r2.exact_text == r0.exact_text) && all;
+      all = CHECK(r3.exact_text == r0.exact_text) && all;
+      all = CHECK(r4.exact_text == r0.exact_text) && all;
+    }
+
+    // 互いに素な 2 箱の intersect: 早期棄却が両子を捨てて空出力（exact_text 一致）
+    std::vector<RawTri> da, db;
+    box_tris(0, 0, 0, 2, 2, 2, &da);
+    box_tris(4, 4, 4, 6, 6, 6, &db);
+    std::vector<ember::TriangleInput> qda, qdb;
+    all = CHECK(quantize_mesh(tr, da, &qda, &bad) == QuantizeError::ok) && all;
+    all = CHECK(quantize_mesh(tr, db, &qdb, &bad) == QuantizeError::ok) && all;
+    Failure fd;
+    RunOutput rd;
+    all = CHECK(compute(qda, qdb, ember::BoolOp::intersect, false, tr, budget_fixed_v1(), 1,
+                        &arena, &fd, &rd, false, a_none) == Exit::ok) && all;
+    all = CHECK(rd.used_cells && rd.counts.poly_count == 0 && rd.cells.early_discarded >= 2 &&
+                rd.cells.leaves == 0) && all;
+
+    // 単一セル経路（A のみ 12 面・B 空）での NSI+NNC 一致
+    ArenaLimits lim_sc;
+    lim_sc.max_faces = 16;
+    BooleanArena arena_sc;
+    all = CHECK(BooleanArena::create(lim_sc, &arena_sc, &ae)) && all;
+    std::vector<ember::TriangleInput> qempty;
+    Failure fs0, fs1;
+    RunOutput rs0, rs1;
+    all = CHECK(compute(qda, qempty, ember::BoolOp::unite, false, tr, budget_fixed_v1(), 1,
+                        &arena_sc, &fs0, &rs0, false, a_none) == Exit::ok) && all;
+    all = CHECK(compute(qda, qempty, ember::BoolOp::unite, false, tr, budget_fixed_v1(), 1,
+                        &arena_sc, &fs1, &rs1, false, a_nnc) == Exit::ok) && all;
+    all = CHECK(!rs0.used_cells && rs0.counts.poly_count == 12 &&
+                rs1.exact_text == rs0.exact_text) && all;
+  }
+
+  if (all) bump("tool_paper_opt_invariance");
+}
+
 // ---- 名簿（★ この実行主体が自分で照合する）-------------------------------------
 const char* const required[] = {
     "tool_parse_numbers",         "tool_quantize_empty",
@@ -3579,6 +3765,7 @@ const char* const required[] = {
     "tool_empty_both_inputs",
     "tool_regions_slanted",       "tool_regions_negative",
     "tool_cells_parallel_one_pass",
+    "tool_paper_opt_invariance",
 };
 
 }  // namespace
@@ -3615,14 +3802,15 @@ int main() {
   t_failure_paths();
   t_save_failures();
   t_cells_parallel_one_pass();
+  t_paper_opt_invariance();
 
   for (const auto& kv : g_count) std::printf("%-32s %ld\n", kv.first.c_str(), kv.second);
   // ★ 名簿そのものが縮んでいないこと（名簿を空にすれば無検査で緑になる）
   {
     const std::size_t required_n = sizeof(required) / sizeof(required[0]);
-    if (required_n < 42) {
+    if (required_n < 43) {
       ++g_failures;
-      std::printf("ROSTER FAIL: required の件数 %zu < 42\n", required_n);
+      std::printf("ROSTER FAIL: required の件数 %zu < 43\n", required_n);
     }
   }
   for (const char* name : required)

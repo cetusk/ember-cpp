@@ -55,6 +55,7 @@ struct Options {
   int leaf_threshold = kDefaultCliLeafThreshold;
   int max_depth = kDefaultCliMaxDepth;
   int threads = kDefaultCliThreads;
+  ember::InputAssumptions assumptions;
 };
 
 // 入力総面数と CLI 設定から ArenaLimits を構成する。
@@ -353,6 +354,7 @@ inline void record_min_failed(std::atomic<int>* first_failed, int idx) {
 inline void run_single_leaf_adaptive(const ember::CellLeafJob& job,
                                      const ember::CellTreePlan& plan, ember::BoolOp op,
                                      bool dry_run, const CandidateBudget& budget,
+                                     const ember::InputAssumptions& assumptions,
                                      const ember::CellWork& shared_cw,
                                      const ember::PlanePools& shared_pools,
                                      const DerivedSizes& sz, int mlf, LeafWorkerScratch* sc,
@@ -395,7 +397,7 @@ inline void run_single_leaf_adaptive(const ember::CellLeafJob& job,
     Fallible<int, ember::BooleanError> r = ember::execute_leaf_job(
         job, plan, op, pass, budget, shared_cw, &lpools, &lwork, sc->local_faces.data(),
         static_cast<int>(sc->local_faces.size()), sc->leaf_begin.data(),
-        static_cast<int>(sc->leaf_begin.size()), &lout, nullptr, &bf);
+        static_cast<int>(sc->leaf_begin.size()), &lout, nullptr, &bf, assumptions);
     if (r.ok()) {
       out_res->ok = true;
       out_res->poly_count = lout.poly_count;
@@ -473,7 +475,8 @@ inline void run_single_leaf_adaptive(const ember::CellLeafJob& job,
 
 inline Exit compute_cells_one_pass(const ember::MeshInput& A, const ember::MeshInput& B,
                                    ember::BoolOp op, bool dry_run, const CandidateBudget& budget,
-                                   int num_threads, BooleanArena* arena, ember::PlanePools* pools,
+                                   int num_threads, const ember::InputAssumptions& assumptions,
+                                   BooleanArena* arena, ember::PlanePools* pools,
                                    ember::BooleanWork* work, ember::OutputSoup* out, Failure* fail,
                                    RunOutput* ro) {
   ember::CellWork cw;
@@ -514,11 +517,11 @@ inline Exit compute_cells_one_pass(const ember::MeshInput& A, const ember::MeshI
     return Exit::alloc;
   }
 
-  // 1. セル木分割・葉ジョブ収集（1 回のみ）
+  // 1. セル木分割・葉ジョブ収集（1 回のみ。op 付きで EMBER §4.5.2 早期棄却を有効化）
   ember::CellTreePlan plan;
   Fallible<int, ember::CellError> built = ember::whole_build_leaves(
-      A, B, clim, budget, pools, work, &cw, leaves.data(), static_cast<int>(leaves.size()), &plan,
-      &cd, &cf);
+      A, B, op, clim, budget, pools, work, &cw, leaves.data(), static_cast<int>(leaves.size()),
+      &plan, &cd, &cf);
   if (!built.ok()) {
     adopt_cell(fail, cell_error_of(built), cf);
     out->poly_count = 0;
@@ -566,7 +569,7 @@ inline Exit compute_cells_one_pass(const ember::MeshInput& A, const ember::MeshI
           if (idx >= first_failed.load(std::memory_order_acquire)) break;
           try {
             run_single_leaf_adaptive(leaves[static_cast<std::size_t>(idx)], plan, op, dry_run,
-                                     budget, cw, *pools, sz, mlf, &scratch,
+                                     budget, assumptions, cw, *pools, sz, mlf, &scratch,
                                      &results[static_cast<std::size_t>(idx)]);
           } catch (const std::length_error&) {
             results[static_cast<std::size_t>(idx)].alloc_failed = true;
@@ -726,12 +729,13 @@ inline Exit compute_cells_one_pass(const ember::MeshInput& A, const ember::MeshI
 
 }  // namespace detail_run
 
-// 量子化済みの 2 メッシュを回して、厳密表現の文字列まで作る（明示予算・スレッド数指定版）。
+// 量子化済みの 2 メッシュを回して、厳密表現の文字列まで作る（明示予算・スレッド数・入力仮定指定版）。
 // ★ 保存はしない（呼出側が §5.3 の順序で行う）。
 inline Exit compute(const std::vector<ember::TriangleInput>& qa,
                     const std::vector<ember::TriangleInput>& qb, ember::BoolOp op, bool dry_run,
                     const Transform& tr, const CandidateBudget& budget, int num_threads,
-                    BooleanArena* arena, Failure* fail, RunOutput* ro, bool want_obj) {
+                    BooleanArena* arena, Failure* fail, RunOutput* ro, bool want_obj,
+                    const ember::InputAssumptions& assumptions = ember::InputAssumptions()) {
   failure_reset(fail);
   if (arena == nullptr || ro == nullptr || num_threads < 1 || num_threads > kMaxCliThreads) {
     if (fail != nullptr) fail->code = Exit::internal_contract;
@@ -757,7 +761,8 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
   const bool use_cells = arena->cells();
   if (use_cells) {
     const Exit ce = detail_run::compute_cells_one_pass(A, B, op, dry_run, budget, num_threads,
-                                                       arena, &pools, &work, &out, fail, ro);
+                                                       assumptions, arena, &pools, &work, &out,
+                                                       fail, ro);
     if (ce != Exit::ok) return ce;
     if (dry_run) return Exit::ok;
   } else {
@@ -767,7 +772,7 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
     arena->bind(&pools, &work, &out);
     // 2. 計数
     Fallible<ember::BooleanCounts, ember::BooleanError> c =
-        ember::boolean_count(A, B, op, budget, &pools, &work, &diag, &bf);
+        ember::boolean_count(A, B, op, budget, &pools, &work, &diag, &bf, assumptions);
     if (!c.ok()) {
       adopt(fail, bf);
       const Exit e = exit_of_result(c);
@@ -793,7 +798,7 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
     out.bound_capacity = ro->counts.bound_count;
     // 5. 充填と公開
     Fallible<ember::BooleanCounts, ember::BooleanError> r = ember::boolean_publish(
-        A, B, op, budget, ro->counts, &pools, &work, &out, &diag, &bf);
+        A, B, op, budget, ro->counts, &pools, &work, &out, &diag, &bf, assumptions);
     if (!r.ok()) {
       adopt(fail, bf);
       const Exit e = exit_of_result(r);
