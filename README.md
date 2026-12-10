@@ -6,17 +6,18 @@ A work-in-progress C++17 implementation based on the papers behind **EMBER**, an
 
 This is an independent implementation of **our interpretation of the papers**, not the authors' implementation. Reproduction of the published performance results has not yet been established.
 
-> **Development status:** This repository contains the exact arithmetic and geometric core and a small experimental command-line tool, `ember_bool`, that computes the union, intersection, or difference of two triangle meshes with **at most 32 triangles in total**. It is not a general mesh Boolean library. Processing of larger inputs through the paper's spatial subdivision exists only as an internal, experimental code path: it cannot be selected from the command line, and in our tests it still fails when a subdivision plane cuts through faces. The API is experimental and may change.
+> **Development status:** This repository contains the fixed-width exact arithmetic and geometric core (`ember_core`) and an experimental command-line tool, `ember_bool`, that computes the union, intersection, or difference of two piecewise-constant winding number (PWN) triangle meshes. Inputs with total face count at most `--leaf-threshold` (default `25`) use the single-cell path; larger inputs automatically switch to the recursive cell-tree subdivision path with 1-pass leaf execution and optional CPU leaf multithreading (`--threads`). The core algorithms and CLI are experimental and may change. Several performance optimizations described in EMBER Section 4.5 (such as subdivision early-out, NSI/NNC fast paths, conservative AABB culling, reduced-width axis-aligned arithmetic, and parallel subdivision) are not yet implemented, and published runtime figures are not yet reproduced.
 
 ## Current scope
 
-- Header-only bounded-integer arithmetic and checked geometric input types.
+- Header-only bounded-integer arithmetic and checked geometric input types (`src/ember/`, no dynamic allocation, no exceptions, no threads, no GMP dependency).
 - Plane construction, plane evaluation, and three-plane intersection primitives.
 - Supporting and edge plane construction for bounded integer triangles, with nonpositive interior half-spaces.
 - Non-owning plane-based polygon boundary views and vertex enumeration, assuming valid convex input.
 - Convex polygon classification and splitting by a supporting plane, with explicit touching and coplanar handling.
-- Local arrangement and classification of a small polygon soup (per-face BSP and winding-number tracing), combined into a Boolean result for a single cell.
-- An experimental CLI, `ember_bool`, limited to 32 triangles in total (see below).
+- Local arrangement and classification of a polygon soup (per-face BSP and winding-number tracing with defining-basis fallback), combined into a Boolean result per cell.
+- Recursive axis-aligned cell-tree subdivision (`cells.hpp`) with reference-point propagation and leaf-job extraction (`whole_build_leaves` / `execute_leaf_job`).
+- Experimental CLI `ember_bool` with automatic single-cell / cell-tree switching, deferred leaf BSP allocation, adaptive per-worker scratch growth, and deterministic multi-threaded leaf execution (`--threads`).
 - Smoke tests, GMP differential tests, compile-failure tests, and CLI unit and end-to-end tests.
 - Experimental benchmark tooling; benchmark validation and performance reproduction remain incomplete.
 
@@ -24,7 +25,7 @@ These primitives operate under bounded-input contracts; they are not a general-p
 
 ## Use the experimental core
 
-Requirements: a C++17 compiler and CMake 3.16 or later. The core itself does not depend on GMP.
+Requirements: a C++17 compiler and CMake 3.16 or later. The core itself does not depend on GMP or threads.
 
 Place this repository at `third_party/ember-cpp` in your project, then add:
 
@@ -52,14 +53,18 @@ Build it with `-DEMBER_BUILD_TOOL=ON` (off by default). The tool uses POSIX file
 ```sh
 ember_bool --op <unite|intersect|subtract> --a <a.obj> --b <b.obj> --out <result>
            [--quantize-scale <int> --quantize-origin <x> <y> <z>]
-           [--budget-preset fixed-v1] [--report <file>] [--export-obj <file>] [--dry-run]
+           [--budget-preset fixed-v1] [--max-faces <int>] [--leaf-threshold <int>]
+           [--max-depth <int>] [--threads <int>]
+           [--report <file>] [--export-obj <file>] [--dry-run]
 ```
 
-- Inputs are a restricted triangle-only OBJ subset; other statements are rejected. The two inputs together may contain at most 32 triangles.
+- Inputs are a restricted triangle-only OBJ subset; other statements are rejected. Total input faces are bounded by `--max-faces` (default `100000`, capped by the fixed-width arithmetic limit).
+- Inputs with total face count `<= --leaf-threshold` (default `25`) run on the single-cell path; larger inputs automatically run the recursive cell-tree subdivision path (`--max-depth`, default `12`).
+- `--threads <int>` (default `1`, range `1..256`) parallelizes leaf execution across CPU worker threads while assembling output polygons in deterministic leaf-index order (byte-for-byte identical to `--threads 1`).
 - Coordinates are quantized to integers with one shared transform. Degenerate or out-of-range triangles are rejected.
 - The main output is an exact plane-based text format (`ember-soup 3`). `--export-obj` additionally writes an approximate OBJ (rounded, with no error bound); it does not replace the exact output.
 - A failed computation returns a nonzero exit status and does not write the main output. The main output is replaced atomically; if a side output (`--export-obj` or `--report`) fails after the main output was published, the exit status is nonzero and the main output remains. `--dry-run` cannot be combined with `--export-obj`.
-- Known limitations: only this small input size is supported; several failure branches are not yet covered by tests; performance has not been measured.
+- Known limitations: binary operations only (`kBoolDim = 2`, no variadic CSG yet); CLI does not yet accept exact `ember-soup 3` inputs for iterated CSG; vertices with valence exceeding `--leaf-threshold` can hit `limit_depth` unless `--leaf-threshold` is increased; paper performance optimizations (EMBER §4.5) and Thingi10K / published performance reproduction are not yet complete; some failure branches remain uncovered by tests.
 
 ## Build and test
 
@@ -81,10 +86,10 @@ Benchmark validation remains incomplete. Development of the experimental process
 
 | Path | Contents |
 | --- | --- |
-| [`src/ember/`](src/ember/) | Arithmetic and geometry headers |
+| [`src/ember/`](src/ember/) | Arithmetic, geometry, local BSP, and cell-tree headers (`ember_core`) |
 | [`tests/`](tests/) | Correctness tests and validation scripts |
 | [`bench/`](bench/) | Experimental benchmark implementation |
-| [`src/ember_tool/`](src/ember_tool/) | Experimental CLI support (input, quantization, output, and internal cell subdivision driver wiring) |
+| [`src/ember_tool/`](src/ember_tool/) | Experimental CLI support (input, quantization, adaptive arena, parallel 1-pass leaf driver, exact output) |
 | [`tools/`](tools/) | The `ember_bool` CLI, and development and generated-code inspection tools |
 
 ## References
@@ -92,6 +97,6 @@ Benchmark validation remains incomplete. Development of the experimental process
 - Trettner, Nehring-Wirxel, and Kobbelt. *EMBER: Exact Mesh Booleans via Efficient & Robust Local Arrangements.* ACM Transactions on Graphics 41(4), 2022.
 - Nehring-Wirxel, Trettner, and Kobbelt. *Fast Exact Booleans for Iterated CSG using Octree-Embedded BSPs.* Computer-Aided Design 135, 2021. [Paper](https://arxiv.org/abs/2103.02486).
 
-## License status
+## License
 
-An MIT-licensed release is planned. The license file has not yet been added; release licensing is not finalized. The papers and third-party dependencies retain their respective licenses.
+This software is licensed under the MIT License; see [LICENSE](LICENSE). The referenced papers and third-party dependencies (such as GMP, used only for tests) retain their respective licenses.
