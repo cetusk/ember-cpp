@@ -28,19 +28,19 @@ struct Options {
   Transform transform = {{0.0, 0.0, 0.0}, 1};
 };
 
-// ★ fixed-v1（版8 §1.2。SPEC 版0.13 と tests/test_main.cpp の採用値）
+// ★ fixed-v1（単一プリセット。段 1 ＋ セル木参照更新 ＋ 段 2 定義基底）
 inline CandidateBudget budget_fixed_v1() {
   CandidateBudget b;
   b.interior_candidates = 64;
-  b.reference_candidates = 1;
+  b.reference_candidates = 64;
   b.path_candidates = 64;
   b.attempts_per_vertex = 2;
   b.seed = 12345u;
   b.offset_limit = 8;
   b.use_fp_heuristic = false;  // ★ 初版は FP 無効
   b.trap_assurance = FpTrapAssurance::not_assured;
-  b.basis_interior_candidates = 0;  // ★ 段 2 は製品既定では無効（0/0）
-  b.basis_path_candidates = 0;
+  b.basis_interior_candidates = 8;
+  b.basis_path_candidates = 5760;  // ★ 8 内点 × 最大 648 件/内点（5184）+ 段 2c 中継余裕 576
   return b;
 }
 

@@ -2032,7 +2032,9 @@ void t_defining_basis_limited() {
   };
 
   // --- 対照 1: 段 2 無効（0/0）→ exhausted, path_candidates == 64 ---
-  const CandidateBudget b00 = budget_fixed_v1();
+  CandidateBudget b00 = budget_fixed_v1();
+  b00.basis_interior_candidates = 0;
+  b00.basis_path_candidates = 0;
   ember::LeafOutcome oc0; std::int64_t wf0[2] = {0, 0}, wb0[2] = {0, 0};
   ember::BudgetState bs0; VertexSlot ip0; ember::GenerationDiagnostics dg0;
   const auto r0 = run_leaf(b00, &oc0, wf0, wb0, &bs0, &ip0, &dg0);
@@ -2282,9 +2284,9 @@ void t_defining_basis_limited() {
     all = CHECK(run_leaf(bn2, &oc, wf, wb, &bs, nullptr, &dg).has_error(GenerationError::invalid_input)) && all;
   }
 
-  // --- 参考観測（非ゲート・§10/§11）: 形 1 全体（A=[-1,1]^3 ∪ B=[0,2]^3, L=12, D=4）---
+  // --- 形 1 全体（A=[-1,1]^3 ∪ B=[0,2]^3, L=12, D=4）: 0/0 は exhausted、fixed-v1 は通過 ---
   {
-    // fixed-v1（0/0）で既存 exhausted_leaf が維持されることだけはゲートで確認
+    // 段 2 無効（0/0）で既存 exhausted_leaf が維持されることをゲートで確認
     ember::PlanePools wp; ember::BooleanWork ww; ember::OutputSoup wo; ember::CellWork wcw;
     arena.bind(&wp, &ww, &wo); arena.bind_cells(&wcw);
     ember::BooleanDiagnostics wbd; ember::CellDiagnostics wcd; ember::CellFailure wcf;
@@ -2292,6 +2294,13 @@ void t_defining_basis_limited() {
                                             arena.cell_limits(), b00, &wp, &ww, &wcw, &wo, &wbd, &wcd, &wcf);
     all = CHECK(!r_off.ok() && r_off.has_error(ember::CellError::leaf_failed) &&
                 wcf.has_bool && wcf.boolean_error == ember::BooleanError::exhausted_leaf) && all;
+
+    // 既定 fixed-v1（段 2 有効）で形 1 全体（L=12, D=4）が完走することをゲートで確認
+    arena.bind(&wp, &ww, &wo); arena.bind_cells(&wcw);
+    ember::BooleanDiagnostics fbd; ember::CellDiagnostics fcd; ember::CellFailure fcf;
+    const auto r_def = ember::whole_execute(A, B, ember::BoolOp::unite, ember::BooleanPass::count,
+                                            arena.cell_limits(), budget_fixed_v1(), &wp, &ww, &wcw, &wo, &fbd, &fcd, &fcf);
+    all = CHECK(r_def.ok() && wo.poly_count == 39 && wo.bound_count == 137) && all;
 
     // 明示予算 1/324 および 4/324 での形 1 全体の観測（通ることは事前期待にしない）
     for (int bi : {1, 4}) {
@@ -2967,6 +2976,8 @@ void t_failure_paths() {
     tight.interior_candidates = 1;
     tight.attempts_per_vertex = 1;
     tight.path_candidates = 1;
+    tight.basis_interior_candidates = 0;
+    tight.basis_path_candidates = 0;
     ember::PlanePools pools;
     ember::BooleanWork w;
     ember::OutputSoup out;

@@ -1023,13 +1023,53 @@ inline bool coord_equal(const HomogeneousPoint& a, const HomogeneousPoint& b, in
   return compare(l, r) == 0;
 }
 
+// 軸平行平面の軸番号（0=x, 1=y, 2=z）。軸平行でなければ -1。
+inline int plane_axis(const SupportPlane& p) {
+  const bool nz0 = !p.a().is_zero();
+  const bool nz1 = !p.b().is_zero();
+  const bool nz2 = !p.c().is_zero();
+  if (nz0 && !nz1 && !nz2) return 0;
+  if (!nz0 && nz1 && !nz2) return 1;
+  if (!nz0 && !nz1 && nz2) return 2;
+  return -1;
+}
+
+inline const NormalComp& axis_normal_comp(const SupportPlane& p, int axis) {
+  return (axis == 0) ? p.a() : ((axis == 1) ? p.b() : p.c());
+}
+
+inline bool axis_abs_normal_equal(const SupportPlane& ri, int ai, const SupportPlane& rj, int aj) {
+  const NormalComp& ni = axis_normal_comp(ri, ai);
+  const NormalComp& nj = axis_normal_comp(rj, aj);
+  const NormalComp abs_i = ni.is_negative_raw() ? neg(ni) : ni;
+  const NormalComp abs_j = nj.is_negative_raw() ? neg(nj) : nj;
+  return compare(abs_i, abs_j) == 0;
+}
+
+inline std::int64_t gcd_i64(std::int64_t a, std::int64_t b) {
+  std::uint64_t ua = (a < 0) ? (static_cast<std::uint64_t>(0) - static_cast<std::uint64_t>(a))
+                             : static_cast<std::uint64_t>(a);
+  std::uint64_t ub = (b < 0) ? (static_cast<std::uint64_t>(0) - static_cast<std::uint64_t>(b))
+                             : static_cast<std::uint64_t>(b);
+  while (ub != 0) {
+    const std::uint64_t t = ua % ub;
+    ua = ub;
+    ub = t;
+  }
+  return static_cast<std::int64_t>(ua);
+}
+
 // ---- 安価な軸経路（草案 §5「安価な軸経路が作れる場合は先に試す」・§6）-----------
 //
-// 両端の座標だけを x,y,z の順に組み替える。各区間の線は動かさない 2 軸平面、
-// 制限は動かす軸の始値・終値の軸平面。★ 端点の軸平面が表現できなければ作れない
-//（無約分の w が N を超える場合。分母の大きい点では軸経路は使えない）。
-inline bool build_axis_path(Workspace* ws, const DefinedPoint& ref, const DefinedPoint& tgt,
-                            GenerationDiagnostics* diag, int* out_count) {
+// 指定した軸順（axis_order[0..order_len-1]）で両端の座標を組み替える。
+// 各区間の線は動かさない 2 軸平面、制限は動かす軸の始値・終値の軸平面。
+// ★ 端点の軸平面が表現できなければ作れない（無約分の w が N を超える場合）。
+// ★ out_not_representable が非 null なら、軸平面の表現不能で落ちたとき true を返す。
+inline bool build_axis_path_order(Workspace* ws, const DefinedPoint& ref, const DefinedPoint& tgt,
+                                  const int* axis_order, int order_len,
+                                  GenerationDiagnostics* diag, int* out_count,
+                                  bool* out_not_representable = nullptr) {
+  if (out_not_representable != nullptr) *out_not_representable = false;
   if (ws->seg_capacity < 3 || ws->point_capacity < 8) {
     // ★ 係数の表現ではなく作業域の不足。公開入口の capacity_ok が先に弾く（ここは防御）。
     note_error(diag, GenerationError::insufficient_capacity);
@@ -1041,6 +1081,7 @@ inline bool build_axis_path(Workspace* ws, const DefinedPoint& ref, const Define
   for (int a = 0; a < 3; ++a) {
     pa[a] = push_axis_plane_through(ws, p, a);
     if (pa[a] < 0) {
+      if (out_not_representable != nullptr && !store_full(*ws)) *out_not_representable = true;
       note_reject(diag, RejectReason::not_representable);
       return false;
     }
@@ -1049,6 +1090,7 @@ inline bool build_axis_path(Workspace* ws, const DefinedPoint& ref, const Define
     if (!coord_equal(p, q, a)) {
       qa[a] = push_axis_plane_through(ws, q, a);
       if (qa[a] < 0) {
+        if (out_not_representable != nullptr && !store_full(*ws)) *out_not_representable = true;
         note_reject(diag, RejectReason::not_representable);
         return false;
       }
@@ -1057,7 +1099,9 @@ inline bool build_axis_path(Workspace* ws, const DefinedPoint& ref, const Define
   int cur[3] = {pa[0], pa[1], pa[2]};
   int count = 0;
   HomogeneousPoint here = p;
-  for (int a = 0; a < 3; ++a) {
+  for (int idx = 0; idx < order_len; ++idx) {
+    const int a = axis_order[idx];
+    if (a < 0 || a > 2) return false;
     if (coord_equal(here, q, a)) continue;  // その軸は動かさない
     int nxt[3] = {cur[0], cur[1], cur[2]};
     nxt[a] = qa[a];
@@ -1107,6 +1151,12 @@ inline bool build_axis_path(Workspace* ws, const DefinedPoint& ref, const Define
   return true;
 }
 
+inline bool build_axis_path(Workspace* ws, const DefinedPoint& ref, const DefinedPoint& tgt,
+                            GenerationDiagnostics* diag, int* out_count) {
+  const int order[3] = {0, 1, 2};
+  return build_axis_path_order(ws, ref, tgt, order, 3, diag, out_count);
+}
+
 }  // namespace detail_a5g
 
 // ---- 共通の検査と核の呼出し ---------------------------------------------------
@@ -1147,9 +1197,10 @@ inline bool context_sane(const LocalContext& ctx, const Workspace& ws) {
 constexpr int kAuxPlaneReserve = 128;
 // ★ 1 回の呼出しが同時に使う一時枠の上界（導出）。
 //   段 1 — 内点: 昇格 2 ＋ 拡大 2 = 4／軸経路: 軸平面 6 ＋ 制限の反転 6 = 12／置換: 制限の反転 6。
-//   段 2 — 内点: 4 ＋ 代替定義平面 1 ＋ 制限の反転 6 以下 = 11（軸経路は回さない）。
-//   ★ 軸経路と置換は同じ反復の中で巻き戻すので同時には生きない。よって同時上界は 4 + 12 = 16（段 2: 11 <= 16）。
-//   倍の余裕をみて 32 とする。**残容量がこれを下回るなら、計算の前に容量不足とする。**
+//   段 2a/2b — 内点: 4 ＋ 代替定義平面 1 ＋ 制限の反転 6 以下 = 11（軸経路は回さない）。
+//   段 2c（箱内部中継点）— 中継定義 3 ＋ (参照伝播の軸経路 12 ＝ 計 15、または内点 4 ＋ 軸経路 12 ＝ 計 19)。
+//   ★ 軸経路と置換は同じ反復の中で巻き戻すので同時には生きない。よって同時上界は 19 <= 32。
+//   余裕をみて 32 とする。**残容量がこれを下回るなら、計算の前に容量不足とする。**
 constexpr int kCallScratchReserve = 32;
 
 // 容量は要素数で見る。★ 掛け算の前に割り算で上限を見る（積を作ってから検査しない）。
@@ -1215,7 +1266,8 @@ inline void consume_path_candidate(GenerationDiagnostics* diag, int* path_left) 
 inline Fallible<bool, GenerationError> evaluate_path(const LocalContext& ctx, Workspace* ws,
                                                      int seg_count, const SurfaceTarget* target,
                                                      std::int64_t* out_a, std::int64_t* out_b,
-                                                     GenerationDiagnostics* diag) {
+                                                     GenerationDiagnostics* diag,
+                                                     bool count_publish = true) {
   using F = Fallible<bool, GenerationError>;
   Fallible<TraceStatus, TraceError> tr = run_trace(ctx, ws, seg_count, target, diag);
   if (!tr.ok()) {
@@ -1235,8 +1287,33 @@ inline Fallible<bool, GenerationError> evaluate_path(const LocalContext& ctx, Wo
   } else {
     for (int k = 0; k < ctx.dim; ++k) out_a[k] = ws->w[k];
   }
-  bump(diag, diag == nullptr ? nullptr : &diag->published);
+  if (count_publish) bump(diag, diag == nullptr ? nullptr : &diag->published);
   return F::success(true);
+}
+
+// 段 2c 用前方宣言（定義は下の R5 節）
+inline Fallible<bool, GenerationError> try_reference_candidate(
+    const LocalContext& ctx, const Box& child, const CandidateBudget& budget, Workspace* ws,
+    const int* def3, GenerationDiagnostics* diag, ReferenceResult* out, int* path_budget,
+    bool count_publish = true);
+
+// 箱の軸方向分点 ((4-k)*lo + k*hi)/4 (k in {1,2,3}) を通る厳密軸平面を積む。
+// ★ 分母は gcd 縮約後に {1,2,4}、分子絶対値は <= 4V < 2^28 なので常に表現可能。
+inline int push_box_fraction_plane(Workspace* ws, int axis, std::int64_t lo, std::int64_t hi,
+                                   int k) {
+  if (axis < 0 || axis > 2 || k < 1 || k > 3) return -1;
+  const std::int64_t num = (4 - k) * lo + k * hi;
+  const std::int64_t g = gcd_i64(num, 4);
+  if (g <= 0) return -1;
+  const std::int64_t rnum = num / g;
+  const std::int64_t rden = 4 / g;
+  BoundedInt<4> n[3];
+  if (!BoundedInt<4>::try_from_i64(rden, n[axis])) return -1;
+  BoundedInt<29> d;
+  if (!BoundedInt<29>::try_from_i64(-rnum, d)) return -1;
+  Fallible<SupportPlane, PlaneEntryError> mp = Entry::make_plane(n[0], n[1], n[2], d);
+  if (!mp.ok()) return -1;
+  return store_push(ws, mp.value());
 }
 
 }  // namespace detail_a5g
@@ -1417,11 +1494,48 @@ inline Fallible<Completion, GenerationError> classify_leaf(
     int b_interior_left = budget.basis_interior_candidates;
     int b_path_left = budget.basis_path_candidates;
 
-    // 固定順: 組 (0,1),(0,2),(1,2) × 係数 6 組 = 18 平面 × 重複排除済み構成 c1..c3 × s の順 6 = 324 件/内点
+    // 固定順:
+    //   Pass 2a: 組 (0,1),(0,2),(1,2) × 固定係数 6 組 = 18 平面 × 3 構成 × 6 順 = 324 件/内点
+    //   Pass 2b: 扁平箱向け（軸平行かつ法線等長の組のみ）箱アスペクト比由来の最大 6 組 × 3 構成 × 6 順（重複排除）
     const int pairs[3][3] = {{0, 1, 2}, {0, 2, 1}, {1, 2, 0}};
-    const int coeffs[6][2] = {{1, 1}, {1, -1}, {2, 1}, {2, -1}, {1, 2}, {1, -2}};
+    const std::int64_t fixed_coeffs[6][2] = {{1, 1}, {1, -1}, {2, 1}, {2, -1}, {1, 2}, {1, -2}};
     // alt_ref.def = {r_i, r_k, p'} に対し c1=(r_k,r_i,p'), c2=(r_i,r_k,p'), c3=(r_i,p',r_k)
     const int cfg_orders[3][3] = {{1, 0, 2}, {0, 1, 2}, {0, 2, 1}};
+
+    // Pass 2b 用の箱アスペクト比係数表を事前構築（参照点と箱だけで決まる決定的列）
+    std::int64_t aspect_coeffs[3][6][2] = {};
+    int aspect_count[3] = {0, 0, 0};
+    for (int pi = 0; pi < 3; ++pi) {
+      const SupportPlane& ri = ws->store.planes[ctx.reference.def[pairs[pi][0]]];
+      const SupportPlane& rj = ws->store.planes[ctx.reference.def[pairs[pi][1]]];
+      const int ai = d::plane_axis(ri);
+      const int aj = d::plane_axis(rj);
+      if (ai < 0 || aj < 0 || ai == aj || !d::axis_abs_normal_equal(ri, ai, rj, aj)) continue;
+      const std::int64_t li_raw = ctx.box.hi[ai] - ctx.box.lo[ai];
+      const std::int64_t lj_raw = ctx.box.hi[aj] - ctx.box.lo[aj];
+      const std::int64_t g0 = d::gcd_i64(li_raw, lj_raw);
+      if (g0 <= 0) continue;
+      const std::int64_t li = li_raw / g0;
+      const std::int64_t lj = lj_raw / g0;
+      const std::int64_t cands[3][2] = {{lj, li}, {lj, 2 * li}, {2 * lj, li}};
+      for (int ci = 0; ci < 3; ++ci) {
+        const std::int64_t g = d::gcd_i64(cands[ci][0], cands[ci][1]);
+        if (g <= 0) continue;
+        const std::int64_t a = cands[ci][0] / g;
+        const std::int64_t b = cands[ci][1] / g;
+        // Pass 2a の固定比 (1,1),(2,1),(1,2) と重複する組は省く
+        if ((a == 1 && b == 1) || (a == 2 && b == 1) || (a == 1 && b == 2)) continue;
+        bool dup = false;
+        for (int e = 0; e < aspect_count[pi]; e += 2)
+          if (aspect_coeffs[pi][e][0] == a && aspect_coeffs[pi][e][1] == b) { dup = true; break; }
+        if (dup) continue;
+        aspect_coeffs[pi][aspect_count[pi]][0] = a;
+        aspect_coeffs[pi][aspect_count[pi]][1] = b;
+        aspect_coeffs[pi][aspect_count[pi] + 1][0] = a;
+        aspect_coeffs[pi][aspect_count[pi] + 1][1] = -b;
+        aspect_count[pi] += 2;
+      }
+    }
 
     while (b_interior_left > 0 && b_path_left > 0) {
       const int interior_mark = d::store_mark(*ws);
@@ -1438,73 +1552,249 @@ inline Fallible<Completion, GenerationError> classify_leaf(
       }
       if (!ip.value()) break;
 
-      for (int pi = 0; pi < 3 && b_path_left > 0; ++pi) {
-        const int idx_i = pairs[pi][0];
-        const int idx_j = pairs[pi][1];
-        const int idx_k = pairs[pi][2];
-        const int def_i = ctx.reference.def[idx_i];
-        const int def_j = ctx.reference.def[idx_j];
-        const int def_k = ctx.reference.def[idx_k];
-        for (int ci = 0; ci < 6 && b_path_left > 0; ++ci) {
-          const int plane_mark = d::store_mark(*ws);
-          const SupportPlane& ri = ws->store.planes[def_i];
-          const SupportPlane& rj = ws->store.planes[def_j];
-          BoundedInt<2> ca, cb;
-          if (!BoundedInt<2>::try_from_i64(coeffs[ci][0], ca) ||
-              !BoundedInt<2>::try_from_i64(coeffs[ci][1], cb)) {
-            d::note_error(diag, GenerationError::internal_inconsistency);
-            d::report_budget(out_budget, s1_interior_left, s1_path_left);
-            d::store_rewind(ws, base_mark);
-            return F::failure(GenerationError::internal_inconsistency);
-          }
-          const BoundedInt<58> nx = add(mul(ri.a(), ca), mul(rj.a(), cb));
-          const BoundedInt<58> ny = add(mul(ri.b(), ca), mul(rj.b(), cb));
-          const BoundedInt<58> nz = add(mul(ri.c(), ca), mul(rj.c(), cb));
-          const BoundedInt<86> dd = add(mul(ri.d(), ca), mul(rj.d(), cb));
-          Fallible<SupportPlane, PlaneEntryError> mp = Entry::make_plane(nx, ny, nz, dd);
-          if (!mp.ok()) {
-            if (mp.has_error(PlaneEntryError::degenerate_plane)) {
+      for (int phase = 0; phase < 2 && b_path_left > 0; ++phase) {
+        for (int pi = 0; pi < 3 && b_path_left > 0; ++pi) {
+          const int idx_i = pairs[pi][0];
+          const int idx_j = pairs[pi][1];
+          const int idx_k = pairs[pi][2];
+          const int def_i = ctx.reference.def[idx_i];
+          const int def_j = ctx.reference.def[idx_j];
+          const int def_k = ctx.reference.def[idx_k];
+          const int ncoeff = (phase == 0) ? 6 : aspect_count[pi];
+          for (int ci = 0; ci < ncoeff && b_path_left > 0; ++ci) {
+            const std::int64_t ca_v = (phase == 0) ? fixed_coeffs[ci][0] : aspect_coeffs[pi][ci][0];
+            const std::int64_t cb_v = (phase == 0) ? fixed_coeffs[ci][1] : aspect_coeffs[pi][ci][1];
+            const int plane_mark = d::store_mark(*ws);
+            const SupportPlane& ri = ws->store.planes[def_i];
+            const SupportPlane& rj = ws->store.planes[def_j];
+            BoundedInt<28> ca, cb;
+            if (!BoundedInt<28>::try_from_i64(ca_v, ca) ||
+                !BoundedInt<28>::try_from_i64(cb_v, cb)) {
               d::note_error(diag, GenerationError::internal_inconsistency);
               d::report_budget(out_budget, s1_interior_left, s1_path_left);
               d::store_rewind(ws, base_mark);
               return F::failure(GenerationError::internal_inconsistency);
             }
-            // out_of_range → not_representable（段 2 の経路予算は消費しない）
-            d::note_reject(diag, RejectReason::not_representable);
+            // ★ 幅の上界: mul(B55, B28)=B83 の和で B84 (<=168)、mul(B83, B28)=B111 の和で B112 (<=196)
+            const BoundedInt<84> nx = add(mul(ri.a(), ca), mul(rj.a(), cb));
+            const BoundedInt<84> ny = add(mul(ri.b(), ca), mul(rj.b(), cb));
+            const BoundedInt<84> nz = add(mul(ri.c(), ca), mul(rj.c(), cb));
+            const BoundedInt<112> dd = add(mul(ri.d(), ca), mul(rj.d(), cb));
+            Fallible<SupportPlane, PlaneEntryError> mp = Entry::make_plane(nx, ny, nz, dd);
+            if (!mp.ok()) {
+              if (mp.has_error(PlaneEntryError::degenerate_plane)) {
+                d::note_error(diag, GenerationError::internal_inconsistency);
+                d::report_budget(out_budget, s1_interior_left, s1_path_left);
+                d::store_rewind(ws, base_mark);
+                return F::failure(GenerationError::internal_inconsistency);
+              }
+              // out_of_range → not_representable（段 2 の経路予算は消費しない）
+              d::note_reject(diag, RejectReason::not_representable);
+              d::store_rewind(ws, plane_mark);
+              continue;
+            }
+            const int p_idx = d::store_push(ws, mp.value());
+            if (p_idx < 0) {
+              d::note_error(diag, GenerationError::insufficient_capacity);
+              d::report_budget(out_budget, s1_interior_left, s1_path_left);
+              d::store_rewind(ws, base_mark);
+              return F::failure(GenerationError::insufficient_capacity);
+            }
+            // 同一点と独立性の厳密検査（代数条件に反したら internal_inconsistency）
+            VertexSlot check_pt;
+            if (!d::make_point(ws, def_i, def_k, p_idx, &check_pt) ||
+                !d::point_equal(check_pt.point(), ctx.reference.slot.point())) {
+              d::note_error(diag, GenerationError::internal_inconsistency);
+              d::report_budget(out_budget, s1_interior_left, s1_path_left);
+              d::store_rewind(ws, base_mark);
+              return F::failure(GenerationError::internal_inconsistency);
+            }
+            DefinedPoint alt_ref = ctx.reference;
+            alt_ref.def[0] = def_i;
+            alt_ref.def[1] = def_k;
+            alt_ref.def[2] = p_idx;
+
+            for (int c = 0; c < 3 && b_path_left > 0; ++c) {
+              for (int ps = 0; ps < 6 && b_path_left > 0; ++ps) {
+                int order_s[3];
+                d::permutation_of(ps, order_s);
+                d::consume_path_candidate(diag, &b_path_left);
+                const int mark = d::store_mark(*ws);
+                int seg_count = 0;
+                if (!d::build_path(ws, alt_ref, target_point, cfg_orders[c], order_s, diag,
+                                   &seg_count) ||
+                    !d::clip_path_to_box(ctx, ws, seg_count, ctx.reference.slot.point(),
+                                         target_point.slot.point(), diag)) {
+                  if (d::store_full(*ws)) {
+                    d::note_error(diag, GenerationError::insufficient_capacity);
+                    d::report_budget(out_budget, s1_interior_left, s1_path_left);
+                    d::store_rewind(ws, base_mark);
+                    return F::failure(GenerationError::insufficient_capacity);
+                  }
+                  d::store_rewind(ws, mark);
+                  continue;
+                }
+                Fallible<bool, GenerationError> ev =
+                    d::evaluate_path(ctx, ws, seg_count, &target, out_wf, out_wb, diag);
+                if (!ev.ok()) {
+                  const GenerationError ge = d::error_of_gen(ev);
+                  d::report_budget(out_budget, s1_interior_left, s1_path_left);
+                  d::store_rewind(ws, base_mark);
+                  return F::failure(ge);
+                }
+                if (ev.value()) {
+                  outcome->published = true;
+                  if (out_interior != nullptr && target_point.slot.written())
+                    out_interior->assign(target_point.slot.point());
+                  d::report_budget(out_budget, s1_interior_left, s1_path_left);
+                  d::store_rewind(ws, base_mark);
+                  return F::success(Completion::classified);
+                }
+                d::store_rewind(ws, mark);
+              }
+            }
             d::store_rewind(ws, plane_mark);
-            continue;
           }
-          const int p_idx = d::store_push(ws, mp.value());
-          if (p_idx < 0) {
+        }
+      }
+      d::store_rewind(ws, interior_mark);
+    }
+
+    d::store_rewind(ws, base_mark);
+
+    // ★ 段 2c（箱内部の厳密中継点フォールバック）:
+    //   Pass 2a/2b で分類できず段 2 経路予算が残っているとき（2 段伝播なので 2 以上）、分割平面から
+    //   離れた箱内部の厳密有理点（分母 1/2/4）へ WNV を 1 段伝播し、そこを局所参照点として葉を分類する。
+    //   ★ 一時枠は全て base_mark へ巻き戻す（ctx・PlaneStore 前置は不変、count/fill 決定的）。
+    //   ★ 中継段の try_reference_candidate では count_publish=false を渡し、diag->published を汚さない。
+    constexpr int kRelayMaxDim = 16;
+    if (b_path_left >= 2 && ctx.dim <= kRelayMaxDim) {
+      static const int kRelayFrac[9][3] = {
+        {2, 2, 2},
+        {1, 1, 1}, {3, 1, 1}, {1, 3, 1}, {1, 1, 3},
+        {3, 3, 1}, {3, 1, 3}, {1, 3, 3}, {3, 3, 3}
+      };
+      for (int ri = 0; ri < 9 && b_path_left >= 2; ++ri) {
+        const int relay_mark = d::store_mark(*ws);
+        int m_def[3] = {-1, -1, -1};
+        bool m_built = true;
+        for (int a = 0; a < 3 && m_built; ++a) {
+          m_def[a] = d::push_box_fraction_plane(ws, a, ctx.box.lo[a], ctx.box.hi[a],
+                                                kRelayFrac[ri][a]);
+          if (m_def[a] < 0) m_built = false;
+        }
+        if (!m_built) {
+          if (d::store_full(*ws)) {
             d::note_error(diag, GenerationError::insufficient_capacity);
             d::report_budget(out_budget, s1_interior_left, s1_path_left);
             d::store_rewind(ws, base_mark);
             return F::failure(GenerationError::insufficient_capacity);
           }
-          // 同一点と独立性の厳密検査（代数条件に反したら internal_inconsistency）
-          VertexSlot check_pt;
-          if (!d::make_point(ws, def_i, def_k, p_idx, &check_pt) ||
-              !d::point_equal(check_pt.point(), ctx.reference.slot.point())) {
-            d::note_error(diag, GenerationError::internal_inconsistency);
+          d::store_rewind(ws, relay_mark);
+          continue;
+        }
+        const int m_after_def = d::store_mark(*ws);
+        const SupportPlane proto_ref = ws->store.planes[ctx.reference.def[0]];
+        SupportPlane defs_tmp[3] = {proto_ref, proto_ref, proto_ref};
+        std::int64_t w_relay[kRelayMaxDim] = {};
+        ReferenceResult ref_res;
+        ref_res.defs = defs_tmp;
+        ref_res.w = w_relay;
+        Fallible<bool, GenerationError> r_prop =
+            d::try_reference_candidate(ctx, ctx.box, budget, ws, m_def, diag, &ref_res,
+                                       &b_path_left, /*count_publish=*/false);
+        if (!r_prop.ok()) {
+          const GenerationError ge = d::error_of_gen(r_prop);
+          d::report_budget(out_budget, s1_interior_left, s1_path_left);
+          d::store_rewind(ws, base_mark);
+          return F::failure(ge);
+        }
+        d::store_rewind(ws, m_after_def);
+        if (!r_prop.value() || !ref_res.point.written()) {
+          d::store_rewind(ws, relay_mark);
+          continue;
+        }
+        if (b_path_left <= 0) {
+          d::store_rewind(ws, relay_mark);
+          break;
+        }
+
+        LocalContext relay_ctx = ctx;
+        relay_ctx.reference.slot.assign(ref_res.point.point());
+        for (int a = 0; a < 3; ++a) relay_ctx.reference.def[a] = m_def[a];
+        relay_ctx.w_ref = w_relay;
+
+        d::Rng rng3;
+        d::rng_seed(&rng3, budget.seed);
+        d::InteriorSearch search3;
+        d::interior_search_init(&search3);
+        int r_int_left = (budget.basis_interior_candidates < 4) ? budget.basis_interior_candidates : 4;
+        int r_path_left = (b_path_left < 148) ? b_path_left : 148;
+        b_path_left -= r_path_left;
+
+        while (r_int_left > 0 && r_path_left > 0) {
+          const int r_int_mark = d::store_mark(*ws);
+          DefinedPoint target_point;
+          Fallible<bool, GenerationError> ip =
+              d::interior_point(relay_ctx, leaf_support_index, leaf_bounds, budget, ws, &rng3,
+                                diag, &target_point, &r_int_left, &search3);
+          if (!ip.ok()) {
+            const GenerationError ge = d::error_of_gen(ip);
+            d::note_error(diag, ge);
             d::report_budget(out_budget, s1_interior_left, s1_path_left);
             d::store_rewind(ws, base_mark);
-            return F::failure(GenerationError::internal_inconsistency);
+            return F::failure(ge);
           }
-          DefinedPoint alt_ref = ctx.reference;
-          alt_ref.def[0] = def_i;
-          alt_ref.def[1] = def_k;
-          alt_ref.def[2] = p_idx;
+          if (!ip.value()) break;
 
-          for (int c = 0; c < 3 && b_path_left > 0; ++c) {
-            for (int ps = 0; ps < 6 && b_path_left > 0; ++ps) {
-              int order_s[3];
+          if (r_path_left > 0) {
+            d::consume_path_candidate(diag, &r_path_left);
+            const int mark = d::store_mark(*ws);
+            int seg_count = 0;
+            bool built = d::build_axis_path(ws, relay_ctx.reference, target_point, diag, &seg_count);
+            if (built)
+              built = d::clip_path_to_box(relay_ctx, ws, seg_count,
+                                          relay_ctx.reference.slot.point(),
+                                          target_point.slot.point(), diag);
+            if (!built && d::store_full(*ws)) {
+              d::note_error(diag, GenerationError::insufficient_capacity);
+              d::report_budget(out_budget, s1_interior_left, s1_path_left);
+              d::store_rewind(ws, base_mark);
+              return F::failure(GenerationError::insufficient_capacity);
+            }
+            if (built) {
+              Fallible<bool, GenerationError> ev =
+                  d::evaluate_path(relay_ctx, ws, seg_count, &target, out_wf, out_wb, diag);
+              if (!ev.ok()) {
+                const GenerationError ge = d::error_of_gen(ev);
+                d::report_budget(out_budget, s1_interior_left, s1_path_left);
+                d::store_rewind(ws, base_mark);
+                return F::failure(ge);
+              }
+              if (ev.value()) {
+                outcome->published = true;
+                if (out_interior != nullptr && target_point.slot.written())
+                  out_interior->assign(target_point.slot.point());
+                d::report_budget(out_budget, s1_interior_left, s1_path_left);
+                d::store_rewind(ws, base_mark);
+                return F::success(Completion::classified);
+              }
+            }
+            d::store_rewind(ws, mark);
+          }
+
+          for (int pr = 0; pr < 6 && r_path_left > 0; ++pr) {
+            for (int ps = 0; ps < 6 && r_path_left > 0; ++ps) {
+              int order_r[3], order_s[3];
+              d::permutation_of(pr, order_r);
               d::permutation_of(ps, order_s);
-              d::consume_path_candidate(diag, &b_path_left);
+              d::consume_path_candidate(diag, &r_path_left);
               const int mark = d::store_mark(*ws);
               int seg_count = 0;
-              if (!d::build_path(ws, alt_ref, target_point, cfg_orders[c], order_s, diag,
+              if (!d::build_path(ws, relay_ctx.reference, target_point, order_r, order_s, diag,
                                  &seg_count) ||
-                  !d::clip_path_to_box(ctx, ws, seg_count, ctx.reference.slot.point(),
+                  !d::clip_path_to_box(relay_ctx, ws, seg_count,
+                                       relay_ctx.reference.slot.point(),
                                        target_point.slot.point(), diag)) {
                 if (d::store_full(*ws)) {
                   d::note_error(diag, GenerationError::insufficient_capacity);
@@ -1516,7 +1806,7 @@ inline Fallible<Completion, GenerationError> classify_leaf(
                 continue;
               }
               Fallible<bool, GenerationError> ev =
-                  d::evaluate_path(ctx, ws, seg_count, &target, out_wf, out_wb, diag);
+                  d::evaluate_path(relay_ctx, ws, seg_count, &target, out_wf, out_wb, diag);
               if (!ev.ok()) {
                 const GenerationError ge = d::error_of_gen(ev);
                 d::report_budget(out_budget, s1_interior_left, s1_path_left);
@@ -1534,11 +1824,13 @@ inline Fallible<Completion, GenerationError> classify_leaf(
               d::store_rewind(ws, mark);
             }
           }
-          d::store_rewind(ws, plane_mark);
+          d::store_rewind(ws, r_int_mark);
         }
+        b_path_left += r_path_left;
+        d::store_rewind(ws, relay_mark);
       }
-      d::store_rewind(ws, interior_mark);
     }
+
     d::report_budget(out_budget, s1_interior_left, s1_path_left);
     d::store_rewind(ws, base_mark);
     d::note_reject(diag, RejectReason::budget_exhausted);
@@ -1622,7 +1914,8 @@ namespace detail_a5g {
 //   （親 scratch を再利用しても子が別の配列へ登録できるようにする。統合案 §13.2）。
 inline Fallible<bool, GenerationError> try_reference_candidate(
     const LocalContext& ctx, const Box& child, const CandidateBudget& budget, Workspace* ws,
-    const int* def3, GenerationDiagnostics* diag, ReferenceResult* out, int* path_budget) {
+    const int* def3, GenerationDiagnostics* diag, ReferenceResult* out, int* path_budget,
+    bool count_publish) {
   using F = Fallible<bool, GenerationError>;
   (void)budget;  // 予算は path_budget で持ち回す（この関数は budget の他の項目を見ない）
   VertexSlot cand;
@@ -1643,12 +1936,49 @@ inline Fallible<bool, GenerationError> try_reference_candidate(
   for (int i = 0; i < 3; ++i) tgt.def[i] = def3[i];
 
   int path_left = *path_budget;
-  // ★ ここでも軸経路を先に試す（整数の参照候補ではこれが通る）
-  if (path_left > 0) {  // ★ 予算が尽きていたら核を呼ばない（負にしない）
+  // ★ 軸経路を動く軸の異なる順列（1 / 2 / 6 通り）で試す。
+  //   両端がすべて軸平行平面で定義され、軸平面が表現できた場合は、36 置換の build_path は
+  //   これらと重複するか non_unique / degenerate_segment にしかならないため省略する。
+  int moving[3] = {0, 0, 0};
+  int nm = 0;
+  for (int a = 0; a < 3; ++a)
+    if (!coord_equal(ctx.reference.slot.point(), cand.point(), a)) moving[nm++] = a;
+  if (nm == 0) {
+    note_reject(diag, RejectReason::degenerate_segment);
+    *path_budget = path_left;
+    return F::success(false);
+  }
+  int axis_orders[6][3] = {};
+  int n_orders = 0;
+  if (nm == 1) {
+    axis_orders[0][0] = moving[0];
+    n_orders = 1;
+  } else if (nm == 2) {
+    axis_orders[0][0] = moving[0]; axis_orders[0][1] = moving[1];
+    axis_orders[1][0] = moving[1]; axis_orders[1][1] = moving[0];
+    n_orders = 2;
+  } else {
+    for (int p = 0; p < 6; ++p) permutation_of(p, axis_orders[p]);
+    n_orders = 6;
+  }
+
+  bool all_axis_defs = true;
+  for (int i = 0; i < 3; ++i) {
+    if (plane_axis(ws->store.planes[ctx.reference.def[i]]) < 0 ||
+        plane_axis(ws->store.planes[tgt.def[i]]) < 0) {
+      all_axis_defs = false;
+      break;
+    }
+  }
+
+  bool axis_repr_ok = true;
+  for (int oi = 0; oi < n_orders && path_left > 0; ++oi) {
     consume_path_candidate(diag, &path_left);
     const int mark = store_mark(*ws);
     int seg_count = 0;
-    bool built = build_axis_path(ws, ctx.reference, tgt, diag, &seg_count);
+    bool not_repr = false;
+    bool built = build_axis_path_order(ws, ctx.reference, tgt, axis_orders[oi], nm, diag,
+                                       &seg_count, &not_repr);
     if (built)
       built = clip_path_to_box(ctx, ws, seg_count, ctx.reference.slot.point(), cand.point(), diag);
     if (!built && store_full(*ws)) {
@@ -1658,7 +1988,7 @@ inline Fallible<bool, GenerationError> try_reference_candidate(
     }
     if (built) {
       Fallible<bool, GenerationError> ev =
-          evaluate_path(ctx, ws, seg_count, nullptr, out->w, nullptr, diag);
+          evaluate_path(ctx, ws, seg_count, nullptr, out->w, nullptr, diag, count_publish);
       if (!ev.ok()) {
         *path_budget = path_left;  // ★ 消費済みの予算を書き戻す
         return F::failure(error_of_gen(ev));
@@ -1672,7 +2002,16 @@ inline Fallible<bool, GenerationError> try_reference_candidate(
       store_rewind(ws, mark);
     } else {
       store_rewind(ws, mark);
+      if (not_repr) {
+        axis_repr_ok = false;
+        break;
+      }
     }
+  }
+  if (all_axis_defs && axis_repr_ok) {
+    if (path_left <= 0) note_reject(diag, RejectReason::budget_exhausted);
+    *path_budget = path_left;
+    return F::success(false);
   }
   for (int pr = 0; pr < 6 && path_left > 0; ++pr) {
     for (int ps = 0; ps < 6 && path_left > 0; ++ps) {
@@ -1702,7 +2041,7 @@ inline Fallible<bool, GenerationError> try_reference_candidate(
         continue;
       }
       Fallible<bool, GenerationError> ev =
-          evaluate_path(ctx, ws, seg_count, nullptr, out->w, nullptr, diag);
+          evaluate_path(ctx, ws, seg_count, nullptr, out->w, nullptr, diag, count_publish);
       if (!ev.ok()) {
         *path_budget = path_left;  // ★ 消費済みの予算を書き戻す
         return F::failure(error_of_gen(ev));
@@ -1831,7 +2170,7 @@ inline Fallible<Completion, GenerationError> update_reference(
   }
 
   // 3. 子箱の中の整数候補列（seed と予算で有限に回す）
-  while (left > 0) {
+  while (left > 0 && path_left > 0) {
     left -= 1;
     const int mark = d::store_mark(*ws);
     int def3[3] = {-1, -1, -1};
