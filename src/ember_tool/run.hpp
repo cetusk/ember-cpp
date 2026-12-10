@@ -73,17 +73,18 @@ inline bool make_cli_arena_limits(int total_faces, const Options& o, ArenaLimits
   return true;
 }
 
-// ★ fixed-v1（単一プリセット。段 1 ＋ セル木参照更新 ＋ 段 2 定義基底）
+// ★ fixed-v1（単一プリセット。FP 重心優先＋有理フォールバック＋参照更新対角脱出＋段 2 定義基底）
+//   CLI は入口で check_fp_environment() を検証し、generate.hpp 側でも 4 種プローブを実行する。
 inline CandidateBudget budget_fixed_v1() {
   CandidateBudget b;
   b.interior_candidates = 64;
-  b.reference_candidates = 64;
-  b.path_candidates = 64;
+  b.reference_candidates = 128;
+  b.path_candidates = 256;
   b.attempts_per_vertex = 2;
   b.seed = 12345u;
   b.offset_limit = 8;
-  b.use_fp_heuristic = false;  // ★ 初版は FP 無効
-  b.trap_assurance = FpTrapAssurance::not_assured;
+  b.use_fp_heuristic = true;
+  b.trap_assurance = FpTrapAssurance::caller_guarantees_non_trapping;
   b.basis_interior_candidates = 8;
   b.basis_path_candidates = 5760;  // ★ 8 内点 × 最大 648 件/内点（5184）+ 段 2c 中継余裕 576
   return b;

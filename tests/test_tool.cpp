@@ -2062,8 +2062,12 @@ void t_defining_basis_limited() {
                                 &work.ws, oc, wf, wb, bs, ip_out, dg);
   };
 
-  // --- 対照 1: 段 2 無効（0/0）→ exhausted, path_candidates == 64 ---
+  // --- 対照 1: 段 2 無効（0/0・FP 無効・段 1 経路予算 64 固定）→ exhausted, path_candidates == 64 ---
   CandidateBudget b00 = budget_fixed_v1();
+  b00.reference_candidates = 64;
+  b00.path_candidates = 64;
+  b00.use_fp_heuristic = false;
+  b00.trap_assurance = FpTrapAssurance::not_assured;
   b00.basis_interior_candidates = 0;
   b00.basis_path_candidates = 0;
   ember::LeafOutcome oc0; std::int64_t wf0[2] = {0, 0}, wb0[2] = {0, 0};
@@ -3007,6 +3011,8 @@ void t_failure_paths() {
     tight.interior_candidates = 1;
     tight.attempts_per_vertex = 1;
     tight.path_candidates = 1;
+    tight.use_fp_heuristic = false;
+    tight.trap_assurance = FpTrapAssurance::not_assured;
     tight.basis_interior_candidates = 0;
     tight.basis_path_candidates = 0;
     ember::PlanePools pools;
