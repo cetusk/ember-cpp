@@ -49,6 +49,9 @@ struct ArenaLimits {
   //   ★ 既定を 3 にしてあるので、旧来の `ArenaLimits lim; lim.max_faces = N;` は
   //     【従来と同じ器】を作る（三角形専用経路の互換）。
   int max_bounds_per_face = 3;
+  // ★ Track G: セル木並列（1 パス葉実行）時にメイン側の BSP 作業域（nodes_/bk_/bi_）を
+  //   事前確保せずワーカー適応作業域へ委ねる。既定 false で既存 whole_execute 互換を維持。
+  bool defer_leaf_bsp = false;
 };
 
 // ★★ 注意: ここで一般化したのは【容量の導出】だけである。
@@ -174,6 +177,7 @@ class BooleanArena {
 
   const DerivedSizes& sizes() const { return sz_; }
   bool cells() const { return cells_; }
+  bool defer_leaf_bsp() const { return defer_leaf_bsp_; }
   const ember::CellLimits& cell_limits() const { return climits_; }
   // ★ セル木の作業域を束ねる（★ reserve_output の後にも呼び直すこと）
   void bind_cells(ember::CellWork* cw);
@@ -216,6 +220,7 @@ class BooleanArena {
   std::vector<std::int64_t> wbuf_;
   // ★ 第 2 段（セル木）の器。★ cells_ が false なら空のまま
   bool cells_ = false;
+  bool defer_leaf_bsp_ = false;
   ember::CellLimits climits_ = {};
   std::vector<SoupFace> cfrag_;
   std::vector<BoundKind> cbk_;
@@ -354,10 +359,18 @@ inline bool BooleanArena::create(const ArenaLimits& lim, BooleanArena* out, Aren
     out->fb_.assign(static_cast<std::size_t>(f), PolygonBounds());
     out->sf_.assign(static_cast<std::size_t>(f), SoupFace());
     out->fdw_.assign(static_cast<std::size_t>(fdw_need), 0);
-    // BSP
-    out->nodes_.assign(static_cast<std::size_t>(sz.nodes), BspNode());
-    out->bk_.assign(static_cast<std::size_t>(sz.arena_bounds), BoundKind::support);
-    out->bi_.assign(static_cast<std::size_t>(sz.arena_bounds), 0);
+    // BSP（Track G: defer_leaf_bsp 指定のセル木ではメイン側の最悪理論上界確保を省き、
+    //   葉ワーカーの適応作業域へ委ねる）
+    const bool defer_bsp = with_cells && lim.defer_leaf_bsp;
+    if (defer_bsp) {
+      std::vector<BspNode>().swap(out->nodes_);
+      std::vector<BoundKind>().swap(out->bk_);
+      std::vector<int>().swap(out->bi_);
+    } else {
+      out->nodes_.assign(static_cast<std::size_t>(sz.nodes), BspNode());
+      out->bk_.assign(static_cast<std::size_t>(sz.arena_bounds), BoundKind::support);
+      out->bi_.assign(static_cast<std::size_t>(sz.arena_bounds), 0);
+    }
     out->wv_.assign(static_cast<std::size_t>(sz.leaf_bounds), VertexSlot());
     out->wsgn_.assign(static_cast<std::size_t>(sz.leaf_bounds), 0);
     // 葉の借用ビュー（★ アリーナと重ならない別実体）
@@ -404,6 +417,7 @@ inline bool BooleanArena::create(const ArenaLimits& lim, BooleanArena* out, Aren
   out->out_poly_ub_ = sz.poly_ub;
   out->out_bound_ub_ = sz.bound_ub;
   out->cells_ = with_cells;
+  out->defer_leaf_bsp_ = with_cells && lim.defer_leaf_bsp;
   if (with_cells) {
     out->climits_.max_depth = lim.max_depth;
     out->climits_.max_cells = lim.max_cells;
@@ -439,11 +453,11 @@ inline void BooleanArena::bind(ember::PlanePools* pools, ember::BooleanWork* wor
     pools->edge_count = 0;
   }
   if (work != nullptr) {
-    work->arena.nodes = self->nodes_.data();
+    work->arena.nodes = self->nodes_.empty() ? nullptr : self->nodes_.data();
     work->arena.node_capacity = static_cast<int>(self->nodes_.size());
     work->arena.node_count = 0;
-    work->arena.bound_kind = self->bk_.data();
-    work->arena.bound_index = self->bi_.data();
+    work->arena.bound_kind = self->bk_.empty() ? nullptr : self->bk_.data();
+    work->arena.bound_index = self->bi_.empty() ? nullptr : self->bi_.data();
     work->arena.bound_capacity = static_cast<int>(self->bk_.size());
     work->arena.bound_count = 0;
     work->arena.work_vertices = self->wv_.data();

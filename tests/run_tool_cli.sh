@@ -265,6 +265,17 @@ rc3=$(run --op unite --a "$A" --b "$B" --out "$WORK/md61.soup" --max-depth 61)
 if check "--leaf-threshold 0" "$rc1" "1" && check "--max-depth 0" "$rc2" "1" && check "--max-depth 61" "$rc3" "1"; then
   bump "cli_bad_cell_opts"
 fi
+rc1=$(run --op unite --a "$A" --b "$B" --out "$WORK/th0.soup" --threads 0)
+rc2=$(run --op unite --a "$A" --b "$B" --out "$WORK/thneg.soup" --threads -1)
+rc3=$(run --op unite --a "$A" --b "$B" --out "$WORK/th257.soup" --threads 257)
+rc4=$(run --op unite --a "$A" --b "$B" --out "$WORK/thabc.soup" --threads abc)
+rc5=$(run --op unite --a "$A" --b "$B" --out "$WORK/thdup.soup" --threads 1 --threads 2)
+rc6=$(run --op unite --a "$A" --b "$B" --out "$WORK/thmiss.soup" --threads)
+if check "--threads 0" "$rc1" "1" && check "--threads -1" "$rc2" "1" \
+   && check "--threads 257" "$rc3" "1" && check "--threads abc" "$rc4" "1" \
+   && check "--threads 重複" "$rc5" "1" && check "--threads 欠損" "$rc6" "1"; then
+  bump "cli_bad_threads"
+fi
 
 # ---- 一般サイズ（> 32 面・セル木自動切替）の端から端まで -------------------------
 # 48 面の細分箱 [0,8]^3 と 12 面の箱 [4,12]^3（計 60 面 > 既定 L=25）
@@ -344,6 +355,39 @@ if check "60面 決定性の 2 回目 exit" "$rc" "0"; then
     failures=$(( failures + 1 )); echo "CHECK FAIL: 60面 2 回の出力が一致しない"
   fi
 fi
+
+# ★ 60 面セル木経路の並列決定性（--threads 1/2/4 で 3 演算ともバイト単位で同一・--dry-run も一致）
+par_ok=1
+for op in unite intersect subtract; do
+  for th in 1 2 4; do
+    rc=$(run --op "$op" --a "$WORK/subbox_a.obj" --b "$WORK/subbox_b.obj" \
+             --out "$WORK/gt32_t${th}_$op.soup" --threads "$th")
+    if ! check "60面 op=$op threads=$th exit" "$rc" "0"; then par_ok=0; continue; fi
+    if ! cmp -s "$WORK/gt32_$op.soup" "$WORK/gt32_t${th}_$op.soup"; then
+      failures=$(( failures + 1 ))
+      echo "CHECK FAIL: 60面 op=$op threads=$th の出力が既定実行と一致しない"
+      par_ok=0
+    fi
+  done
+done
+rc_d1=$(run --op unite --a "$WORK/subbox_a.obj" --b "$WORK/subbox_b.obj" \
+            --out "$WORK/gt32_dry1.soup" --dry-run --report "$WORK/gt32_dry1.txt" --threads 1)
+rc_d4=$(run --op unite --a "$WORK/subbox_a.obj" --b "$WORK/subbox_b.obj" \
+            --out "$WORK/gt32_dry4.soup" --dry-run --report "$WORK/gt32_dry4.txt" --threads 4)
+if check "60面 dry-run threads=1 exit" "$rc_d1" "0" \
+   && check "60面 dry-run threads=4 exit" "$rc_d4" "0"; then
+  if [ -e "$WORK/gt32_dry1.soup" ] || [ -e "$WORK/gt32_dry4.soup" ] \
+     || [ ! -s "$WORK/gt32_dry1.txt" ] \
+     || ! cmp -s "$WORK/gt32_unite.txt" "$WORK/gt32_dry1.txt" \
+     || ! cmp -s "$WORK/gt32_dry1.txt" "$WORK/gt32_dry4.txt"; then
+    failures=$(( failures + 1 ))
+    echo "CHECK FAIL: 60面 --dry-run threads=1/4 の未書出しまたは報告一致が不正"
+    par_ok=0
+  fi
+else
+  par_ok=0
+fi
+if [ "$par_ok" = "1" ]; then bump "cli_general_gt32_parallel_deterministic"; fi
 
 # ★ 60 面セル木経路の近似 export
 rc=$(run --op unite --a "$WORK/subbox_a.obj" --b "$WORK/subbox_b.obj" \
@@ -457,8 +501,9 @@ required=(
   cli_bad_op cli_out_is_input cli_write_targets_collide cli_dangling_symlink
   cli_dry_run_with_export cli_explicit_scale_zero cli_explicit_half
   cli_reject_attr_ref cli_reject_vn_line cli_reject_degenerate
-  cli_too_many_faces cli_bad_max_faces cli_bad_cell_opts
+  cli_too_many_faces cli_bad_max_faces cli_bad_cell_opts cli_bad_threads
   cli_general_gt32_ops cli_general_gt32_deterministic
+  cli_general_gt32_parallel_deterministic
   cli_general_gt32_export_obj cli_max_faces_custom_limit
   cli_same_input_allowed
   cli_path_probe_failed cli_probe_failed_before_save cli_read_failed_unpublished
@@ -471,9 +516,9 @@ if [ "${#count[@]}" -gt 0 ]; then
   for k in "${!count[@]}"; do printf '%-32s %d\n' "$k" "${count[$k]}"; done
 fi
 # ★ 名簿そのものが縮んでいないこと（名簿を空にすれば無検査で緑になる）
-if [ "${#required[@]}" -lt 33 ]; then
+if [ "${#required[@]}" -lt 35 ]; then
   failures=$(( failures + 1 ))
-  echo "ROSTER FAIL: required の件数 ${#required[@]} < 33"
+  echo "ROSTER FAIL: required の件数 ${#required[@]} < 35"
 fi
 for name in "${required[@]}"; do
   if [ "${count[$name]:-0}" -le 0 ]; then

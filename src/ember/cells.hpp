@@ -21,6 +21,7 @@
 //   - 枠のスロットは `R0 + 3 * (2 * 深さ + 兄弟位置)`（負子 0 / 正子 1）。
 //   - 永久域は **追記のみ**（出力の境界が指すので戻せない）。
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #ifdef EMBER_CELLS_TRACE
@@ -502,37 +503,94 @@ inline SplitPick select_split(const SoupFace* frag, int count, const PlaneArrays
 }
 
 
+// ---- 葉ジョブとセル木計画（Track G: セル木構築と単葉実行の分離入口）--------------
+//
+// ★ SupportPlane は既定構築できないため、原型から構築する。
+// ★ 予約域 [reserve_base, permanent_base) は DFS の別枝で上書き再利用されるため、
+//   葉確定時点で参照点の定義 3 平面を値コピーして保持する。
+struct CellLeafJob {
+  Box box;
+  DefinedPoint reference;
+  SupportPlane ref_defs[3];
+  std::int64_t w_ref[kBoolDim];
+  int frag_begin;
+  int frag_count;
+  int depth;
+  int sibling;
+
+  explicit CellLeafJob(const SupportPlane& proto)
+      : box(),
+        reference(),
+        ref_defs{proto, proto, proto},
+        w_ref{0, 0},
+        frag_begin(0),
+        frag_count(0),
+        depth(0),
+        sibling(0) {}
+};
+
+struct CellTreePlan {
+  int total_faces;
+  int faces_a;
+  int support_count;
+  int edge_count;
+  int leaf_count;
+  int reserve_base;
+  int permanent_base;
+};
+
+inline void cell_tree_plan_reset(CellTreePlan* p) {
+  if (p == nullptr) return;
+  p->total_faces = 0;
+  p->faces_a = 0;
+  p->support_count = 0;
+  p->edge_count = 0;
+  p->leaf_count = 0;
+  p->reserve_base = 0;
+  p->permanent_base = 0;
+}
+
 // ---- ⑥ 全体演算（セル木を回して 1 本の出力へ集約する）---------------------------
 //
 // ★★ 二走査は【同じ初期状態から作り直す】（§1.4b の末尾）。この関数は
 //   `boolean_build` からやり直すので、count 走査と fill 走査で同じ木・同じ平面になる。
 // ★★ 出力は **追記**しない。走査の開始時に 0 へ戻す（★ CLI の二走査の形に合わせる）。
 // ★ 戻り値は出力多角形の数（= out->poly_count）。
-inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInput& b, BoolOp op,
-                                              BooleanPass pass, const CellLimits& limits,
-                                              const CandidateBudget& budget, PlanePools* pools,
-                                              BooleanWork* work, CellWork* cw, OutputSoup* out,
-                                              BooleanDiagnostics* bdiag, CellDiagnostics* cdiag,
-                                              CellFailure* fail) {
+namespace detail_cells {
+
+inline Fallible<int, CellError> run_cell_tree(
+    const MeshInput& a, const MeshInput& b, BoolOp op, BooleanPass pass, bool collect_only,
+    const CellLimits& limits, const CandidateBudget& budget, PlanePools* pools, BooleanWork* work,
+    CellWork* cw, OutputSoup* out, CellLeafJob* leaves, int leaf_capacity, CellTreePlan* plan_out,
+    BooleanDiagnostics* bdiag, CellDiagnostics* cdiag, CellFailure* fail) {
   using F = Fallible<int, CellError>;
   namespace d = detail_cells;
   cell_diag_reset(cdiag);
   cell_failure_reset(fail);
   boolean_diag_reset(bdiag);
-  if (pools == nullptr || work == nullptr || cw == nullptr || out == nullptr)
+  cell_tree_plan_reset(plan_out);
+  if (pools == nullptr || work == nullptr || cw == nullptr)
     return F::failure(CellError::invalid_input);
-  if (op != BoolOp::unite && op != BoolOp::intersect && op != BoolOp::subtract)
-    return F::failure(CellError::invalid_input);
-  if (pass != BooleanPass::count && pass != BooleanPass::fill)
-    return F::failure(CellError::invalid_input);
+  if (collect_only) {
+    if (leaves == nullptr || plan_out == nullptr || leaf_capacity < 0)
+      return F::failure(CellError::invalid_input);
+  } else {
+    if (out == nullptr) return F::failure(CellError::invalid_input);
+    if (op != BoolOp::unite && op != BoolOp::intersect && op != BoolOp::subtract)
+      return F::failure(CellError::invalid_input);
+    if (pass != BooleanPass::count && pass != BooleanPass::fill)
+      return F::failure(CellError::invalid_input);
+  }
   if (!cell_limits_valid(limits)) return F::failure(CellError::invalid_input);
   if (cw->frag == nullptr || cw->bkind == nullptr || cw->bindex == nullptr ||
-      cw->bref == nullptr || cw->leaf_begin == nullptr || cw->frames == nullptr ||
-      cw->split_vertices == nullptr || cw->split_signs == nullptr ||
+      cw->bref == nullptr || (!collect_only && cw->leaf_begin == nullptr) ||
+      cw->frames == nullptr || cw->split_vertices == nullptr || cw->split_signs == nullptr ||
       cw->sel_vertices == nullptr)
     return F::failure(CellError::invalid_input);
-  out->poly_count = 0;
-  out->bound_count = 0;
+  if (!collect_only) {
+    out->poly_count = 0;
+    out->bound_count = 0;
+  }
   // ★★ 葉を呼ぶとき work の 3 項目を差し替えるので、**入口で退避して必ず戻す**。
   //   ★ 戻さないと、次にこの work で boolean_build を呼んだとき
   //     `face_bound_begin` が葉用の短い配列（max_leaf_fragments + 1）のままになり、F+1 要素を書いて壊す。
@@ -583,7 +641,18 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
     at_cell(0, total);
     return F::failure(CellError::invalid_input);
   }
-  if (total == 0) return F::success(0);   // ★ 空入力は「成功の空出力」
+  if (total == 0) {
+    if (collect_only) {
+      plan_out->total_faces = 0;
+      plan_out->faces_a = a.count;
+      plan_out->support_count = pools->support_count;
+      plan_out->edge_count = pools->edge_count;
+      plan_out->leaf_count = 0;
+      plan_out->reserve_base = 0;
+      plan_out->permanent_base = 0;
+    }
+    return F::success(0);   // ★ 空入力は「成功の空出力」
+  }
 
   // --- 平面プールの配置（§1.4b）---
   const int R0 = pools->support_count;          // ★ 2F + 6
@@ -651,6 +720,7 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
     r.sibling = 0;
   }
   long long cells_made = 1;
+  int leaf_count = 0;
   // ★★ 累積量は【診断とは別に】持つ。★ 診断ポインタの有無で上限が消えてはならない。
   long long frags_total = total;
   long long bounds_total = bound_used;
@@ -761,6 +831,31 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
       if (fcount > limits.max_leaf_fragments) {
         at_cell(frame.depth, fcount);
         return F::failure(CellError::limit_fragments);
+      }
+      if (collect_only) {
+        if (leaf_count >= leaf_capacity) {
+          at_cell(frame.depth, fcount);
+          return F::failure(CellError::insufficient_capacity);
+        }
+        CellLeafJob& job = leaves[leaf_count];
+        job.box = frame.box;
+        job.reference = frame.reference;
+        for (int k = 0; k < 3; ++k) {
+          const int idx = frame.reference.def[k];
+          if (idx < 0 || idx >= pools->support_count) {
+            at_cell(frame.depth, fcount);
+            return F::failure(CellError::invalid_input);
+          }
+          job.ref_defs[k] = pools->supports[idx];
+        }
+        for (int k = 0; k < kBoolDim; ++k) job.w_ref[k] = frame.w_ref[k];
+        job.frag_begin = frame.frag_begin;
+        job.frag_count = fcount;
+        job.depth = frame.depth;
+        job.sibling = frame.sibling;
+        ++leaf_count;
+        if (cdiag != nullptr) cdiag->leaves += 1;
+        continue;
       }
       if (fcount + 1 > cw->leaf_begin_capacity)
         { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
@@ -1021,7 +1116,146 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
     cw->frames[sp++] = child[1];
     cw->frames[sp++] = child[0];
   }
+  if (collect_only) {
+    plan_out->total_faces = total;
+    plan_out->faces_a = a.count;
+    plan_out->support_count = pools->support_count;
+    plan_out->edge_count = pools->edge_count;
+    plan_out->leaf_count = leaf_count;
+    plan_out->reserve_base = cw->reserve_base;
+    plan_out->permanent_base = cw->permanent_base;
+    return F::success(leaf_count);
+  }
   return F::success(out->poly_count);
+}
+
+}  // namespace detail_cells
+
+inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInput& b, BoolOp op,
+                                              BooleanPass pass, const CellLimits& limits,
+                                              const CandidateBudget& budget, PlanePools* pools,
+                                              BooleanWork* work, CellWork* cw, OutputSoup* out,
+                                              BooleanDiagnostics* bdiag, CellDiagnostics* cdiag,
+                                              CellFailure* fail) {
+  return detail_cells::run_cell_tree(a, b, op, pass, /*collect_only=*/false, limits, budget, pools,
+                                     work, cw, out, nullptr, 0, nullptr, bdiag, cdiag, fail);
+}
+
+// ★ セル木分割と葉ジョブ収集のみを 1 回行う入口（無確保・無スレッド）。
+//   戻り値は収集した葉数（= plan_out->leaf_count）。
+inline Fallible<int, CellError> whole_build_leaves(
+    const MeshInput& a, const MeshInput& b, const CellLimits& limits, const CandidateBudget& budget,
+    PlanePools* pools, BooleanWork* work, CellWork* cw, CellLeafJob* leaves, int leaf_capacity,
+    CellTreePlan* plan_out, CellDiagnostics* cdiag, CellFailure* fail) {
+  return detail_cells::run_cell_tree(a, b, BoolOp::unite, BooleanPass::count, /*collect_only=*/true,
+                                     limits, budget, pools, work, cw, nullptr, leaves,
+                                     leaf_capacity, plan_out, nullptr, cdiag, fail);
+}
+
+// ★ 収集済みの 1 葉を実行する入口（無確保・無スレッド）。
+//   shared_cw（frag/bkind/bindex/bref）と local_pools->edges は読取専用。
+//   local_pools->supports・local_work・local_faces・local_leaf_begin・leaf_out は呼出側（ワーカー）専有。
+inline Fallible<int, BooleanError> execute_leaf_job(
+    const CellLeafJob& job, const CellTreePlan& plan, BoolOp op, BooleanPass pass,
+    const CandidateBudget& budget, const CellWork& shared_cw, PlanePools* local_pools,
+    BooleanWork* local_work, SoupFace* local_faces, int local_faces_cap, int* local_leaf_begin,
+    int local_leaf_begin_cap, OutputSoup* leaf_out, BooleanDiagnostics* bdiag,
+    BooleanFailure* bfail) {
+  using F = Fallible<int, BooleanError>;
+  const auto entry_fail = [&](BooleanError e) {
+    if (bfail != nullptr) { bfail->has_stage = true; bfail->stage = BooleanStage::build; }
+    return F::failure(e);
+  };
+  if (local_pools == nullptr || local_work == nullptr || local_faces == nullptr ||
+      local_leaf_begin == nullptr || leaf_out == nullptr)
+    return entry_fail(BooleanError::invalid_input);
+  if (local_pools->supports == nullptr || (plan.edge_count > 0 && local_pools->edges == nullptr))
+    return entry_fail(BooleanError::invalid_input);
+  if (shared_cw.frag == nullptr || shared_cw.bkind == nullptr || shared_cw.bindex == nullptr ||
+      shared_cw.bref == nullptr)
+    return entry_fail(BooleanError::invalid_input);
+  if (shared_cw.frag_capacity < 0 || shared_cw.bound_capacity < 0 ||
+      local_faces_cap < 0 || local_leaf_begin_cap < 1)
+    return entry_fail(BooleanError::invalid_input);
+  if (plan.total_faces < 0 || plan.faces_a < 0 || plan.faces_a > plan.total_faces)
+    return entry_fail(BooleanError::invalid_input);
+  if (plan.support_count < 0 || plan.support_count > local_pools->support_capacity)
+    return entry_fail(BooleanError::invalid_input);
+  if (plan.edge_count < 0 || plan.edge_count > local_pools->edge_capacity)
+    return entry_fail(BooleanError::invalid_input);
+  if (job.frag_count < 0 || job.frag_begin < 0 || job.frag_begin > shared_cw.frag_capacity ||
+      job.frag_count > shared_cw.frag_capacity - job.frag_begin)
+    return entry_fail(BooleanError::invalid_input);
+  if (job.frag_count > local_faces_cap || job.frag_count >= local_leaf_begin_cap ||
+      job.frag_count > local_work->face_capacity)
+    return entry_fail(BooleanError::insufficient_capacity);
+
+  local_pools->support_count = plan.support_count;
+  local_pools->edge_count = plan.edge_count;
+  // ★ 予約域の参照定義 3 平面をワーカー専有サポート配列へ復元する
+  for (int k = 0; k < 3; ++k) {
+    const int idx = job.reference.def[k];
+    if (idx < 0 || idx >= plan.support_count) return entry_fail(BooleanError::invalid_input);
+    if (idx >= plan.reserve_base && idx < plan.permanent_base)
+      local_pools->supports[idx] = job.ref_defs[k];
+  }
+
+  // ★ 面片をワーカーローカルへ写し、supports / edges ポインタを local_pools へ揃える
+  const SoupFace* src_frag =
+      (job.frag_count > 0) ? (shared_cw.frag + job.frag_begin) : nullptr;
+  int at = 0;
+  for (int i = 0; i < job.frag_count; ++i) {
+    if (src_frag[i].bounds.kind == nullptr) return entry_fail(BooleanError::invalid_input);
+    const std::ptrdiff_t diff = src_frag[i].bounds.kind - shared_cw.bkind;
+    if (diff < 0 || diff > shared_cw.bound_capacity || src_frag[i].bounds.count < 0 ||
+        src_frag[i].bounds.count > shared_cw.bound_capacity - static_cast<int>(diff))
+      return entry_fail(BooleanError::invalid_input);
+    const int off = static_cast<int>(diff);
+    local_leaf_begin[i] = off;
+    at = off + src_frag[i].bounds.count;
+    local_faces[i] = src_frag[i];
+    local_faces[i].bounds.supports = local_pools->supports;
+    local_faces[i].bounds.edges = local_pools->edges;
+  }
+  local_leaf_begin[job.frag_count] = at;
+
+  local_work->ws.store.planes = local_pools->supports;
+  local_work->ws.store.prefix_count = plan.support_count;
+  local_work->ws.store.used = plan.support_count;
+  local_work->ws.store.capacity = local_pools->support_capacity;
+
+  int* const saved_fbb = local_work->face_bound_begin;
+  CutPlaneRef* const saved_fer = local_work->face_edge_ref;
+  const int saved_bcap = local_work->bound_capacity;
+  local_work->face_bound_begin = local_leaf_begin;
+  local_work->face_edge_ref = shared_cw.bref;
+  local_work->bound_capacity = shared_cw.bound_capacity;
+
+  PlaneArrays pl;
+  pl.edges = local_pools->edges;
+  pl.supports = local_pools->supports;
+  Soup soup;
+  soup.faces = local_faces;
+  soup.count = job.frag_count;
+  soup.dim = kBoolDim;
+  std::int64_t wref[kBoolDim];
+  for (int i = 0; i < kBoolDim; ++i) wref[i] = job.w_ref[i];
+  LocalContext ctx;
+  ctx.soup = soup;
+  ctx.pl = pl;
+  ctx.box = job.box;
+  ctx.reference = job.reference;
+  ctx.w_ref = wref;
+  ctx.dim = kBoolDim;
+
+  Fallible<int, BooleanError> r =
+      cell_execute(ctx, plan.faces_a, static_cast<long long>(plan.total_faces), op, pass, budget,
+                   local_pools, local_work, leaf_out, bdiag, bfail);
+
+  local_work->face_bound_begin = saved_fbb;
+  local_work->face_edge_ref = saved_fer;
+  local_work->bound_capacity = saved_bcap;
+  return r;
 }
 
 }  // namespace ember

@@ -24,10 +24,11 @@ void usage() {
                "ember-bool --op <unite|intersect|subtract> --a <f> --b <f> --out <f>\n"
                "           [--quantize-scale <int> --quantize-origin <x> <y> <z>]\n"
                "           [--max-faces <int>] [--leaf-threshold <int>] [--max-depth <int>]\n"
-               "           [--budget-preset fixed-v1] [--report <f>] [--export-obj <f>]\n"
-               "           [--dry-run]\n"
-               "  defaults: --max-faces %d --leaf-threshold %d --max-depth %d\n",
-               kDefaultCliMaxFaces, kDefaultCliLeafThreshold, kDefaultCliMaxDepth);
+               "           [--threads <int>] [--budget-preset fixed-v1]\n"
+               "           [--report <f>] [--export-obj <f>] [--dry-run]\n"
+               "  defaults: --max-faces %d --leaf-threshold %d --max-depth %d --threads %d\n",
+               kDefaultCliMaxFaces, kDefaultCliLeafThreshold, kDefaultCliMaxDepth,
+               kDefaultCliThreads);
 }
 
 // 同じ引数が 2 度出たら拒否する。★ 空文字列も「与えられた」として数える（値の有無で見ない）。
@@ -88,10 +89,11 @@ int run_main(int argc, char** argv) {
   }
 
   Options o;
-  std::string op_s, scale_s, max_faces_s, leaf_thresh_s, max_depth_s;
+  std::string op_s, scale_s, max_faces_s, leaf_thresh_s, max_depth_s, threads_s;
   std::string org_s[3];
   bool have_scale = false, have_origin = false, have_preset = false;
   bool have_max_faces = false, have_leaf_thresh = false, have_max_depth = false;
+  bool have_threads = false;
   bool seen_op = false, seen_a = false, seen_b = false, seen_out = false;
   bool seen_report = false, seen_export = false;
   for (int i = 1; i < argc; ++i) {
@@ -109,6 +111,8 @@ int run_main(int argc, char** argv) {
       if (!set_once(&leaf_thresh_s, &have_leaf_thresh, argv[++i], "--leaf-threshold")) return 1;
     } else if (k == "--max-depth" && need(1)) {
       if (!set_once(&max_depth_s, &have_max_depth, argv[++i], "--max-depth")) return 1;
+    } else if (k == "--threads" && need(1)) {
+      if (!set_once(&threads_s, &have_threads, argv[++i], "--threads")) return 1;
     } else if (k == "--budget-preset" && need(1)) {
       if (have_preset) { std::fprintf(stderr, "error: --budget-preset given twice\n"); return 1; }
       have_preset = true;
@@ -193,6 +197,14 @@ int run_main(int argc, char** argv) {
       return 1;
     }
     o.max_depth = static_cast<int>(v);
+  }
+  if (have_threads) {
+    long long v = 0;
+    if (!parse_i64_strict(threads_s.c_str(), &v) || v < 1 || v > kMaxCliThreads) {
+      std::fprintf(stderr, "error: --threads must be an integer in 1..%d\n", kMaxCliThreads);
+      return 1;
+    }
+    o.threads = static_cast<int>(v);
   }
 
   // ---- パスの同一性（★ 書込み先どうしも見る。照会の失敗は「確認不能」として拒否）----
@@ -307,7 +319,7 @@ int run_main(int argc, char** argv) {
   }
   Failure f;
   RunOutput ro;
-  const Exit e = compute(qa, qb, o.op, o.dry_run, tr, &arena, &f, &ro,
+  const Exit e = compute(qa, qb, o.op, o.dry_run, tr, budget_fixed_v1(), o.threads, &arena, &f, &ro,
                          /*want_obj=*/!o.export_obj.empty());
   if (e != Exit::ok) {
     std::fprintf(stderr, "error: boolean failed (exit=%s", name_of(e));

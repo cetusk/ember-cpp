@@ -64,10 +64,12 @@ if(EMBER_BUILD_TOOL)
     message(NOTICE "ember: ツールは Linux 先行（POSIX の rename/fsync/lstat を使う）。"
                    " MSVC では構成しない。未検証を対応済みとしないこと。")
   else()
+    # ★ ツール層のみスレッドを使う（ember_core は無スレッド契約を維持）
+    find_package(Threads REQUIRED)
     # ★ CLI の本体。★ コアと同じ FP のビルド条件を必ず付ける（TOOL_DESIGN_PLAN 版8 §6.1）。
     add_executable(ember_bool tools/ember_bool_main.cpp)
     target_include_directories(ember_bool PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(ember_bool PRIVATE ember_core)
+    target_link_libraries(ember_bool PRIVATE ember_core Threads::Threads)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       target_compile_options(ember_bool PRIVATE -Wall -Wextra -ffp-contract=off)
     endif()
@@ -78,7 +80,7 @@ if(EMBER_BUILD_TOOL)
     add_executable(ember_tool_tests tests/test_tool.cpp)
     target_include_directories(ember_tool_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
                                                         ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    target_link_libraries(ember_tool_tests PRIVATE ember_core ${GMP_LIB})
+    target_link_libraries(ember_tool_tests PRIVATE ember_core Threads::Threads ${GMP_LIB})
     # ★ 故障注入の継ぎ目は【試験だけ】に入れる（製品の CLI には入れない）。
     target_compile_definitions(ember_tool_tests PRIVATE EMBER_TOOL_TEST_FAULTS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

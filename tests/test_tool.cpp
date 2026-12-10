@@ -3189,6 +3189,371 @@ void t_save_failures() {
   if (all) bump("tool_save_failures");
 }
 
+// ---- Track G: セル木 1 パス並列実行・適応作業域・決定的失敗の単体試験 -----------
+void subdiv_box_tris(double x0, double y0, double z0, double x1, double y1, double z1,
+                     std::vector<RawTri>* out) {
+  const double xs[3] = {x0, 0.5 * (x0 + x1), x1};
+  const double ys[3] = {y0, 0.5 * (y0 + y1), y1};
+  const double zs[3] = {z0, 0.5 * (z0 + z1), z1};
+  const auto emit_quad = [&](const double p0[3], const double p1[3], const double p2[3],
+                             const double p3[3]) {
+    const double* q[4] = {p0, p1, p2, p3};
+    const int idx[2][3] = {{0, 1, 2}, {0, 2, 3}};
+    for (int t = 0; t < 2; ++t) {
+      RawTri tri;
+      for (int k = 0; k < 3; ++k)
+        for (int c = 0; c < 3; ++c) tri.v[k][c] = q[idx[t][k]][c];
+      out->push_back(tri);
+    }
+  };
+  for (int iy = 0; iy < 2; ++iy) {
+    for (int iz = 0; iz < 2; ++iz) {
+      const double a0[3] = {xs[0], ys[iy], zs[iz]};
+      const double a1[3] = {xs[0], ys[iy], zs[iz + 1]};
+      const double a2[3] = {xs[0], ys[iy + 1], zs[iz + 1]};
+      const double a3[3] = {xs[0], ys[iy + 1], zs[iz]};
+      emit_quad(a0, a1, a2, a3);
+      const double b0[3] = {xs[2], ys[iy], zs[iz]};
+      const double b1[3] = {xs[2], ys[iy + 1], zs[iz]};
+      const double b2[3] = {xs[2], ys[iy + 1], zs[iz + 1]};
+      const double b3[3] = {xs[2], ys[iy], zs[iz + 1]};
+      emit_quad(b0, b1, b2, b3);
+    }
+  }
+  for (int ix = 0; ix < 2; ++ix) {
+    for (int iz = 0; iz < 2; ++iz) {
+      const double a0[3] = {xs[ix], ys[0], zs[iz]};
+      const double a1[3] = {xs[ix + 1], ys[0], zs[iz]};
+      const double a2[3] = {xs[ix + 1], ys[0], zs[iz + 1]};
+      const double a3[3] = {xs[ix], ys[0], zs[iz + 1]};
+      emit_quad(a0, a1, a2, a3);
+      const double b0[3] = {xs[ix], ys[2], zs[iz]};
+      const double b1[3] = {xs[ix], ys[2], zs[iz + 1]};
+      const double b2[3] = {xs[ix + 1], ys[2], zs[iz + 1]};
+      const double b3[3] = {xs[ix + 1], ys[2], zs[iz]};
+      emit_quad(b0, b1, b2, b3);
+    }
+  }
+  for (int ix = 0; ix < 2; ++ix) {
+    for (int iy = 0; iy < 2; ++iy) {
+      const double a0[3] = {xs[ix], ys[iy], zs[0]};
+      const double a1[3] = {xs[ix], ys[iy + 1], zs[0]};
+      const double a2[3] = {xs[ix + 1], ys[iy + 1], zs[0]};
+      const double a3[3] = {xs[ix + 1], ys[iy], zs[0]};
+      emit_quad(a0, a1, a2, a3);
+      const double b0[3] = {xs[ix], ys[iy], zs[2]};
+      const double b1[3] = {xs[ix + 1], ys[iy], zs[2]};
+      const double b2[3] = {xs[ix + 1], ys[iy + 1], zs[2]};
+      const double b3[3] = {xs[ix], ys[iy + 1], zs[2]};
+      emit_quad(b0, b1, b2, b3);
+    }
+  }
+}
+
+void t_cells_parallel_one_pass() {
+  bool all = true;
+
+  // (1) ArenaLimits 既定値と make_cli_arena_limits の defer_leaf_bsp 設定
+  {
+    ArenaLimits def_lim;
+    all = CHECK(!def_lim.defer_leaf_bsp) && all;
+    Options opts;
+    ArenaLimits cli_lim;
+    all = CHECK(make_cli_arena_limits(60, opts, &cli_lim)) && all;
+    all = CHECK(cli_lim.defer_leaf_bsp) && all;
+    BooleanArena cli_arena;
+    ArenaError ae = ArenaError::bad_limits;
+    all = CHECK(BooleanArena::create(cli_lim, &cli_arena, &ae)) && all;
+    all = CHECK(cli_arena.cells() && cli_arena.defer_leaf_bsp()) && all;
+
+    // 範囲外 num_threads の拒否
+    std::vector<ember::TriangleInput> empty_a, empty_b;
+    const Transform tr = reg::identity();
+    Failure f;
+    RunOutput ro;
+    all = CHECK(compute(empty_a, empty_b, ember::BoolOp::unite, false, tr, budget_fixed_v1(), 0,
+                        &cli_arena, &f, &ro, false) == Exit::internal_contract) && all;
+    all = CHECK(f.code == Exit::internal_contract) && all;
+    all = CHECK(compute(empty_a, empty_b, ember::BoolOp::unite, false, tr, budget_fixed_v1(),
+                        kMaxCliThreads + 1, &cli_arena, &f, &ro, false) ==
+                Exit::internal_contract) && all;
+    all = CHECK(f.code == Exit::internal_contract) && all;
+  }
+
+  // 60 面（48 面細分箱 [0,8]^3 ＋ 12 面箱 [4,12]^3）
+  std::vector<RawTri> ra, rb;
+  subdiv_box_tris(0, 0, 0, 8, 8, 8, &ra);
+  box_tris(4, 4, 4, 12, 12, 12, &rb);
+  all = CHECK(ra.size() == 48 && rb.size() == 12) && all;
+
+  const Transform tr = reg::identity();
+  std::vector<ember::TriangleInput> qa, qb;
+  int bad = -1;
+  all = CHECK(quantize_mesh(tr, ra, &qa, &bad) == QuantizeError::ok) && all;
+  all = CHECK(quantize_mesh(tr, rb, &qb, &bad) == QuantizeError::ok) && all;
+
+  ArenaLimits lim_ref;
+  lim_ref.max_faces = 64;
+  lim_ref.max_depth = 8;
+  lim_ref.max_cells = 256;
+  lim_ref.leaf_threshold = 12;
+  lim_ref.max_leaf_fragments = 24;
+  lim_ref.max_fragments_total = 4096;
+  lim_ref.max_bounds_total = 32768;
+  lim_ref.defer_leaf_bsp = false;
+
+  ArenaLimits lim_def = lim_ref;
+  lim_def.defer_leaf_bsp = true;
+
+  BooleanArena arena_ref, arena_def;
+  ArenaError ae = ArenaError::bad_limits;
+  all = CHECK(BooleanArena::create(lim_ref, &arena_ref, &ae)) && all;
+  all = CHECK(BooleanArena::create(lim_def, &arena_def, &ae)) && all;
+  all = CHECK(arena_ref.cells() && !arena_ref.defer_leaf_bsp()) && all;
+  all = CHECK(arena_def.cells() && arena_def.defer_leaf_bsp()) && all;
+  // defer_leaf_bsp=true がメイン側 BspArena を実際に省略していることを bind() で直接確認
+  {
+    ember::PlanePools pr, pd;
+    ember::BooleanWork wr, wd;
+    ember::OutputSoup or_, od;
+    arena_ref.bind(&pr, &wr, &or_);
+    arena_def.bind(&pd, &wd, &od);
+    all = CHECK(wr.arena.nodes != nullptr && wr.arena.node_capacity > 0) && all;
+    all = CHECK(wr.arena.bound_kind != nullptr && wr.arena.bound_index != nullptr &&
+                wr.arena.bound_capacity > 0) && all;
+    all = CHECK(wd.arena.nodes == nullptr && wd.arena.node_capacity == 0) && all;
+    all = CHECK(wd.arena.bound_kind == nullptr && wd.arena.bound_index == nullptr &&
+                wd.arena.bound_capacity == 0) && all;
+  }
+
+  // (2) 空入力での不正 BoolOp 拒否と正当 op の成功
+  {
+    std::vector<ember::TriangleInput> empty_a, empty_b;
+    Failure f;
+    RunOutput ro;
+    const ember::BoolOp bad_op = static_cast<ember::BoolOp>(99);
+    const Exit e_bad = compute(empty_a, empty_b, bad_op, false, tr, budget_fixed_v1(), 2,
+                               &arena_def, &f, &ro, false);
+    all = CHECK(e_bad == Exit::internal_contract) && all;
+    all = CHECK(f.has_cell && f.cell == ember::CellError::invalid_input) && all;
+    all = CHECK(!ro.used_cells && ro.exact_text.empty()) && all;
+
+    const Exit e_ok = compute(empty_a, empty_b, ember::BoolOp::unite, false, tr, budget_fixed_v1(),
+                              4, &arena_def, &f, &ro, false);
+    all = CHECK(e_ok == Exit::ok) && all;
+    all = CHECK(ro.used_cells) && all;
+    all = CHECK(ro.counts.poly_count == 0 && ro.counts.bound_count == 0) && all;
+    all = CHECK(!ro.exact_text.empty()) && all;
+  }
+
+  // (3) 2 パス直列 whole_execute と 1 パス compute(1/2/4 スレッド) の 3 演算バイト完全一致
+  ember::MeshInput MA, MB;
+  MA.tris = qa.data(); MA.count = static_cast<int>(qa.size());
+  MB.tris = qb.data(); MB.count = static_cast<int>(qb.size());
+  const ember::BoolOp ops[3] = {ember::BoolOp::unite, ember::BoolOp::intersect,
+                                ember::BoolOp::subtract};
+  std::string ref_unite_text;
+  ember::BooleanCounts ref_unite_counts = {0, 0};
+  for (int oi = 0; oi < 3; ++oi) {
+    const ember::BoolOp op = ops[oi];
+    ember::PlanePools pools;
+    ember::BooleanWork work;
+    ember::OutputSoup out;
+    ember::CellWork cw;
+    ember::CellDiagnostics cd_ref;
+    ember::CellFailure cf_ref;
+    arena_ref.bind(&pools, &work, &out);
+    arena_ref.bind_cells(&cw);
+    const Fallible<int, ember::CellError> c_ref =
+        ember::whole_execute(MA, MB, op, ember::BooleanPass::count, arena_ref.cell_limits(),
+                             budget_fixed_v1(), &pools, &work, &cw, &out, nullptr, &cd_ref,
+                             &cf_ref);
+    all = CHECK(c_ref.ok()) && all;
+    if (!c_ref.ok()) continue;
+    const ember::BooleanCounts c_counts = {out.poly_count, out.bound_count};
+    all = CHECK(c_ref.value() == c_counts.poly_count) && all;
+    all = CHECK(cd_ref.splits >= 1 && cd_ref.leaves >= 2) && all;
+
+    all = CHECK(arena_ref.reserve_output(c_counts, &ae)) && all;
+    arena_ref.bind(&pools, &work, &out);
+    arena_ref.bind_cells(&cw);
+    out.poly_capacity = c_counts.poly_count;
+    out.bound_capacity = c_counts.bound_count;
+    const Fallible<int, ember::CellError> r_ref =
+        ember::whole_execute(MA, MB, op, ember::BooleanPass::fill, arena_ref.cell_limits(),
+                             budget_fixed_v1(), &pools, &work, &cw, &out, nullptr, &cd_ref,
+                             &cf_ref);
+    all = CHECK(r_ref.ok()) && all;
+    if (!r_ref.ok()) continue;
+    const ember::BooleanCounts r_counts = {out.poly_count, out.bound_count};
+    all = CHECK(r_ref.value() == r_counts.poly_count) && all;
+    all = CHECK(r_counts.poly_count == c_counts.poly_count &&
+                r_counts.bound_count == c_counts.bound_count) && all;
+
+    std::string ref_text;
+    all = CHECK(build_exact_text(out, pools, tr, MA.count, MB.count, &ref_text)) && all;
+    all = CHECK(r_counts.poly_count > 0 && r_counts.bound_count > 0) && all;
+    if (op == ember::BoolOp::unite) {
+      ref_unite_text = ref_text;
+      ref_unite_counts = r_counts;
+    }
+
+    const int thread_counts[3] = {1, 2, 4};
+    for (int ti = 0; ti < 3; ++ti) {
+      Failure f;
+      RunOutput ro;
+      const Exit e = compute(qa, qb, op, false, tr, budget_fixed_v1(), thread_counts[ti],
+                             &arena_def, &f, &ro, false);
+      all = CHECK(e == Exit::ok) && all;
+      all = CHECK(ro.used_cells) && all;
+      all = CHECK(ro.counts.poly_count == r_counts.poly_count) && all;
+      all = CHECK(ro.counts.bound_count == r_counts.bound_count) && all;
+      all = CHECK(ro.cells.splits == cd_ref.splits && ro.cells.leaves == cd_ref.leaves) && all;
+      all = CHECK(ro.exact_text == ref_text) && all;
+    }
+  }
+  all = CHECK(!ref_unite_text.empty() && ref_unite_counts.poly_count > 0) && all;
+
+  // (4) ワーカー作業域の 4 バッファすべてに初期値 1 を強制し、4 経路すべての適応リトライを直接観測
+  if (!ref_unite_text.empty()) {
+    struct InitGuard {
+      ~InitGuard() {
+        test_worker_init_bsp_nodes() = 0;
+        test_worker_init_bsp_bounds() = 0;
+        test_worker_init_out_polys() = 0;
+        test_worker_init_out_bounds() = 0;
+        test_worker_retry_counters().reset();
+      }
+    } guard;
+    test_worker_retry_counters().reset();
+    test_worker_init_bsp_nodes() = 1;
+    test_worker_init_bsp_bounds() = 1;
+    test_worker_init_out_polys() = 1;
+    test_worker_init_out_bounds() = 1;
+    Failure f;
+    RunOutput ro;
+    const Exit e = compute(qa, qb, ember::BoolOp::unite, false, tr, budget_fixed_v1(), 4,
+                           &arena_def, &f, &ro, false);
+    all = CHECK(e == Exit::ok) && all;
+    all = CHECK(ro.counts.poly_count == ref_unite_counts.poly_count) && all;
+    all = CHECK(ro.counts.bound_count == ref_unite_counts.bound_count) && all;
+    all = CHECK(ro.exact_text == ref_unite_text) && all;
+    all = CHECK(test_worker_retry_counters().bsp_nodes.load(std::memory_order_relaxed) > 0) && all;
+    all = CHECK(test_worker_retry_counters().bsp_bounds.load(std::memory_order_relaxed) > 0) && all;
+    all = CHECK(test_worker_retry_counters().out_polys.load(std::memory_order_relaxed) > 0) && all;
+    all = CHECK(test_worker_retry_counters().out_bounds.load(std::memory_order_relaxed) > 0) && all;
+  }
+
+  // (5) 並列 --dry-run（threads=1 と 4 で件数一致・本文空）
+  if (!ref_unite_text.empty()) {
+    Failure f1, f4;
+    RunOutput r1, r4;
+    const Exit e1 = compute(qa, qb, ember::BoolOp::unite, true, tr, budget_fixed_v1(), 1,
+                            &arena_def, &f1, &r1, false);
+    const Exit e4 = compute(qa, qb, ember::BoolOp::unite, true, tr, budget_fixed_v1(), 4,
+                            &arena_def, &f4, &r4, false);
+    all = CHECK(e1 == Exit::ok && e4 == Exit::ok) && all;
+    all = CHECK(r1.used_cells && r4.used_cells) && all;
+    all = CHECK(r1.exact_text.empty() && r4.exact_text.empty()) && all;
+    all = CHECK(r1.obj_text.empty() && r4.obj_text.empty()) && all;
+    all = CHECK(r1.counts.poly_count == ref_unite_counts.poly_count) && all;
+    all = CHECK(r1.counts.bound_count == ref_unite_counts.bound_count) && all;
+    all = CHECK(r4.counts.poly_count == r1.counts.poly_count) && all;
+    all = CHECK(r4.counts.bound_count == r1.counts.bound_count) && all;
+  }
+
+  // (6) 最小葉番号の決定的失敗（threads=1/2/4 で同一の Exit・失敗葉診断・used_cells=false）
+  //   ★ 参照更新（path_candidates / basis_path_candidates）は既定のまま保ち、
+  //     葉の分類（interior_candidates / attempts_per_vertex / basis_interior_candidates）だけを絞って
+  //     確実に leaf_failed（BooleanStage::classification）を並列ワーカー内で発火させる。
+  {
+    CandidateBudget tight = budget_fixed_v1();
+    tight.interior_candidates = 1;
+    tight.attempts_per_vertex = 1;
+    tight.use_fp_heuristic = false;
+    tight.trap_assurance = FpTrapAssurance::not_assured;
+    tight.basis_interior_candidates = 0;
+
+    Failure f_ref;
+    RunOutput ro_ref;
+    const Exit e_ref = compute(qa, qb, ember::BoolOp::unite, false, tr, tight, 1, &arena_def,
+                               &f_ref, &ro_ref, false);
+    all = CHECK(e_ref == Exit::budget && f_ref.code == Exit::budget) && all;
+    all = CHECK(f_ref.has_cell && f_ref.cell == ember::CellError::leaf_failed) && all;
+    all = CHECK(f_ref.cell_depth >= 0 && f_ref.cell_fragments > 0) && all;
+    all = CHECK(f_ref.has_stage && f_ref.stage == ember::BooleanStage::classification) && all;
+    all = CHECK(!ro_ref.used_cells && ro_ref.exact_text.empty()) && all;
+    all = CHECK(ro_ref.counts.poly_count == 0 && ro_ref.counts.bound_count == 0) && all;
+
+    const int par_threads[2] = {2, 4};
+    for (int ti = 0; ti < 2; ++ti) {
+      Failure fp;
+      RunOutput rop;
+      const Exit ep = compute(qa, qb, ember::BoolOp::unite, false, tr, tight, par_threads[ti],
+                              &arena_def, &fp, &rop, false);
+      all = CHECK(ep == e_ref && fp.code == f_ref.code && fp.diag == f_ref.diag) && all;
+      all = CHECK(fp.has_cell == f_ref.has_cell && fp.cell == f_ref.cell) && all;
+      all = CHECK(fp.cell_depth == f_ref.cell_depth && fp.cell_fragments == f_ref.cell_fragments) &&
+            all;
+      all = CHECK(fp.has_stage == f_ref.has_stage && fp.stage == f_ref.stage) && all;
+      all = CHECK(fp.has_bsp == f_ref.has_bsp && (!fp.has_bsp || fp.bsp == f_ref.bsp)) && all;
+      all = CHECK(fp.has_gen == f_ref.has_gen && (!fp.has_gen || fp.gen == f_ref.gen)) && all;
+      all = CHECK(fp.has_vertex == f_ref.has_vertex &&
+                  (!fp.has_vertex || fp.vertex == f_ref.vertex)) && all;
+      all = CHECK(!rop.used_cells && rop.exact_text.empty()) && all;
+      all = CHECK(rop.counts.poly_count == 0 && rop.counts.bound_count == 0) && all;
+    }
+  }
+
+  // (7) 1 パスセル木経路での force_reserve_failure と observed_output 無効化（無故障較正つき）
+  {
+    ember::OutputSoup poison;
+    poison.polys = reinterpret_cast<ember::OutputPolygon*>(static_cast<std::uintptr_t>(1));
+    poison.poly_capacity = -1;
+    poison.poly_count = -1;
+    poison.bound_kind = reinterpret_cast<BoundKind*>(static_cast<std::uintptr_t>(1));
+    poison.bound_index = reinterpret_cast<int*>(static_cast<std::uintptr_t>(1));
+    poison.bound_capacity = -1;
+    poison.bound_count = -1;
+
+    // (i) 較正: 故障なしでは observed_output() が書き換えられない
+    observed_output() = poison;
+    Failure fok;
+    RunOutput rok;
+    const Exit eok = compute(qa, qb, ember::BoolOp::unite, false, tr, budget_fixed_v1(), 2,
+                             &arena_def, &fok, &rok, false);
+    all = CHECK(eok == Exit::ok && !rok.exact_text.empty()) && all;
+    {
+      const ember::OutputSoup& oc = observed_output();
+      all = CHECK(oc.polys == poison.polys && oc.bound_kind == poison.bound_kind &&
+                  oc.bound_index == poison.bound_index) && all;
+      all = CHECK(oc.poly_capacity == -1 && oc.bound_capacity == -1 &&
+                  oc.poly_count == -1 && oc.bound_count == -1) && all;
+    }
+
+    // (ii) 故障あり: reserve_output 失敗で Exit::alloc となり 7 欄がすべて無効化される
+    observed_output() = poison;
+    Failure f;
+    RunOutput ro;
+    struct ReserveGuard {
+      ~ReserveGuard() { force_reserve_failure() = false; }
+    } rguard;
+    force_reserve_failure() = true;
+    const Exit e = compute(qa, qb, ember::BoolOp::unite, false, tr, budget_fixed_v1(), 2,
+                           &arena_def, &f, &ro, false);
+    force_reserve_failure() = false;
+    all = CHECK(e == Exit::alloc && f.code == Exit::alloc) && all;
+    all = CHECK(ro.exact_text.empty() && ro.obj_text.empty()) && all;
+    const ember::OutputSoup& ov = observed_output();
+    all = CHECK(ov.polys == nullptr) && all;
+    all = CHECK(ov.bound_kind == nullptr && ov.bound_index == nullptr) && all;
+    all = CHECK(ov.poly_capacity == 0 && ov.bound_capacity == 0) && all;
+    all = CHECK(ov.poly_count == 0 && ov.bound_count == 0) && all;
+  }
+
+  if (all) bump("tool_cells_parallel_one_pass");
+}
+
 // ---- 名簿（★ この実行主体が自分で照合する）-------------------------------------
 const char* const required[] = {
     "tool_parse_numbers",         "tool_quantize_empty",
@@ -3213,6 +3578,7 @@ const char* const required[] = {
     "tool_reader_rejects",        "tool_regions_three_ops",
     "tool_empty_both_inputs",
     "tool_regions_slanted",       "tool_regions_negative",
+    "tool_cells_parallel_one_pass",
 };
 
 }  // namespace
@@ -3248,14 +3614,15 @@ int main() {
   t_rebind_required();
   t_failure_paths();
   t_save_failures();
+  t_cells_parallel_one_pass();
 
   for (const auto& kv : g_count) std::printf("%-32s %ld\n", kv.first.c_str(), kv.second);
   // ★ 名簿そのものが縮んでいないこと（名簿を空にすれば無検査で緑になる）
   {
     const std::size_t required_n = sizeof(required) / sizeof(required[0]);
-    if (required_n < 41) {
+    if (required_n < 42) {
       ++g_failures;
-      std::printf("ROSTER FAIL: required の件数 %zu < 41\n", required_n);
+      std::printf("ROSTER FAIL: required の件数 %zu < 42\n", required_n);
     }
   }
   for (const char* name : required)
