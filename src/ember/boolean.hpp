@@ -186,8 +186,10 @@ struct BooleanWork {
   int leaf_capacity;
 };
 
-// 採用値（V5-C）
+// 採用値（V5-C: 旧第 1 段・CLI 限定版の上限定数。コアの算術上限は下の kBoolArithMaxFaces）
 constexpr int kBoolMaxFaces = 32;
+// ★ コアの算術上限: 6 * total + 6 が int に収まる最大面数（supports=2F+6, bounds=3F, edges=6F の溢れ防止）
+constexpr int kBoolArithMaxFaces = (std::numeric_limits<int>::max() - 6) / 6;
 constexpr int kBoolDim = 2;
 
 namespace detail_a6 {
@@ -277,15 +279,11 @@ inline Fallible<int, BooleanError> boolean_build(const MeshInput& a, const MeshI
   if (b.count > 0 && b.tris == nullptr) return F::failure(BooleanError::invalid_input);
   const int fa = a.count;
   const int fb = b.count;
-  if (fa > kBoolMaxFaces - fb) return F::failure(BooleanError::invalid_input);  // ★ 加算を検査
+  if (fa > kBoolArithMaxFaces - fb) return F::failure(BooleanError::invalid_input);  // ★ 加算・6F 溢れを検査
   const int total = fa + fb;
-  if (total > kBoolMaxFaces) return F::failure(BooleanError::invalid_input);
+  if (total > kBoolArithMaxFaces) return F::failure(BooleanError::invalid_input);
   if (total > work->face_capacity) return F::failure(BooleanError::insufficient_capacity);
-  // ★ U2: 面あたり 3 本ぶんの境界と、前置和の番兵 1 つが要る（演算の前に検査する）
-  //   ★ いまは直前の kBoolMaxFaces（32）の門で先に落ちるので【到達しない】。
-  //     一般化（面数上限を外す段）で効くように、先に置いておく。
-  if (total > (std::numeric_limits<int>::max() - 1) / 3)
-    return F::failure(BooleanError::invalid_input);
+  // ★ U2: 面あたり 3 本ぶんの境界と、前置和の番兵 1 つが要る（6F <= INT_MAX-6 より 3*total も溢れない）
   if (3 * total > work->bound_capacity) return F::failure(BooleanError::insufficient_capacity);
 
   pools->support_count = 0;

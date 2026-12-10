@@ -547,8 +547,8 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
   // ★★ F1（SPEC 版 0.17）: 基本入口契約を満たすときだけ、根の累積上限を boolean_build より前に照合する。
   const bool entry_ok = a.count >= 0 && b.count >= 0 &&
                         (a.count == 0 || a.tris != nullptr) && (b.count == 0 || b.tris != nullptr) &&
-                        a.count <= kBoolMaxFaces - b.count;
-  const int root_frags = entry_ok ? a.count + b.count : -1;   // ★ entry_ok なら 0..32。後の整合検査でも使う
+                        a.count <= kBoolArithMaxFaces - b.count;
+  const int root_frags = entry_ok ? a.count + b.count : -1;   // ★ entry_ok なら 0..kBoolArithMaxFaces。後の整合検査でも使う
   if (entry_ok) {
     if (static_cast<long long>(root_frags) > limits.max_fragments_total) {
       at_cell(0, root_frags);
@@ -837,10 +837,11 @@ inline Fallible<int, CellError> whole_execute(const MeshInput& a, const MeshInpu
       { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
     if (bound_used + new_bounds > cw->bound_capacity)
       { at_cell(frame.depth, fcount); return F::failure(CellError::insufficient_capacity); }
-    if (pools->support_count + 2 > pools->support_capacity)
+    if (pools->support_capacity - pools->support_count < 2)
       { at_cell(frame.depth, fcount); return F::failure(CellError::limit_planes); }
     if (cw->permanent_base >= 0 && cw->permanent_slots > 0 &&
-        pools->support_count + 2 > cw->permanent_base + cw->permanent_slots)
+        (pools->support_count < cw->permanent_base ||
+         cw->permanent_slots - (pools->support_count - cw->permanent_base) < 2))
       { at_cell(frame.depth, fcount); return F::failure(CellError::limit_planes); }
 
     // --- 手順 5: 永久域へ Q / −Q を追記し、確定した索引で本生成する ---

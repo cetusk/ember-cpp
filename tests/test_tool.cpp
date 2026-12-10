@@ -297,7 +297,10 @@ void t_arena() {
   all = CHECK(sz.arena_bounds == 437103 && sz.leaf_bounds == 96) && all;
   all = CHECK(sz.poly_ub == 139904 && sz.bound_ub == 13430784) && all;
   all = CHECK(!derive_sizes(0, &sz)) && all;
-  all = CHECK(!derive_sizes(33, &sz)) && all;
+  // ★ 統一案: 32 面固定の門は撤去済み。33 面は通り、arena_bounds の int 溢れ（f=600 等）で落ちる
+  DerivedSizes sz33;
+  all = CHECK(derive_sizes(33, &sz33)) && all;
+  all = CHECK(!derive_sizes(600, &sz)) && all;
   if (all) bump("tool_arena_sizes");
 
   ArenaLimits lim;
@@ -361,11 +364,12 @@ void t_arena_general() {
   all = CHECK(g4.leaf_bounds == 32 && g4.arena_bounds == 14620) && all;
   all = CHECK(g4.poly_ub == 3256 && g4.bound_ub == 104192 && g4.face_bounds == 32) && all;
 
-  // (3) 入口の拒否（★ b < 3 は多角形にならない。f の範囲は従来どおり）
+  // (3) 入口の拒否（★ b < 3 は多角形にならない。f の上限は int 溢れ検査で統一）
   DerivedSizes bad;
   all = CHECK(!derive_sizes_general(8, 2, &bad)) && all;
   all = CHECK(!derive_sizes_general(0, 4, &bad)) && all;
-  all = CHECK(!derive_sizes_general(33, 4, &bad)) && all;
+  all = CHECK(derive_sizes_general(33, 4, &bad)) && all;
+  all = CHECK(!derive_sizes_general(500, 4, &bad)) && all;
   if (all) bump("tool_arena_general_sizes");
 
   // (4) 所有・bind への接続: b = 4 の器が、面ごとの境界配列と前置和に届いていること
@@ -405,6 +409,31 @@ void t_arena_general() {
   lim2.max_bounds_per_face = 2;
   BooleanArena a2;
   all2 = CHECK(!BooleanArena::create(lim2, &a2, &e) && e == ArenaError::bad_limits) && all2;
+  // ★ セル木モードで 32 面超（max_faces = 256）の器生成・fbb_ 3 刻み・全葉出力上界を確認
+  {
+    ArenaLimits lc;
+    lc.max_faces = 256;
+    lc.max_depth = 8;
+    lc.max_cells = 127;          // max_leaves = 64
+    lc.leaf_threshold = 4;
+    lc.max_leaf_fragments = 4;   // 1 葉の上界: f=4, b=11 -> m=33, leaves=562, poly_ub=2248
+    lc.max_fragments_total = 4096;
+    lc.max_bounds_total = 32768;
+    BooleanArena ac;
+    ArenaError ec = ArenaError::bad_limits;
+    all2 = CHECK(BooleanArena::create(lc, &ac, &ec)) && all2;
+    ember::PlanePools cp; ember::BooleanWork cw2; ember::OutputSoup co;
+    ac.bind(&cp, &cw2, &co);
+    all2 = CHECK(cw2.face_capacity == 256 && cw2.bound_capacity == 768) && all2;
+    bool cspaced = cw2.face_bound_begin != nullptr;
+    for (int i = 0; cspaced && i <= 256; ++i) cspaced = (cw2.face_bound_begin[i] == 3 * i);
+    all2 = CHECK(cspaced) && all2;
+    // 1 葉分の上界（2248）を超える全葉合計（3000）がセル木モードでは受理されること
+    ember::BooleanCounts multi;
+    multi.poly_count = 3000;
+    multi.bound_count = 12000;
+    all2 = CHECK(ac.reserve_output(multi, &ec)) && all2;
+  }
   if (all2) bump("tool_arena_general_bind");
 
   // (5) ★ B1: 出力の器は「件数 + 1」を確保して、その大きさを int の容量として公開する。
@@ -1437,14 +1466,12 @@ void t_cells_limits() {
       }
       // ★ F1 新規対照 O1〜O3（TriangleInput を直接組んで whole_execute を呼ぶ）
       {
-        // O1: 基本入口違反（36 面 > 32）＋ 低上限 23 → build_failed(invalid_input), !has_cell, exit 10
-        std::vector<ember::TriangleInput> qa36 = qa;
-        qa36.insert(qa36.end(), qa.begin(), qa.end());
-        ember::MeshInput A36;
-        A36.tris = qa36.data();
-        A36.count = static_cast<int>(qa36.size());  // 24 + 12 = 36
+        // O1: 基本入口違反（算術上限超過 > kBoolArithMaxFaces）＋ 低上限 23 → build_failed(invalid_input), !has_cell, exit 10
+        ember::MeshInput Aover;
+        Aover.tris = qa.data();
+        Aover.count = ember::kBoolArithMaxFaces;  // + 12 > kBoolArithMaxFaces（読取り前に弾く）
         ember::CellFailure o1f;
-        const auto ro1 = call(big, c23, true, &o1f, nullptr, -1, -1, -1, -1, -1, -1, &A36, &B);
+        const auto ro1 = call(big, c23, true, &o1f, nullptr, -1, -1, -1, -1, -1, -1, &Aover, &B);
         const Exit eo1 = exit_of_cell(ro1, o1f);
         const bool l1 = CHECK_L("L_h_O1_err", ro1.has_error(ember::CellError::build_failed));
         const bool l2 = CHECK_L("L_h_O1_bool",
@@ -1821,8 +1848,12 @@ void t_cells_exit_map() {
       box_tris(10, 10, 10, 12, 12, 12, &rc);
       std::vector<ember::TriangleInput> qc;
       all = CHECK_L("X_bld_q", quantize_mesh(tr, rc, &qc, &bad) == QuantizeError::ok) && all;
+      // ★ 32 面制限解除後、boolean_build の invalid_input（build_failed → Exit::internal_contract）を
+      //   compute 経由で踏むため、退化三角形（3 点一直線）を 1 枚入れて呼ぶ。
       std::vector<ember::TriangleInput> qa2 = qa;
-      qa2.insert(qa2.end(), qc.begin(), qc.end());
+      qa2[0].v[0][0] = 0; qa2[0].v[0][1] = 0; qa2[0].v[0][2] = 0;
+      qa2[0].v[1][0] = 1; qa2[0].v[1][1] = 0; qa2[0].v[1][2] = 0;
+      qa2[0].v[2][0] = 2; qa2[0].v[2][1] = 0; qa2[0].v[2][2] = 0;
       ArenaLimits lim2 = lim;
       lim2.max_depth = 4;
       BooleanArena arena2;

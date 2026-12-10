@@ -63,12 +63,12 @@ struct RunOutput {
   bool used_cells = false;
 };
 
-// 量子化済みの 2 メッシュを回して、厳密表現の文字列まで作る。
+// 量子化済みの 2 メッシュを回して、厳密表現の文字列まで作る（明示予算版）。
 // ★ 保存はしない（呼出側が §5.3 の順序で行う）。
 inline Exit compute(const std::vector<ember::TriangleInput>& qa,
                     const std::vector<ember::TriangleInput>& qb, ember::BoolOp op, bool dry_run,
-                    const Transform& tr, BooleanArena* arena, Failure* fail, RunOutput* ro,
-                    bool want_obj) {
+                    const Transform& tr, const CandidateBudget& budget, BooleanArena* arena,
+                    Failure* fail, RunOutput* ro, bool want_obj) {
   failure_reset(fail);
   if (arena == nullptr || ro == nullptr) {
     if (fail != nullptr) fail->code = Exit::internal_contract;
@@ -92,7 +92,6 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
   ember::OutputSoup out;
   ember::BooleanDiagnostics diag;
   ember::BooleanFailure bf;
-  const CandidateBudget budget = budget_fixed_v1();
 
   // ★★ セル木を持つ器なら【全体演算】へ回す（⑥）。持たない器は第 1 段のままである。
   ember::CellWork cw;
@@ -202,6 +201,14 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
     }
   }
   return Exit::ok;
+}
+
+// 既定予算（fixed-v1）で実行する互換入口。
+inline Exit compute(const std::vector<ember::TriangleInput>& qa,
+                    const std::vector<ember::TriangleInput>& qb, ember::BoolOp op, bool dry_run,
+                    const Transform& tr, BooleanArena* arena, Failure* fail, RunOutput* ro,
+                    bool want_obj) {
+  return compute(qa, qb, op, dry_run, tr, budget_fixed_v1(), arena, fail, ro, want_obj);
 }
 
 }  // namespace ember_tool
