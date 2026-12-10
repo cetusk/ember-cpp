@@ -54,7 +54,7 @@ C++ の名前空間は `ember` です。入力の構築は失敗することが�
 ember_bool --op <unite|intersect|subtract> --a <a.obj> --b <b.obj> --out <result>
            [--quantize-scale <int> --quantize-origin <x> <y> <z>]
            [--budget-preset fixed-v1] [--max-faces <int>] [--leaf-threshold <int>]
-           [--max-depth <int>] [--threads <int>]
+           [--max-depth <int>] [--threads <int>] [--assume-nsi] [--assume-nnc]
            [--report <file>] [--export-obj <file>] [--dry-run]
 ```
 
@@ -100,3 +100,14 @@ MSVC ジェネレーターでは、GMP に依存しないスモーク試験だ�
 ## ライセンス
 
 本ソフトウェアは MIT ライセンスの下で公開されます。詳細は [LICENSE](LICENSE) を参照してください。参考論文および第三者の依存物（試験のみで使用する GMP 等）には、それぞれのライセンスが適用されます。
+
+### 性能最適化（Track H — EMBER §4.5）
+
+- **常に厳密（既定有効・一般 PWN 契約を維持）**:
+  - `BoundedInt::mul` の零短絡・単一走査 schoolbook 化。
+  - 浮動小数点不使用の純整数保守的 `FaceAabb` による対 BSP・経路トレース枝刈り（偽離隔ゼロ）。
+  - `trace_path` の厳密同側枝刈りおよび `classify_leaf` の多軸順列探索。
+  - Subdivision Early-Out（`cells.hpp`、EMBER §4.5.2）による出力寄与ゼロの単一メッシュセル早期棄却。
+- **オプトイン入力仮定（EMBER §4.5.1・既定無効）**:
+  - `--assume-nsi`: 自己交差・共面重複のない入力で単一メッシュ葉の対 BSP を省略。
+  - `--assume-nnc`（`--assume-nsi` 必須）: 入れ子成分のない一貫した向きの閉多様体入力で単一メッシュ葉の分類を 1 面片へ集約。

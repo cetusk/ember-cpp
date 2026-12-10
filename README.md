@@ -54,7 +54,7 @@ Build it with `-DEMBER_BUILD_TOOL=ON` (off by default). The tool uses POSIX file
 ember_bool --op <unite|intersect|subtract> --a <a.obj> --b <b.obj> --out <result>
            [--quantize-scale <int> --quantize-origin <x> <y> <z>]
            [--budget-preset fixed-v1] [--max-faces <int>] [--leaf-threshold <int>]
-           [--max-depth <int>] [--threads <int>]
+           [--max-depth <int>] [--threads <int>] [--assume-nsi] [--assume-nnc]
            [--report <file>] [--export-obj <file>] [--dry-run]
 ```
 
@@ -100,3 +100,14 @@ Benchmark validation remains incomplete. Development of the experimental process
 ## License
 
 This software is licensed under the MIT License; see [LICENSE](LICENSE). The referenced papers and third-party dependencies (such as GMP, used only for tests) retain their respective licenses.
+
+### Performance Optimizations (Track H — EMBER §4.5)
+
+- **Always-exact (enabled by default, general PWN contract preserved)**:
+  - Single-pass `BoundedInt::mul` with zero short-circuit.
+  - Pure-integer conservative `FaceAabb` culling (no floating-point, zero false-disjoints) for pairwise BSP insertion and ray-segment tracing.
+  - Exact same-side segment-plane pruning in `trace_path` and multi-order axis-path search in `classify_leaf`.
+  - Subdivision early-out (`cells.hpp`, EMBER §4.5.2) discarding single-mesh cells whose Boolean indicator is constant.
+- **Opt-in input assumptions (EMBER §4.5.1, disabled by default)**:
+  - `--assume-nsi`: skip pairwise BSP inside single-mesh leaves when inputs have no self-intersections or coplanar duplicates.
+  - `--assume-nnc` (requires `--assume-nsi`): aggregate single-mesh leaf winding classification when inputs are consistently oriented solids with no nested components.
