@@ -245,11 +245,125 @@ if check "読取りエラーの終了値" "$rc" "2"; then
   fi
 fi
 
-# ★ 総面数 33（初版の制限）。33 面目で止め、「33 or more」と表示する
-rc=$(run --op unite --a "$FIX/faces33.obj" --b "$B" --out "$WORK/e4.soup")
-if check "33 面" "$rc" "4"; then
-  if grep -q '33 or more' "$WORK/stderr.txt"; then bump "cli_too_many_faces"; else
+# ★ --max-faces 32 で 33 面目を止め、「33 or more (limit 32)」と表示する
+rc=$(run --op unite --a "$FIX/faces33.obj" --b "$B" --out "$WORK/e4.soup" --max-faces 32)
+if check "33 面 (--max-faces 32)" "$rc" "4"; then
+  if grep -q '33 or more (limit 32)' "$WORK/stderr.txt"; then bump "cli_too_many_faces"; else
     failures=$(( failures + 1 )); echo "CHECK FAIL: 33 面の表示が無い"
+  fi
+fi
+
+# ★ --max-faces / --leaf-threshold / --max-depth の不正値・重複拒否
+rc1=$(run --op unite --a "$A" --b "$B" --out "$WORK/mf0.soup" --max-faces 0)
+rc2=$(run --op unite --a "$A" --b "$B" --out "$WORK/mf2.soup" --max-faces 32 --max-faces 32)
+if check "--max-faces 0" "$rc1" "1" && check "--max-faces 重複" "$rc2" "1"; then
+  bump "cli_bad_max_faces"
+fi
+rc1=$(run --op unite --a "$A" --b "$B" --out "$WORK/lt0.soup" --leaf-threshold 0)
+rc2=$(run --op unite --a "$A" --b "$B" --out "$WORK/md0.soup" --max-depth 0)
+rc3=$(run --op unite --a "$A" --b "$B" --out "$WORK/md61.soup" --max-depth 61)
+if check "--leaf-threshold 0" "$rc1" "1" && check "--max-depth 0" "$rc2" "1" && check "--max-depth 61" "$rc3" "1"; then
+  bump "cli_bad_cell_opts"
+fi
+
+# ---- 一般サイズ（> 32 面・セル木自動切替）の端から端まで -------------------------
+# 48 面の細分箱 [0,8]^3 と 12 面の箱 [4,12]^3（計 60 面 > 既定 L=25）
+{
+  for ix in 0 1 2; do
+    for iy in 0 1 2; do
+      for iz in 0 1 2; do
+        printf 'v %d %d %d\n' $((ix*4)) $((iy*4)) $((iz*4))
+      done
+    done
+  done
+  for iy in 0 1; do for iz in 0 1; do
+    a=$((1 + iy*3 + iz)); b=$((1 + iy*3 + iz + 1)); c=$((1 + (iy+1)*3 + iz + 1)); d=$((1 + (iy+1)*3 + iz))
+    printf 'f %d %d %d\nf %d %d %d\n' "$a" "$b" "$c" "$a" "$c" "$d"
+    a=$((1 + 18 + iy*3 + iz)); b=$((1 + 18 + (iy+1)*3 + iz)); c=$((1 + 18 + (iy+1)*3 + iz + 1)); d=$((1 + 18 + iy*3 + iz + 1))
+    printf 'f %d %d %d\nf %d %d %d\n' "$a" "$b" "$c" "$a" "$c" "$d"
+  done; done
+  for ix in 0 1; do for iz in 0 1; do
+    a=$((1 + ix*9 + iz)); b=$((1 + (ix+1)*9 + iz)); c=$((1 + (ix+1)*9 + iz + 1)); d=$((1 + ix*9 + iz + 1))
+    printf 'f %d %d %d\nf %d %d %d\n' "$a" "$b" "$c" "$a" "$c" "$d"
+    a=$((1 + ix*9 + 6 + iz)); b=$((1 + ix*9 + 6 + iz + 1)); c=$((1 + (ix+1)*9 + 6 + iz + 1)); d=$((1 + (ix+1)*9 + 6 + iz))
+    printf 'f %d %d %d\nf %d %d %d\n' "$a" "$b" "$c" "$a" "$c" "$d"
+  done; done
+  for ix in 0 1; do for iy in 0 1; do
+    a=$((1 + ix*9 + iy*3)); b=$((1 + ix*9 + (iy+1)*3)); c=$((1 + (ix+1)*9 + (iy+1)*3)); d=$((1 + (ix+1)*9 + iy*3))
+    printf 'f %d %d %d\nf %d %d %d\n' "$a" "$b" "$c" "$a" "$c" "$d"
+    a=$((1 + ix*9 + iy*3 + 2)); b=$((1 + (ix+1)*9 + iy*3 + 2)); c=$((1 + (ix+1)*9 + (iy+1)*3 + 2)); d=$((1 + ix*9 + (iy+1)*3 + 2))
+    printf 'f %d %d %d\nf %d %d %d\n' "$a" "$b" "$c" "$a" "$c" "$d"
+  done; done
+} > "$WORK/subbox_a.obj"
+
+cat > "$WORK/subbox_b.obj" <<'EOF'
+v 4 4 4
+v 4 4 12
+v 4 12 12
+v 4 12 4
+v 12 4 4
+v 12 12 4
+v 12 12 12
+v 12 4 12
+f 1 2 3
+f 1 3 4
+f 5 6 7
+f 5 7 8
+f 1 5 8
+f 1 8 2
+f 4 3 7
+f 4 7 6
+f 1 4 6
+f 1 6 5
+f 2 8 7
+f 2 7 3
+EOF
+
+gt32_ok=1
+for op in unite intersect subtract; do
+  rc=$(run --op "$op" --a "$WORK/subbox_a.obj" --b "$WORK/subbox_b.obj" \
+           --out "$WORK/gt32_$op.soup" --report "$WORK/gt32_$op.txt")
+  if ! check "60面 op=$op exit" "$rc" "0"; then gt32_ok=0; continue; fi
+  if [ ! -s "$WORK/gt32_$op.soup" ] \
+     || ! grep -qx 'meshes 48 12' "$WORK/gt32_$op.soup" \
+     || grep -qx 'polygons 0' "$WORK/gt32_$op.soup" \
+     || ! grep -qE '^splits [1-9][0-9]*$' "$WORK/gt32_$op.txt"; then
+    failures=$(( failures + 1 ))
+    echo "CHECK FAIL: 60面 op=$op の出力またはセル木分割報告が不正"
+    gt32_ok=0
+  fi
+done
+if [ "$gt32_ok" = "1" ]; then bump "cli_general_gt32_ops"; fi
+
+# ★ 60 面セル木経路の決定性（2 回目がバイト単位で同一）
+rc=$(run --op unite --a "$WORK/subbox_a.obj" --b "$WORK/subbox_b.obj" --out "$WORK/gt32_u2.soup")
+if check "60面 決定性の 2 回目 exit" "$rc" "0"; then
+  if cmp -s "$WORK/gt32_unite.soup" "$WORK/gt32_u2.soup"; then
+    bump "cli_general_gt32_deterministic"
+  else
+    failures=$(( failures + 1 )); echo "CHECK FAIL: 60面 2 回の出力が一致しない"
+  fi
+fi
+
+# ★ 60 面セル木経路の近似 export
+rc=$(run --op unite --a "$WORK/subbox_a.obj" --b "$WORK/subbox_b.obj" \
+         --out "$WORK/gt32_x.soup" --export-obj "$WORK/gt32_x.obj")
+if check "60面 export exit" "$rc" "0"; then
+  if [ -s "$WORK/gt32_x.obj" ] && grep -q 'staged rounding' "$WORK/gt32_x.obj"; then
+    bump "cli_general_gt32_export_obj"
+  else
+    failures=$(( failures + 1 )); echo "CHECK FAIL: 60面 近似 export が作られていない"
+  fi
+fi
+
+# ★ --max-faces 59 で 60 面目を拒否
+rc=$(run --op unite --a "$WORK/subbox_a.obj" --b "$WORK/subbox_b.obj" \
+         --out "$WORK/gt32_lim.soup" --max-faces 59)
+if check "60面 (--max-faces 59)" "$rc" "4"; then
+  if grep -q '60 or more (limit 59)' "$WORK/stderr.txt" && [ ! -e "$WORK/gt32_lim.soup" ]; then
+    bump "cli_max_faces_custom_limit"
+  else
+    failures=$(( failures + 1 )); echo "CHECK FAIL: --max-faces 59 の表示または未公開が不正"
   fi
 fi
 
@@ -343,7 +457,10 @@ required=(
   cli_bad_op cli_out_is_input cli_write_targets_collide cli_dangling_symlink
   cli_dry_run_with_export cli_explicit_scale_zero cli_explicit_half
   cli_reject_attr_ref cli_reject_vn_line cli_reject_degenerate
-  cli_too_many_faces cli_same_input_allowed
+  cli_too_many_faces cli_bad_max_faces cli_bad_cell_opts
+  cli_general_gt32_ops cli_general_gt32_deterministic
+  cli_general_gt32_export_obj cli_max_faces_custom_limit
+  cli_same_input_allowed
   cli_path_probe_failed cli_probe_failed_before_save cli_read_failed_unpublished
   cli_stdout_failed_after_publish cli_stdout_failed_dry_run
   cli_rename_failure_not_published cli_side_output_failed_after_publish
@@ -354,9 +471,9 @@ if [ "${#count[@]}" -gt 0 ]; then
   for k in "${!count[@]}"; do printf '%-32s %d\n' "$k" "${count[$k]}"; done
 fi
 # ★ 名簿そのものが縮んでいないこと（名簿を空にすれば無検査で緑になる）
-if [ "${#required[@]}" -lt 27 ]; then
+if [ "${#required[@]}" -lt 33 ]; then
   failures=$(( failures + 1 ))
-  echo "ROSTER FAIL: required の件数 ${#required[@]} < 27"
+  echo "ROSTER FAIL: required の件数 ${#required[@]} < 33"
 fi
 for name in "${required[@]}"; do
   if [ "${count[$name]:-0}" -le 0 ]; then

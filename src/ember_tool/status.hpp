@@ -24,7 +24,7 @@ enum class Exit : int {
   bad_args = 1,            // 引数が不正（§1.6 の 1〜3）
   bad_input = 2,           // 読めない・サブセットの外・上限超過（§1.6 の 4〜5）
   bad_quantize = 3,        // 実行環境と量子化の拒否（§1.6 の 6・8、§2.1、§6.3）
-  too_many_faces = 4,      // ★ 初版の制限（33 面目で止める。§1.6 の 7）
+  too_many_faces = 4,      // 入力総面数が --max-faces 上限を超過
   capacity = 5,            // BooleanError::insufficient_capacity
   budget = 6,              // BooleanError::exhausted_leaf
   arrangement = 7,         // BooleanError::arrangement_failed
@@ -55,7 +55,7 @@ struct Failure {
   BspError bsp;
   bool has_gen;
   GenerationError gen;
-  // ★★ セル木（第 2 段）の元原因（★ 呼出側まで落とさずに運ぶ。★ CLI の表示・保存書式には出さない）
+  // ★★ セル木（第 2 段）の元原因（★ 呼出側まで落とさずに運ぶ）
   bool has_cell;
   ember::CellError cell;
   int cell_depth;       // 落ちたセルの深さ（不明なら -1）

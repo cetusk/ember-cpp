@@ -1,6 +1,6 @@
-// ---- ember-bool: 2 入力・和/積/A-B の CLI（TOOL_DESIGN_PLAN 版8）---------------
+// ---- ember-bool: 2 入力・和/積/A-B の CLI（一般サイズ・セル木対応）------------
 //
-// ★ 総面数 32 以下の【サイズ限定】である。一般サイズ対応ではない。
+// ★ total_faces <= leaf_threshold は単一セル、超過時はセル木（whole_execute）を自動選択する。
 // ★ FP 実行環境の確認は【最初の strtod より前】に行う（§6.3）。
 // ★ 書込みの順序は --out（公開）→ --export-obj → --report（§5.3）。
 
@@ -23,9 +23,11 @@ void usage() {
   std::fprintf(stderr,
                "ember-bool --op <unite|intersect|subtract> --a <f> --b <f> --out <f>\n"
                "           [--quantize-scale <int> --quantize-origin <x> <y> <z>]\n"
+               "           [--max-faces <int>] [--leaf-threshold <int>] [--max-depth <int>]\n"
                "           [--budget-preset fixed-v1] [--report <f>] [--export-obj <f>]\n"
                "           [--dry-run]\n"
-               "  ★ 総面数 32 以下の限定版である（一般サイズ対応ではない）。\n");
+               "  defaults: --max-faces %d --leaf-threshold %d --max-depth %d\n",
+               kDefaultCliMaxFaces, kDefaultCliLeafThreshold, kDefaultCliMaxDepth);
 }
 
 // 同じ引数が 2 度出たら拒否する。★ 空文字列も「与えられた」として数える（値の有無で見ない）。
@@ -86,9 +88,10 @@ int run_main(int argc, char** argv) {
   }
 
   Options o;
-  std::string op_s, scale_s;
+  std::string op_s, scale_s, max_faces_s, leaf_thresh_s, max_depth_s;
   std::string org_s[3];
   bool have_scale = false, have_origin = false, have_preset = false;
+  bool have_max_faces = false, have_leaf_thresh = false, have_max_depth = false;
   bool seen_op = false, seen_a = false, seen_b = false, seen_out = false;
   bool seen_report = false, seen_export = false;
   for (int i = 1; i < argc; ++i) {
@@ -100,7 +103,13 @@ int run_main(int argc, char** argv) {
     else if (k == "--out" && need(1)) { if (!set_once(&o.out, &seen_out, argv[++i], "--out")) return 1; }
     else if (k == "--report" && need(1)) { if (!set_once(&o.report, &seen_report, argv[++i], "--report")) return 1; }
     else if (k == "--export-obj" && need(1)) { if (!set_once(&o.export_obj, &seen_export, argv[++i], "--export-obj")) return 1; }
-    else if (k == "--budget-preset" && need(1)) {
+    else if (k == "--max-faces" && need(1)) {
+      if (!set_once(&max_faces_s, &have_max_faces, argv[++i], "--max-faces")) return 1;
+    } else if (k == "--leaf-threshold" && need(1)) {
+      if (!set_once(&leaf_thresh_s, &have_leaf_thresh, argv[++i], "--leaf-threshold")) return 1;
+    } else if (k == "--max-depth" && need(1)) {
+      if (!set_once(&max_depth_s, &have_max_depth, argv[++i], "--max-depth")) return 1;
+    } else if (k == "--budget-preset" && need(1)) {
       if (have_preset) { std::fprintf(stderr, "error: --budget-preset given twice\n"); return 1; }
       have_preset = true;
       const std::string v = argv[++i];
@@ -158,6 +167,33 @@ int run_main(int argc, char** argv) {
     }
     o.explicit_transform = true;
   }
+  if (have_max_faces) {
+    long long v = 0;
+    if (!parse_i64_strict(max_faces_s.c_str(), &v) || v < 1 || v > ember::kBoolArithMaxFaces) {
+      std::fprintf(stderr, "error: --max-faces must be an integer in 1..%d\n",
+                   ember::kBoolArithMaxFaces);
+      return 1;
+    }
+    o.max_faces = static_cast<int>(v);
+  }
+  if (have_leaf_thresh) {
+    long long v = 0;
+    if (!parse_i64_strict(leaf_thresh_s.c_str(), &v) || v < 1 || v > ember::kBoolArithMaxFaces) {
+      std::fprintf(stderr, "error: --leaf-threshold must be an integer in 1..%d\n",
+                   ember::kBoolArithMaxFaces);
+      return 1;
+    }
+    o.leaf_threshold = static_cast<int>(v);
+  }
+  if (have_max_depth) {
+    long long v = 0;
+    if (!parse_i64_strict(max_depth_s.c_str(), &v) || v < 1 || v > ember::kCellMaxDepth) {
+      std::fprintf(stderr, "error: --max-depth must be an integer in 1..%d\n",
+                   ember::kCellMaxDepth);
+      return 1;
+    }
+    o.max_depth = static_cast<int>(v);
+  }
 
   // ---- パスの同一性（★ 書込み先どうしも見る。照会の失敗は「確認不能」として拒否）----
   std::vector<std::string> writes;
@@ -201,26 +237,28 @@ int run_main(int argc, char** argv) {
       }
   }
 
-  // ---- 入力を読む（★ 面数は 33 面目で止める）----
+  // ---- 入力を読む（★ 総面数上限 o.max_faces + 1 面目で止める）----
   std::vector<RawTri> ra, rb;
-  ParseResult pa = read_obj_subset(o.a.c_str(), ember::kBoolMaxFaces, &ra);
+  ParseResult pa = read_obj_subset(o.a.c_str(), o.max_faces, &ra);
   if (pa.err != ParseError::ok) {
     const Exit e = (pa.err == ParseError::too_many_faces) ? Exit::too_many_faces : Exit::bad_input;
     // ★ read_failed も bad_input（入力を読めない）へ写す。未公開のまま終わる。
     std::fprintf(stderr, "error: %s:%lld: %s %s\n", o.a.c_str(), pa.line, name_of(pa.err),
                  pa.detail.c_str());
     if (e == Exit::too_many_faces)
-      std::fprintf(stderr, "  faces: 33 or more (limit %d)\n", ember::kBoolMaxFaces);
+      std::fprintf(stderr, "  faces: %lld or more (limit %d)\n",
+                   static_cast<long long>(o.max_faces) + 1, o.max_faces);
     return static_cast<int>(e);
   }
-  const int budget_b = ember::kBoolMaxFaces - static_cast<int>(ra.size());
+  const int budget_b = o.max_faces - static_cast<int>(ra.size());
   ParseResult pb = read_obj_subset(o.b.c_str(), budget_b < 0 ? 0 : budget_b, &rb);
   if (pb.err != ParseError::ok) {
     const Exit e = (pb.err == ParseError::too_many_faces) ? Exit::too_many_faces : Exit::bad_input;
     std::fprintf(stderr, "error: %s:%lld: %s %s\n", o.b.c_str(), pb.line, name_of(pb.err),
                  pb.detail.c_str());
     if (e == Exit::too_many_faces)
-      std::fprintf(stderr, "  faces: 33 or more (limit %d)\n", ember::kBoolMaxFaces);
+      std::fprintf(stderr, "  faces: %lld or more (limit %d)\n",
+                   static_cast<long long>(o.max_faces) + 1, o.max_faces);
     return static_cast<int>(e);
   }
 
@@ -249,8 +287,18 @@ int run_main(int argc, char** argv) {
   }
 
   // ---- 演算 ----
+  if (qa.size() > static_cast<std::size_t>(ember::kBoolArithMaxFaces) ||
+      qb.size() > static_cast<std::size_t>(ember::kBoolArithMaxFaces) - qa.size()) {
+    std::fprintf(stderr, "error: face count exceeds arithmetic limit\n");
+    return static_cast<int>(Exit::too_many_faces);
+  }
+  const int total_faces = static_cast<int>(qa.size() + qb.size());
   ArenaLimits lim;
-  lim.max_faces = ember::kBoolMaxFaces;
+  if (!make_cli_arena_limits(total_faces, o, &lim)) {
+    std::fprintf(stderr, "error: arena limits out of range (faces=%d, L=%d, D=%d)\n",
+                 total_faces, o.leaf_threshold, o.max_depth);
+    return static_cast<int>(Exit::alloc);
+  }
   BooleanArena arena;
   ArenaError ae = ArenaError::bad_limits;
   if (!BooleanArena::create(lim, &arena, &ae)) {
@@ -266,6 +314,10 @@ int run_main(int argc, char** argv) {
     if (f.has_stage) std::fprintf(stderr, ", stage=%d", static_cast<int>(f.stage));
     if (f.has_bsp) std::fprintf(stderr, ", bsp=%d", static_cast<int>(f.bsp));
     if (f.has_gen) std::fprintf(stderr, ", gen=%d", static_cast<int>(f.gen));
+    if (f.has_cell) {
+      std::fprintf(stderr, ", cell=%d", static_cast<int>(f.cell));
+      if (f.cell_depth >= 0) std::fprintf(stderr, ", depth=%d, frags=%d", f.cell_depth, f.cell_fragments);
+    }
     std::fprintf(stderr, ")\n");
     // ★ Failure::code は compute が設定した値。ここの e と食い違えば実装の不整合である。
     if (f.code != e) std::fprintf(stderr, "warning: Failure::code mismatch (%s)\n", name_of(f.code));
@@ -282,6 +334,13 @@ int run_main(int argc, char** argv) {
                   static_cast<long long>(tr.scale), tr.origin[0], tr.origin[1], tr.origin[2],
                   static_cast<int>(qa.size()), static_cast<int>(qb.size()));
     ro.report_text = buf;
+    if (ro.used_cells) {
+      char cbuf[256];
+      std::snprintf(cbuf, sizeof(cbuf),
+                    "cells %lld\nsplits %lld\nleaves %lld\ndepth_seen %lld\n",
+                    ro.cells.cells, ro.cells.splits, ro.cells.leaves, ro.cells.depth_seen);
+      ro.report_text += cbuf;
+    }
   }
 
   if (o.dry_run) {

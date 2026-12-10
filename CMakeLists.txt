@@ -11,7 +11,7 @@ target_compile_features(ember_core INTERFACE cxx_std_17)
 option(EMBER_BUILD_TESTS "A0 の試験をビルドする（スモークは常時、GMP 差分試験は非 MSVC のみ）" ON)
 # ベンチは計測専用。算術コアには計装を入れない（docs/BENCH_SPEC.md §7）。既定 OFF。
 option(EMBER_BUILD_BENCH "A0 ベンチをビルドする（Linux + msr PMU + CAP_PERFMON が要る）" OFF)
-# ツール（CLI）。★ Linux 先行・総面数 32 以下の限定版（docs/TOOL_DESIGN_PLAN.md 版8）。既定 OFF。
+# ツール（CLI）。★ Linux 先行（一般サイズ・セル木自動切替対応）。既定 OFF。
 option(EMBER_BUILD_TOOL "ember-bool（CLI）と単体・端から端までの試験をビルドする" OFF)
 
 if(EMBER_BUILD_TESTS)

@@ -20,13 +20,58 @@
 
 namespace ember_tool {
 
+// CLI の既定上限（一般サイズ対応・セル木自動切替）
+constexpr int kDefaultCliMaxFaces = 100000;
+constexpr int kDefaultCliLeafThreshold = 25;  // EMBER 原論文既定 L = 25
+constexpr int kDefaultCliMaxDepth = 12;       // D = 12（b <= 15）
+constexpr int kDefaultCliLeafHeadroom = 7;    // L = 25 時に mlf = 32（停止条件 2/3 の余白）
+
 struct Options {
   ember::BoolOp op = ember::BoolOp::unite;
   std::string a, b, out, report, export_obj;
   bool dry_run = false;
   bool explicit_transform = false;
   Transform transform = {{0.0, 0.0, 0.0}, 1};
+  int max_faces = kDefaultCliMaxFaces;
+  int leaf_threshold = kDefaultCliLeafThreshold;
+  int max_depth = kDefaultCliMaxDepth;
 };
+
+// 入力総面数と CLI 設定から ArenaLimits を構成する。
+// - total_faces <= o.leaf_threshold: 単一セル（第 1 段の軽量器。総面数 0 でも max_faces = 1）
+// - total_faces >  o.leaf_threshold: セル木（第 2 段。mlf = min(F, L + headroom)）
+inline bool make_cli_arena_limits(int total_faces, const Options& o, ArenaLimits* out) {
+  if (out == nullptr) return false;
+  if (total_faces < 0 || total_faces > ember::kBoolArithMaxFaces) return false;
+  if (o.leaf_threshold < 1 || o.leaf_threshold > ember::kBoolArithMaxFaces) return false;
+  if (o.max_depth < 1 || o.max_depth > ember::kCellMaxDepth) return false;
+  ArenaLimits lim;
+  lim.max_faces = (total_faces > 0) ? total_faces : 1;
+  if (total_faces > o.leaf_threshold) {
+    const long long F = total_faces;
+    const long long mlf_target = static_cast<long long>(o.leaf_threshold) + kDefaultCliLeafHeadroom;
+    const long long mlf = (F < mlf_target) ? F : mlf_target;
+    const long long cells_raw = 8LL * F + 1;
+    const long long max_cells =
+        (cells_raw < 4095LL) ? 4095LL : ((cells_raw > 65535LL) ? 65535LL : cells_raw);
+    const long long frag_raw = 32LL * F;
+    const long long max_frags = (frag_raw < 65536LL) ? 65536LL : frag_raw;
+    const long long bound_raw = 256LL * F;
+    const long long max_bounds = (bound_raw < 524288LL) ? 524288LL : bound_raw;
+    const long long kIntMax = 0x7fffffffLL;
+    if (mlf < 1 || mlf > kIntMax || max_cells > kIntMax ||
+        max_frags > kIntMax || max_bounds > kIntMax)
+      return false;
+    lim.max_depth = o.max_depth;
+    lim.max_cells = static_cast<int>(max_cells);
+    lim.leaf_threshold = o.leaf_threshold;
+    lim.max_leaf_fragments = static_cast<int>(mlf);
+    lim.max_fragments_total = max_frags;
+    lim.max_bounds_total = max_bounds;
+  }
+  *out = lim;
+  return true;
+}
 
 // ★ fixed-v1（単一プリセット。段 1 ＋ セル木参照更新 ＋ 段 2 定義基底）
 inline CandidateBudget budget_fixed_v1() {

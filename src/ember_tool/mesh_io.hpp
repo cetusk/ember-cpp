@@ -6,7 +6,7 @@
 // ★ 三角形 OBJ の【限定サブセット】である。受理する行と拒否する行を表で固定してある。
 // ★ 無視するのはコメントと空行だけ。「読めたから受理」にしない。
 // ★ f の属性参照（v/vt/vn・v//vn）は【拒否する】（vt / vn の行を拒否する以上、両立しない）。
-// ★ 面数超過は 33 面目で止めて拒否する（総面数は分からないので「33 以上」と表示する）。
+// ★ 面数超過は face_budget + 1 面目で止めて拒否する（総面数は分からないので「N 以上」と表示する）。
 // ★ PWN は入力の前提である。構文・数値の検査は PWN の意味検査ではない。検証器は新設しない。
 
 #include <cerrno>
@@ -36,7 +36,7 @@ enum class ParseError : unsigned char {
   bad_token,        // 数値の読み取りに失敗（全消費でない・ERANGE・非有限）
   bad_line,         // 受理しない行・未知の先頭語・行継続
   bad_face,         // 三角形でない・属性参照・負の索引・索引が範囲外
-  too_many_faces,   // ★ 33 面目
+  too_many_faces,   // ★ face_budget 超過
   read_failed       // ★ 読取りエラー（EOF と分ける。ferror で確かめる）
 };
 
@@ -221,7 +221,7 @@ inline ParseResult read_obj_subset(const char* path, int face_budget, std::vecto
           std::fclose(fp); r.err = ParseError::bad_face; r.detail = "index out of range"; return r;
         }
       }
-      // ★ 33 面目で止める（総面数は分からない。表示は「33 以上」）
+      // ★ face_budget + 1 面目で止める（総面数は分からない）
       if (static_cast<int>(out->size()) >= face_budget) {
         std::fclose(fp); r.err = ParseError::too_many_faces; return r;
       }
