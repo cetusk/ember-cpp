@@ -118,3 +118,11 @@ docs/A4_IMPL_TRACE.md
 /docs/A5G_RUN3_RESULT.md
 /docs/A6_MIN_BOOLEAN_PLAN.md
 /docs/A6_MIN_BOOLEAN_REVIEW.md
+
+# --- Additional internal / handoff / provenance records (not release assets) ---
+GEMINI.md
+START_HERE.md
+SHA256SUMS
+/handoff/
+/provenance/
+/docs/
