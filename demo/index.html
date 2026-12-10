@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ember-cpp — Interactive Exact Mesh Boolean Demo (WebAssembly)</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d1117;
+      --panel: #161b22;
+      --panel-2: #21262d;
+      --border: #30363d;
+      --fg: #e6edf3;
+      --muted: #8b949e;
+      --accent: #2f81f7;
+      --accent-hover: #58a6ff;
+      --ok: #3fb950;
+      --warn: #d29922;
+      --err: #f85149;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%; overflow: hidden;
+      background: var(--bg); color: var(--fg);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans JP", sans-serif;
+      font-size: 13px;
+    }
+    #layout {
+      display: grid;
+      grid-template-columns: 330px 1fr;
+      height: 100vh;
+      width: 100vw;
+    }
+    @media (max-width: 860px) {
+      #layout { grid-template-columns: 1fr; grid-template-rows: 52vh 48vh; }
+      #sidebar { order: 2; border-right: none; border-top: 1px solid var(--border); }
+    }
+    #sidebar {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 14px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    #viewport {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      background: radial-gradient(circle at 50% 35%, #161e2b 0%, #0b0f16 100%);
+    }
+    h1 { font-size: 15px; margin: 0 0 2px 0; font-weight: 600; }
+    .sub { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+    .card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .card-title {
+      font-size: 11px; font-weight: 600; text-transform: uppercase;
+      letter-spacing: 0.04em; color: var(--muted);
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+    button, select {
+      background: var(--panel-2); color: var(--fg);
+      border: 1px solid var(--border); border-radius: 6px;
+      padding: 6px 8px; font-size: 12px; cursor: pointer;
+    }
+    button:hover, select:hover { border-color: var(--muted); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    button.primary:hover { background: var(--accent-hover); }
+    button.active { background: #1f6feb33; border-color: var(--accent); color: #79c0ff; font-weight: 600; }
+    label.chk { display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px; padding: 2px 6px; border-radius: 4px;
+      border: 1px solid var(--border); background: var(--panel-2);
+    }
+    .badge.ok { color: var(--ok); border-color: #3fb95055; }
+    .badge.err { color: var(--err); border-color: #f8514955; }
+    .stats {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+    }
+    .stats .k { color: var(--muted); }
+    .stats .v { text-align: right; color: var(--fg); }
+    #hud {
+      position: absolute; left: 12px; bottom: 12px;
+      background: #0d1117cc; border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 10px;
+      font-size: 11.5px; color: var(--muted); pointer-events: none;
+      backdrop-filter: blur(4px);
+    }
+    #hud kbd {
+      background: var(--panel-2); border: 1px solid var(--border);
+      border-radius: 3px; padding: 0 4px; color: var(--fg); font-family: monospace;
+    }
+    #loading {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      background: #0d1117e6; z-index: 20; font-size: 14px; color: var(--fg);
+    }
+    .dot-a { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #58a6ff; }
+    .dot-b { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #f78166; }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="layout">
+    <aside id="sidebar">
+      <div>
+        <div class="row" style="justify-content:space-between;">
+          <h1>ember-cpp Live Demo</h1>
+          <span id="wasm-status" class="badge">Loading WASM…</span>
+        </div>
+        <div class="sub">
+          Exact fixed-width integer mesh Booleans (EMBER, ACM TOG 2022) compiled directly from C++17 to WebAssembly — 100% client-side, zero GMP.
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Boolean Operation</div>
+        <div class="grid3">
+          <button id="op-unite" class="active" data-op="0">A ∪ B Unite</button>
+          <button id="op-intersect" data-op="1">A ∩ B Intersect</button>
+          <button id="op-subtract" data-op="2">A \ B Subtract</button>
+        </div>
+        <div class="row" style="justify-content:space-between;">
+          <label class="chk"><input type="checkbox" id="chk-autorun" checked /> Auto-run on drag</label>
+          <label class="chk"><input type="checkbox" id="chk-nnc" checked /> Assume NSI+NNC</label>
+        </div>
+        <button id="btn-run" class="primary">Run Exact Boolean</button>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Interactive Transform Gizmo</div>
+        <div class="grid2">
+          <button id="sel-a" class="active"><span class="dot-a"></span> Move Mesh A</button>
+          <button id="sel-b"><span class="dot-b"></span> Move Mesh B</button>
+        </div>
+        <div class="grid3">
+          <button id="mode-translate" class="active">Translate (W)</button>
+          <button id="mode-rotate">Rotate (E)</button>
+          <button id="mode-scale">Scale (R)</button>
+        </div>
+        <div class="grid2">
+          <button id="btn-snap-z" title="Align B.minZ == A.minZ for exact coplanar testing">Snap Coplanar Z</button>
+          <button id="btn-new-random" title="Generate two fresh random convex polyhedra">New Random Pair</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Input Shapes &amp; Paper Presets</div>
+        <div class="grid2">
+          <div>
+            <div class="sub" style="margin-bottom:3px;"><span class="dot-a"></span> Mesh A</div>
+            <select id="shape-a" style="width:100%;">
+              <option value="random16" selected>Random Convex (16v)</option>
+              <option value="random32">Random Convex (32v)</option>
+              <option value="box">Cube (12t)</option>
+              <option value="prism">Slanted Prism (12t)</option>
+              <option value="octa">Octahedron (8t)</option>
+              <option value="sphere1">Geodesic Sphere (80t)</option>
+              <option value="sphere2">Geodesic Sphere (320t)</option>
+              <option value="torus">Torus (256t)</option>
+            </select>
+          </div>
+          <div>
+            <div class="sub" style="margin-bottom:3px;"><span class="dot-b"></span> Mesh B</div>
+            <select id="shape-b" style="width:100%;">
+              <option value="random16" selected>Random Convex (16v)</option>
+              <option value="random32">Random Convex (32v)</option>
+              <option value="box">Cube (12t)</option>
+              <option value="prism">Slanted Prism (12t)</option>
+              <option value="octa">Octahedron (8t)</option>
+              <option value="sphere1">Geodesic Sphere (80t)</option>
+              <option value="sphere2">Geodesic Sphere (320t)</option>
+              <option value="torus">Torus (256t)</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid2">
+          <button data-preset="random">Random × Random</button>
+          <button data-preset="coplanar">Fig.23a Coplanar</button>
+          <button data-preset="edgetouch">Fig.23c Edge-Hit</button>
+          <button data-preset="torus_rand">Torus × Random</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Display &amp; Export</div>
+        <div class="grid2">
+          <label class="chk"><input type="checkbox" id="vis-result" checked /> Result Solid</label>
+          <label class="chk"><input type="checkbox" id="vis-edges" checked /> Exact N-gon Edges</label>
+          <label class="chk"><input type="checkbox" id="vis-a" checked /> Mesh A Wire</label>
+          <label class="chk"><input type="checkbox" id="vis-b" checked /> Mesh B Wire</label>
+        </div>
+        <div class="grid2">
+          <button id="btn-dl-obj">Download .obj</button>
+          <button id="btn-dl-soup">Download .soup (Exact)</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Exact Engine Telemetry</span>
+          <span id="run-badge" class="badge">—</span>
+        </div>
+        <div class="stats">
+          <span class="k">WASM Time</span><span class="v" id="st-ms">—</span>
+          <span class="k">Input Tris (A+B)</span><span class="v" id="st-in">—</span>
+          <span class="k">Output Polygons</span><span class="v" id="st-poly">—</span>
+          <span class="k">Polygon Bounds</span><span class="v" id="st-bnd">—</span>
+          <span class="k">Grid Scale (26b)</span><span class="v" id="st-scale">—</span>
+          <span class="k">Cell Tree (c/s/l)</span><span class="v" id="st-cells">—</span>
+          <span class="k">Early Discarded</span><span class="v" id="st-early">—</span>
+          <span class="k">Signed Vol (approx)</span><span class="v" id="st-vol">—</span>
+        </div>
+      </div>
+    </aside>
+
+    <main id="viewport">
+      <div id="loading">Loading ember-cpp WebAssembly engine…</div>
+      <div id="hud">
+        Click &amp; drag any mesh to move freely · Gizmo for axis/rotate/scale (<kbd>W</kbd>/<kbd>E</kbd>/<kbd>R</kbd>) · Drag background to orbit · Wheel zoom
+      </div>
+    </main>
+  </div>
+
+  <script src="./ember_wasm.js"></script>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

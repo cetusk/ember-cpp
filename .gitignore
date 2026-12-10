@@ -125,4 +125,10 @@ START_HERE.md
 SHA256SUMS
 /handoff/
 /provenance/
-/docs/
+/docs/*
+!/docs/REPRODUCIBILITY.md
+!/docs/CLI.md
+
+# Generated WebAssembly demo artifacts (built in CI for GitHub Pages)
+demo/ember_wasm.js
+demo/ember_wasm.wasm
