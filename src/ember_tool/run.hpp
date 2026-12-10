@@ -39,6 +39,8 @@ inline CandidateBudget budget_fixed_v1() {
   b.offset_limit = 8;
   b.use_fp_heuristic = false;  // ★ 初版は FP 無効
   b.trap_assurance = FpTrapAssurance::not_assured;
+  b.basis_interior_candidates = 0;  // ★ 段 2 は製品既定では無効（0/0）
+  b.basis_path_candidates = 0;
   return b;
 }
 

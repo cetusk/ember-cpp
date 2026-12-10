@@ -351,6 +351,10 @@ struct CandidateBudget {
   int offset_limit;          // I: 1..2^31-1
   bool use_fp_heuristic;     // 明示的な無効化（不適合環境で暗黙に選ばない）
   FpTrapAssurance trap_assurance;
+  // ★ 同一点定義 3 平面の選び直し（段 2）の追加予算。既定 0 ＝ 段 2 無効。
+  //   どちらも 0 以上。どちらかが 0 なら段 2 に入らない。
+  int basis_interior_candidates = 0;  // >= 0（段 2 の内点試行上限）
+  int basis_path_candidates = 0;      // >= 0（段 2 の経路候補上限）
 };
 
 // 作業域。入力・出力とは重ならないこと（呼出側契約。実行時に重なりは検査しない）。
@@ -1112,6 +1116,7 @@ inline bool budget_sane(const CandidateBudget& b) {
   if (b.interior_candidates < 1 || b.reference_candidates < 1 || b.path_candidates < 1) return false;
   if (b.attempts_per_vertex < 1) return false;
   if (b.offset_limit < 1 || b.offset_limit > 2147483647) return false;
+  if (b.basis_interior_candidates < 0 || b.basis_path_candidates < 0) return false;
   return true;
 }
 
@@ -1138,12 +1143,12 @@ inline bool context_sane(const LocalContext& ctx, const Workspace& ws) {
   return true;
 }
 
-// 補助平面の同時予約の上界（草案 §13.2: 104 枚を 128 枚に収める）。
+// 補助平面の同時予約の上界（草案 §13.2: 104 枚 ＋ 段 2 の参照点代替定義平面 1 枚を 128 枚に収める）。
 constexpr int kAuxPlaneReserve = 128;
 // ★ 1 回の呼出しが同時に使う一時枠の上界（導出）。
-//   内点: 昇格 2 ＋ 拡大 2 = 4／軸経路: 軸平面 6 ＋ 制限の反転 6 = 12／
-//   経路は軸経路が最大で、軸平面 6 ＋ 制限の反転 6 = 12。置換は制限の反転 6 だけ。
-//   ★ 軸経路と置換は同じ反復の中で巻き戻すので同時には生きない。よって同時上界は 4 + 12 = 16。
+//   段 1 — 内点: 昇格 2 ＋ 拡大 2 = 4／軸経路: 軸平面 6 ＋ 制限の反転 6 = 12／置換: 制限の反転 6。
+//   段 2 — 内点: 4 ＋ 代替定義平面 1 ＋ 制限の反転 6 以下 = 11（軸経路は回さない）。
+//   ★ 軸経路と置換は同じ反復の中で巻き戻すので同時には生きない。よって同時上界は 4 + 12 = 16（段 2: 11 <= 16）。
 //   倍の余裕をみて 32 とする。**残容量がこれを下回るなら、計算の前に容量不足とする。**
 constexpr int kCallScratchReserve = 32;
 
@@ -1241,6 +1246,8 @@ inline Fallible<bool, GenerationError> evaluate_path(const LocalContext& ctx, Wo
 // leaf_valid は A4 の葉の印（出力重複排除の印であって、寄与を除く印ではない）。
 // ★ 到達計数は【本番の valid 判定の直前】で増やす。呼出しを省いて 0 を得る形にしない。
 // ★ 予算の残りは out_budget に返す（診断が null でも観測できる）。
+//   段 2（同一点定義 3 平面）を有効にした場合でも、out_budget は段 1 の残量を返し、
+//   diag の計数欄は段 1 + 段 2 の合算になる（V6_REVIEW §3.3）。
 // out_interior（任意）: 採用した内点を呼出側所有の器へ写す。★ 診断ではなく製品の出口である
 //   （診断を切っても同じ値が得られる。公開したときだけ書く）。
 inline Fallible<Completion, GenerationError> classify_leaf(
@@ -1395,12 +1402,153 @@ inline Fallible<Completion, GenerationError> classify_leaf(
     }
     d::store_rewind(ws, interior_mark);  // この内点では作れなかった → 次の内点へ
   }
+  d::store_rewind(ws, base_mark);
+  d::note_reject(diag, RejectReason::budget_exhausted);
+
+  // ★ 段 2（同一点定義 3 平面の選び直し）: 段 1 が exhausted かつ両予算が正のときだけ入る。
+  //   BudgetState は常に段 1 の残量を返す。診断の計数欄は段 1 + 段 2 の合算になる。
+  if (budget.basis_interior_candidates > 0 && budget.basis_path_candidates > 0) {
+    const int s1_interior_left = interior_left;
+    const int s1_path_left = path_left;
+    d::Rng rng2;
+    d::rng_seed(&rng2, budget.seed);
+    d::InteriorSearch search2;
+    d::interior_search_init(&search2);
+    int b_interior_left = budget.basis_interior_candidates;
+    int b_path_left = budget.basis_path_candidates;
+
+    // 固定順: 組 (0,1),(0,2),(1,2) × 係数 6 組 = 18 平面 × 重複排除済み構成 c1..c3 × s の順 6 = 324 件/内点
+    const int pairs[3][3] = {{0, 1, 2}, {0, 2, 1}, {1, 2, 0}};
+    const int coeffs[6][2] = {{1, 1}, {1, -1}, {2, 1}, {2, -1}, {1, 2}, {1, -2}};
+    // alt_ref.def = {r_i, r_k, p'} に対し c1=(r_k,r_i,p'), c2=(r_i,r_k,p'), c3=(r_i,p',r_k)
+    const int cfg_orders[3][3] = {{1, 0, 2}, {0, 1, 2}, {0, 2, 1}};
+
+    while (b_interior_left > 0 && b_path_left > 0) {
+      const int interior_mark = d::store_mark(*ws);
+      DefinedPoint target_point;
+      Fallible<bool, GenerationError> ip =
+          d::interior_point(ctx, leaf_support_index, leaf_bounds, budget, ws, &rng2, diag,
+                            &target_point, &b_interior_left, &search2);
+      if (!ip.ok()) {
+        const GenerationError ge = d::error_of_gen(ip);
+        d::note_error(diag, ge);
+        d::report_budget(out_budget, s1_interior_left, s1_path_left);
+        d::store_rewind(ws, base_mark);
+        return F::failure(ge);
+      }
+      if (!ip.value()) break;
+
+      for (int pi = 0; pi < 3 && b_path_left > 0; ++pi) {
+        const int idx_i = pairs[pi][0];
+        const int idx_j = pairs[pi][1];
+        const int idx_k = pairs[pi][2];
+        const int def_i = ctx.reference.def[idx_i];
+        const int def_j = ctx.reference.def[idx_j];
+        const int def_k = ctx.reference.def[idx_k];
+        for (int ci = 0; ci < 6 && b_path_left > 0; ++ci) {
+          const int plane_mark = d::store_mark(*ws);
+          const SupportPlane& ri = ws->store.planes[def_i];
+          const SupportPlane& rj = ws->store.planes[def_j];
+          BoundedInt<2> ca, cb;
+          if (!BoundedInt<2>::try_from_i64(coeffs[ci][0], ca) ||
+              !BoundedInt<2>::try_from_i64(coeffs[ci][1], cb)) {
+            d::note_error(diag, GenerationError::internal_inconsistency);
+            d::report_budget(out_budget, s1_interior_left, s1_path_left);
+            d::store_rewind(ws, base_mark);
+            return F::failure(GenerationError::internal_inconsistency);
+          }
+          const BoundedInt<58> nx = add(mul(ri.a(), ca), mul(rj.a(), cb));
+          const BoundedInt<58> ny = add(mul(ri.b(), ca), mul(rj.b(), cb));
+          const BoundedInt<58> nz = add(mul(ri.c(), ca), mul(rj.c(), cb));
+          const BoundedInt<86> dd = add(mul(ri.d(), ca), mul(rj.d(), cb));
+          Fallible<SupportPlane, PlaneEntryError> mp = Entry::make_plane(nx, ny, nz, dd);
+          if (!mp.ok()) {
+            if (mp.has_error(PlaneEntryError::degenerate_plane)) {
+              d::note_error(diag, GenerationError::internal_inconsistency);
+              d::report_budget(out_budget, s1_interior_left, s1_path_left);
+              d::store_rewind(ws, base_mark);
+              return F::failure(GenerationError::internal_inconsistency);
+            }
+            // out_of_range → not_representable（段 2 の経路予算は消費しない）
+            d::note_reject(diag, RejectReason::not_representable);
+            d::store_rewind(ws, plane_mark);
+            continue;
+          }
+          const int p_idx = d::store_push(ws, mp.value());
+          if (p_idx < 0) {
+            d::note_error(diag, GenerationError::insufficient_capacity);
+            d::report_budget(out_budget, s1_interior_left, s1_path_left);
+            d::store_rewind(ws, base_mark);
+            return F::failure(GenerationError::insufficient_capacity);
+          }
+          // 同一点と独立性の厳密検査（代数条件に反したら internal_inconsistency）
+          VertexSlot check_pt;
+          if (!d::make_point(ws, def_i, def_k, p_idx, &check_pt) ||
+              !d::point_equal(check_pt.point(), ctx.reference.slot.point())) {
+            d::note_error(diag, GenerationError::internal_inconsistency);
+            d::report_budget(out_budget, s1_interior_left, s1_path_left);
+            d::store_rewind(ws, base_mark);
+            return F::failure(GenerationError::internal_inconsistency);
+          }
+          DefinedPoint alt_ref = ctx.reference;
+          alt_ref.def[0] = def_i;
+          alt_ref.def[1] = def_k;
+          alt_ref.def[2] = p_idx;
+
+          for (int c = 0; c < 3 && b_path_left > 0; ++c) {
+            for (int ps = 0; ps < 6 && b_path_left > 0; ++ps) {
+              int order_s[3];
+              d::permutation_of(ps, order_s);
+              d::consume_path_candidate(diag, &b_path_left);
+              const int mark = d::store_mark(*ws);
+              int seg_count = 0;
+              if (!d::build_path(ws, alt_ref, target_point, cfg_orders[c], order_s, diag,
+                                 &seg_count) ||
+                  !d::clip_path_to_box(ctx, ws, seg_count, ctx.reference.slot.point(),
+                                       target_point.slot.point(), diag)) {
+                if (d::store_full(*ws)) {
+                  d::note_error(diag, GenerationError::insufficient_capacity);
+                  d::report_budget(out_budget, s1_interior_left, s1_path_left);
+                  d::store_rewind(ws, base_mark);
+                  return F::failure(GenerationError::insufficient_capacity);
+                }
+                d::store_rewind(ws, mark);
+                continue;
+              }
+              Fallible<bool, GenerationError> ev =
+                  d::evaluate_path(ctx, ws, seg_count, &target, out_wf, out_wb, diag);
+              if (!ev.ok()) {
+                const GenerationError ge = d::error_of_gen(ev);
+                d::report_budget(out_budget, s1_interior_left, s1_path_left);
+                d::store_rewind(ws, base_mark);
+                return F::failure(ge);
+              }
+              if (ev.value()) {
+                outcome->published = true;
+                if (out_interior != nullptr && target_point.slot.written())
+                  out_interior->assign(target_point.slot.point());
+                d::report_budget(out_budget, s1_interior_left, s1_path_left);
+                d::store_rewind(ws, base_mark);
+                return F::success(Completion::classified);
+              }
+              d::store_rewind(ws, mark);
+            }
+          }
+          d::store_rewind(ws, plane_mark);
+        }
+      }
+      d::store_rewind(ws, interior_mark);
+    }
+    d::report_budget(out_budget, s1_interior_left, s1_path_left);
+    d::store_rewind(ws, base_mark);
+    d::note_reject(diag, RejectReason::budget_exhausted);
+    return F::success(Completion::exhausted);
+  }
+
   if (out_budget != nullptr) {
     out_budget->interior_left = interior_left;
     out_budget->path_left = path_left;
   }
-  d::store_rewind(ws, base_mark);
-  d::note_reject(diag, RejectReason::budget_exhausted);
   return F::success(Completion::exhausted);
 }
 

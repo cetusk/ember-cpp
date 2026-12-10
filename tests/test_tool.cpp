@@ -1863,6 +1863,456 @@ void t_cells_exit_map() {
   if (all) bump("tool_cells_exit_map");
 }
 
+// ---- Track B: 同一点定義 3 平面の選び直し案（限定検証・TOOL_STAGE2_REF_DEFINING_BASIS_DESIGN §11-12）----
+void t_defining_basis_limited() {
+  bool all = true;
+  namespace d = ember::detail_a5g;
+
+  // --- 1. 固定失敗葉（A=[-1,1]^3, B=[0,2]^3、深さ 3、箱 [0,1]x[-2,0]x[-2,3]、8 面片）を再現 ---
+  std::vector<RawTri> ra, rb;
+  box_tris(-1, -1, -1, 1, 1, 1, &ra);
+  box_tris(0, 0, 0, 2, 2, 2, &rb);
+  const Transform tr = reg::identity();
+  std::vector<ember::TriangleInput> qa, qb;
+  int bad = -1;
+  all = CHECK(quantize_mesh(tr, ra, &qa, &bad) == QuantizeError::ok) && all;
+  all = CHECK(quantize_mesh(tr, rb, &qb, &bad) == QuantizeError::ok) && all;
+  ember::MeshInput A, B;
+  A.tris = qa.data(); A.count = static_cast<int>(qa.size());
+  B.tris = qb.data(); B.count = static_cast<int>(qb.size());
+
+  ArenaLimits lim;
+  lim.max_faces = 32; lim.max_depth = 4; lim.max_cells = 32;
+  lim.leaf_threshold = 12; lim.max_leaf_fragments = 24;
+  lim.max_fragments_total = 4096; lim.max_bounds_total = 16384;
+  BooleanArena arena;
+  ArenaError ae = ArenaError::bad_limits;
+  all = CHECK(BooleanArena::create(lim, &arena, &ae)) && all;
+  if (!all) return;
+
+  ember::PlanePools pools;
+  ember::BooleanWork work;
+  ember::OutputSoup out;
+  ember::CellWork cw;
+  arena.bind(&pools, &work, &out);
+  arena.bind_cells(&cw);
+
+  ember::Box box;
+  ember::DefinedPoint root_ref;
+  Fallible<int, ember::BooleanError> built = ember::boolean_build(A, B, &pools, &work, &box, &root_ref);
+  all = CHECK(built.ok() && built.value() == 24) && all;
+  if (!built.ok()) return;
+
+  // 根面片を cw へ写す
+  work.ws.store.planes = pools.supports;
+  work.ws.store.prefix_count = pools.support_count;
+  work.ws.store.used = pools.support_count;
+  work.ws.store.capacity = pools.support_capacity;
+  int frag_used = 0, bound_used = 0;
+  for (int i = 0; i < built.value(); ++i) {
+    const SoupFace& src = work.soup_faces[i];
+    const int b0 = bound_used;
+    for (int j = 0; j < src.bounds.count; ++j) {
+      cw.bkind[bound_used] = src.bounds.kind[j];
+      cw.bindex[bound_used] = src.bounds.index[j];
+      cw.bref[bound_used] = work.face_edge_ref[work.face_bound_begin[i] + j];
+      ++bound_used;
+    }
+    SoupFace f = src;
+    f.bounds.kind = &cw.bkind[b0];
+    f.bounds.index = &cw.bindex[b0];
+    f.bounds.edges = pools.edges;
+    f.bounds.supports = pools.supports;
+    f.bounds.count = src.bounds.count;
+    cw.frag[frag_used++] = f;
+  }
+
+  // 3 回の分割を順に適用: (x=0, +側), (x=1, -側), (y=0, -側)
+  int cur_begin = 0, cur_count = frag_used;
+  const int split_axes[3] = {0, 0, 1};
+  const std::int64_t split_qs[3] = {0, 1, 0};
+  const int keep_sides[3] = {1, 0, 0};  // 1=+側, 0=-側
+  for (int step = 0; step < 3; ++step) {
+    const int ax = split_axes[step];
+    const std::int64_t q = split_qs[step];
+    const int qneg = d::push_axis_plane(&work.ws, ax, q, 1);
+    const int qpos = d::push_axis_plane(&work.ws, ax, q, -1);
+    all = CHECK(qneg >= 0 && qpos >= 0) && all;
+    work.ws.store.prefix_count = work.ws.store.used;
+    pools.support_count = work.ws.store.used;
+    if (keep_sides[step] == 0) { box.hi[ax] = q; box.face[2 * ax] = qneg; }
+    else { box.lo[ax] = q; box.face[2 * ax + 1] = qpos; }
+
+    ember::SplitWork sw;
+    sw.vertices = cw.split_vertices;
+    sw.signs = cw.split_signs;
+    sw.capacity = cw.split_capacity;
+    const int next_begin = frag_used;
+    std::vector<BoundKind> dummy_k(64, BoundKind::support);
+    std::vector<int> dummy_i(64, 0);
+    for (int i = 0; i < cur_count; ++i) {
+      const SoupFace& sf = cw.frag[cur_begin + i];
+      ember::SplitInfo info;
+      info.valid = false;
+      ember::BoundOut on, opv;
+      if (keep_sides[step] == 0) {
+        on.kind = &cw.bkind[bound_used]; on.index = &cw.bindex[bound_used];
+        on.capacity = cw.bound_capacity - bound_used;
+        opv.kind = dummy_k.data(); opv.index = dummy_i.data(); opv.capacity = 64;
+      } else {
+        on.kind = dummy_k.data(); on.index = dummy_i.data(); on.capacity = 64;
+        opv.kind = &cw.bkind[bound_used]; opv.index = &cw.bindex[bound_used];
+        opv.capacity = cw.bound_capacity - bound_used;
+      }
+      Fallible<int, ember::SplitError> sr =
+          ember::split_polygon(pools.supports[sf.support_index], sf.bounds, pools.supports[qneg],
+                               qneg, qpos, sw, on, opv, &info);
+      all = CHECK(sr.ok() && info.valid) && all;
+      const int cnt = (keep_sides[step] == 0) ? info.negative_bounds : info.positive_bounds;
+      if (cnt > 0) {
+        SoupFace nf = sf;
+        nf.bounds.kind = &cw.bkind[bound_used];
+        nf.bounds.index = &cw.bindex[bound_used];
+        nf.bounds.count = cnt;
+        cw.frag[frag_used++] = nf;
+        bound_used += cnt;
+      }
+    }
+    cur_begin = next_begin;
+    cur_count = frag_used - next_begin;
+  }
+  all = CHECK(cur_count == 8) && all;
+  all = CHECK(box.lo[0] == 0 && box.hi[0] == 1 && box.lo[1] == -2 && box.hi[1] == 0 &&
+              box.lo[2] == -2 && box.hi[2] == 3) && all;
+
+  // 参照点 R = (0,-2,-2): r0=[1,0,0,0], r1=[0,-1,0,-2], r2=[0,0,-1,-2]
+  const int r0_idx = d::push_axis_plane(&work.ws, 0, 0, 1);
+  const int r1_idx = d::push_axis_plane(&work.ws, 1, -2, -1);
+  const int r2_idx = d::push_axis_plane(&work.ws, 2, -2, -1);
+  all = CHECK(r0_idx >= 0 && r1_idx >= 0 && r2_idx >= 0) && all;
+  work.ws.store.prefix_count = work.ws.store.used;
+  pools.support_count = work.ws.store.used;
+
+  ember::DefinedPoint ref;
+  ref.def[0] = r0_idx; ref.def[1] = r1_idx; ref.def[2] = r2_idx;
+  all = CHECK(d::make_point(&work.ws, r0_idx, r1_idx, r2_idx, &ref.slot)) && all;
+
+  ember::PlaneArrays pl;
+  pl.edges = pools.edges;
+  pl.supports = pools.supports;
+  ember::Soup soup;
+  soup.faces = &cw.frag[cur_begin];
+  soup.count = cur_count;
+  soup.dim = ember::kBoolDim;
+  std::int64_t wref[ember::kBoolDim] = {0, 0};
+  ember::LocalContext ctx;
+  ctx.soup = soup;
+  ctx.pl = pl;
+  ctx.box = box;
+  ctx.reference = ref;
+  ctx.w_ref = wref;
+  ctx.dim = ember::kBoolDim;
+
+  const SoupFace& tgt_face = soup.faces[0];
+  all = CHECK(tgt_face.bounds.count == 3) && all;
+
+  const auto same_rejections = [](const ember::GenerationDiagnostics& a,
+                                  const ember::GenerationDiagnostics& b) {
+    for (int i = 0; i < ember::kRejectReasonCount; ++i)
+      if (a.rejections[i] != b.rejections[i]) return false;
+    return true;
+  };
+
+  const auto run_leaf = [&](const CandidateBudget& bud, ember::LeafOutcome* oc,
+                            std::int64_t wf[2], std::int64_t wb[2],
+                            ember::BudgetState* bs, VertexSlot* ip_out,
+                            ember::GenerationDiagnostics* dg) {
+    return ember::classify_leaf(ctx, bud, tgt_face.support_index, tgt_face.bounds, true,
+                                &work.ws, oc, wf, wb, bs, ip_out, dg);
+  };
+
+  // --- 対照 1: 段 2 無効（0/0）→ exhausted, path_candidates == 64 ---
+  const CandidateBudget b00 = budget_fixed_v1();
+  ember::LeafOutcome oc0; std::int64_t wf0[2] = {0, 0}, wb0[2] = {0, 0};
+  ember::BudgetState bs0; VertexSlot ip0; ember::GenerationDiagnostics dg0;
+  const auto r0 = run_leaf(b00, &oc0, wf0, wb0, &bs0, &ip0, &dg0);
+  all = CHECK(r0.ok() && r0.value() == ember::Completion::exhausted && !oc0.published) && all;
+  all = CHECK(dg0.path_candidates == 64) && all;
+
+  // --- 対照 2: 片方だけ 0（1/0, 0/324）→ 0/0 と全計数・BudgetState が同一 ---
+  for (int mode = 0; mode < 2; ++mode) {
+    CandidateBudget b1 = b00;
+    if (mode == 0) { b1.basis_interior_candidates = 1; b1.basis_path_candidates = 0; }
+    else { b1.basis_interior_candidates = 0; b1.basis_path_candidates = 324; }
+    ember::LeafOutcome oc; std::int64_t wf[2] = {0, 0}, wb[2] = {0, 0};
+    ember::BudgetState bs; VertexSlot ip; ember::GenerationDiagnostics dg;
+    const auto rr = run_leaf(b1, &oc, wf, wb, &bs, &ip, &dg);
+    all = CHECK(rr.ok() && rr.value() == ember::Completion::exhausted && !oc.published) && all;
+    all = CHECK(dg.path_candidates == dg0.path_candidates &&
+                dg.fp_env_checks == dg0.fp_env_checks &&
+                dg.heuristic_candidates == dg0.heuristic_candidates &&
+                dg.interior_accepted == dg0.interior_accepted &&
+                dg.alternative_tries == dg0.alternative_tries &&
+                dg.trace_calls == dg0.trace_calls &&
+                same_rejections(dg, dg0) &&
+                dg.published == dg0.published &&
+                bs.interior_left == bs0.interior_left &&
+                bs.path_left == bs0.path_left) && all;
+  }
+
+  // --- 対照 3: 端点 1/39 → exhausted, path_candidates == 103 ---
+  {
+    CandidateBudget b39 = b00;
+    b39.basis_interior_candidates = 1;
+    b39.basis_path_candidates = 39;
+    ember::LeafOutcome oc; std::int64_t wf[2] = {0, 0}, wb[2] = {0, 0};
+    ember::BudgetState bs; VertexSlot ip; ember::GenerationDiagnostics dg;
+    const auto rr = run_leaf(b39, &oc, wf, wb, &bs, &ip, &dg);
+    std::printf("defining_basis(1/39): ok=%d comp=%d pub=%d path_candidates=%llu s1_left=(%d,%d)\n",
+                rr.ok() ? 1 : 0, rr.ok() ? static_cast<int>(rr.value()) : -1,
+                oc.published ? 1 : 0, static_cast<unsigned long long>(dg.path_candidates),
+                bs.interior_left, bs.path_left);
+    all = CHECK(rr.ok() && rr.value() == ember::Completion::exhausted && !oc.published) && all;
+    all = CHECK(dg.path_candidates == 103) && all;
+    all = CHECK(bs.interior_left == bs0.interior_left && bs.path_left == bs0.path_left) && all;
+  }
+
+  // --- 対照 4: 正対照 1/40 ＋ 番人 ＋ 独立 GMP 同一点・独立 WNV 判定 ---
+  {
+    CandidateBudget b40 = b00;
+    b40.basis_interior_candidates = 1;
+    b40.basis_path_candidates = 40;
+    ember::LeafOutcome oc; std::int64_t wf[2] = {-9, -9}, wb[2] = {-9, -9};
+    ember::BudgetState bs; VertexSlot ip; ember::GenerationDiagnostics dg;
+    const auto rr = run_leaf(b40, &oc, wf, wb, &bs, &ip, &dg);
+    std::printf("defining_basis(1/40): ok=%d comp=%d pub=%d path_candidates=%llu wf=(%lld,%lld) wb=(%lld,%lld) s1_left=(%d,%d)\n",
+                rr.ok() ? 1 : 0, rr.ok() ? static_cast<int>(rr.value()) : -1,
+                oc.published ? 1 : 0, static_cast<unsigned long long>(dg.path_candidates),
+                static_cast<long long>(wf[0]), static_cast<long long>(wf[1]),
+                static_cast<long long>(wb[0]), static_cast<long long>(wb[1]),
+                bs.interior_left, bs.path_left);
+    // 番人: 段 2 到達（path_candidates > 64）かつ公開（published == 1）
+    all = CHECK(rr.ok() && rr.value() == ember::Completion::classified && oc.published && dg.published == 1) && all;
+    all = CHECK(dg.path_candidates > 64 && dg.path_candidates == 104) && all;
+    all = CHECK(wf[0] == 0 && wf[1] == 0 && wb[0] == 1 && wb[1] == 0) && all;
+    all = CHECK(bs.interior_left == bs0.interior_left && bs.path_left == bs0.path_left) && all;
+    all = CHECK(ip.written()) && all;
+
+    // 独立 GMP 同一点照合（§11: 元の 3 平面を GMP へ写し、18 枚すべてを GMP で構成してガウス消去）
+    auto to_pref = [](const SupportPlane& sp) {
+      oracle::PlaneRef pr;
+      pr.a = oracle::to_mpz(sp.a());
+      pr.b = oracle::to_mpz(sp.b());
+      pr.c = oracle::to_mpz(sp.c());
+      pr.d = oracle::to_mpz(sp.d());
+      return pr;
+    };
+    const oracle::PlaneRef gr[3] = {
+        to_pref(pools.supports[r0_idx]),
+        to_pref(pools.supports[r1_idx]),
+        to_pref(pools.supports[r2_idx])};
+    const auto ref_q = oracle::solve_intersection(gr[0], gr[1], gr[2]);
+    all = CHECK(ref_q.has_value()) && all;
+    if (ref_q.has_value()) {
+      const int pairs[3][3] = {{0, 1, 2}, {0, 2, 1}, {1, 2, 0}};
+      const int coeffs[6][2] = {{1, 1}, {1, -1}, {2, 1}, {2, -1}, {1, 2}, {1, -2}};
+      int verified_18 = 0;
+      for (int pi = 0; pi < 3; ++pi) {
+        for (int ci = 0; ci < 6; ++ci) {
+          const oracle::PlaneRef& pi_ref = gr[pairs[pi][0]];
+          const oracle::PlaneRef& pj_ref = gr[pairs[pi][1]];
+          const oracle::PlaneRef& pk_ref = gr[pairs[pi][2]];
+          oracle::PlaneRef alt;
+          auto lin = [&](const oracle::Z& u, const oracle::Z& v, oracle::Z* dst) {
+            oracle::Z t1, t2;
+            mpz_mul_si(t1.v, u.v, coeffs[ci][0]);
+            mpz_mul_si(t2.v, v.v, coeffs[ci][1]);
+            mpz_add(dst->v, t1.v, t2.v);
+          };
+          lin(pi_ref.a, pj_ref.a, &alt.a);
+          lin(pi_ref.b, pj_ref.b, &alt.b);
+          lin(pi_ref.c, pj_ref.c, &alt.c);
+          lin(pi_ref.d, pj_ref.d, &alt.d);
+          const auto q_alt = oracle::solve_intersection(pi_ref, pk_ref, alt);
+          bool eq = q_alt.has_value();
+          if (eq) {
+            for (int ax = 0; ax < 3; ++ax)
+              if (mpq_cmp((*q_alt)[ax].v, (*ref_q)[ax].v) != 0) eq = false;
+          }
+          all = CHECK(eq) && all;
+          if (eq) ++verified_18;
+        }
+      }
+      all = CHECK(verified_18 == 18) && all;
+    }
+
+    // 独立 WNV 照合（§11: 公開した内点から支持法線 ±1/1000 ずらした点の元の箱 A/B への包含）
+    if (ip.written()) {
+      const HomogeneousPoint& hp = ip.point();
+      const oracle::Z hx[3] = {oracle::to_mpz(hp.x1()), oracle::to_mpz(hp.x2()), oracle::to_mpz(hp.x3())};
+      const oracle::Z hw = oracle::to_mpz(hp.x4());
+      oracle::Q pt[3];
+      for (int ax = 0; ax < 3; ++ax) {
+        mpq_set_num(pt[ax].v, hx[ax].v);
+        mpq_set_den(pt[ax].v, hw.v);
+        mpq_canonicalize(pt[ax].v);
+      }
+      // 対象面の支持平面法線は +x 方向（x=1）であることを独立確認
+      const oracle::PlaneRef tsp = to_pref(pools.supports[tgt_face.support_index]);
+      all = CHECK(mpz_sgn(tsp.a.v) > 0 && mpz_sgn(tsp.b.v) == 0 && mpz_sgn(tsp.c.v) == 0) && all;
+      auto in_box = [](const oracle::Q q[3], int x0, int y0, int z0, int x1, int y1, int z1) {
+        const int lo[3] = {x0, y0, z0}, hi[3] = {x1, y1, z1};
+        for (int ax = 0; ax < 3; ++ax) {
+          oracle::Q ql, qh;
+          mpq_set_si(ql.v, lo[ax], 1);
+          mpq_set_si(qh.v, hi[ax], 1);
+          if (!(mpq_cmp(q[ax].v, ql.v) > 0 && mpq_cmp(q[ax].v, qh.v) < 0)) return 0;
+        }
+        return 1;
+      };
+      oracle::Q eps;
+      mpq_set_si(eps.v, 1, 1000);
+      oracle::Q pf[3] = {pt[0], pt[1], pt[2]}, pb[3] = {pt[0], pt[1], pt[2]};
+      mpq_add(pf[0].v, pf[0].v, eps.v);
+      mpq_sub(pb[0].v, pb[0].v, eps.v);
+      const int exp_wf0 = in_box(pf, -1, -1, -1, 1, 1, 1);
+      const int exp_wf1 = in_box(pf, 0, 0, 0, 2, 2, 2);
+      const int exp_wb0 = in_box(pb, -1, -1, -1, 1, 1, 1);
+      const int exp_wb1 = in_box(pb, 0, 0, 0, 2, 2, 2);
+      all = CHECK(wf[0] == exp_wf0 && wf[1] == exp_wf1 && wb[0] == exp_wb0 && wb[1] == exp_wb1) && all;
+    }
+  }
+
+  // --- 対照 5: 既存成功葉の非回帰（0/0 と 1/324 で WNV・BudgetState・全診断が完全一致）---
+  {
+    std::vector<RawTri> da, db;
+    box_tris(0, 0, 0, 2, 2, 2, &da);
+    box_tris(4, 4, 4, 6, 6, 6, &db);
+    std::vector<ember::TriangleInput> qda, qdb;
+    int bad_d = -1;
+    all = CHECK(quantize_mesh(tr, da, &qda, &bad_d) == QuantizeError::ok) && all;
+    all = CHECK(quantize_mesh(tr, db, &qdb, &bad_d) == QuantizeError::ok) && all;
+    ember::MeshInput DA{qda.data(), static_cast<int>(qda.size())};
+    ember::MeshInput DB{qdb.data(), static_cast<int>(qdb.size())};
+    BooleanArena d_arena;
+    ArenaError dae = ArenaError::bad_limits;
+    all = CHECK(BooleanArena::create(lim, &d_arena, &dae)) && all;
+    ember::PlanePools dp; ember::BooleanWork dw; ember::OutputSoup dout;
+    d_arena.bind(&dp, &dw, &dout);
+    ember::Box dbox; ember::DefinedPoint dref;
+    auto db_r = ember::boolean_build(DA, DB, &dp, &dw, &dbox, &dref);
+    all = CHECK(db_r.ok()) && all;
+    if (db_r.ok()) {
+      dw.ws.store.planes = dp.supports;
+      dw.ws.store.prefix_count = dp.support_count;
+      dw.ws.store.used = dp.support_count;
+      dw.ws.store.capacity = dp.support_capacity;
+      ember::PlaneArrays dpl{dp.edges, dp.supports};
+      ember::Soup dsoup{dw.soup_faces, db_r.value(), ember::kBoolDim};
+      std::int64_t dwref[2] = {0, 0};
+      ember::LocalContext dctx{dsoup, dpl, dbox, dref, dwref, ember::kBoolDim};
+      CandidateBudget b_off = b00, b_on = b00;
+      b_on.basis_interior_candidates = 1; b_on.basis_path_candidates = 324;
+      ember::LeafOutcome o1, o2; std::int64_t wf1[2], wb1[2], wf2[2], wb2[2];
+      ember::BudgetState bs1, bs2; ember::GenerationDiagnostics dg1, dg2;
+      const auto r1 = ember::classify_leaf(dctx, b_off, dsoup.faces[0].support_index,
+                                           dsoup.faces[0].bounds, true, &dw.ws, &o1, wf1, wb1, &bs1, nullptr, &dg1);
+      const auto r2 = ember::classify_leaf(dctx, b_on, dsoup.faces[0].support_index,
+                                           dsoup.faces[0].bounds, true, &dw.ws, &o2, wf2, wb2, &bs2, nullptr, &dg2);
+      all = CHECK(r1.ok() && r2.ok() && o1.published && o2.published) && all;
+      all = CHECK(wf1[0] == wf2[0] && wf1[1] == wf2[1] && wb1[0] == wb2[0] && wb1[1] == wb2[1]) && all;
+      all = CHECK(bs1.interior_left == bs2.interior_left && bs1.path_left == bs2.path_left &&
+                  dg1.path_candidates == dg2.path_candidates &&
+                  dg1.interior_accepted == dg2.interior_accepted &&
+                  dg1.alternative_tries == dg2.alternative_tries &&
+                  dg1.trace_calls == dg2.trace_calls &&
+                  same_rejections(dg1, dg2) &&
+                  dg1.published == dg2.published) && all;
+    }
+  }
+
+  // --- 対照 6: 表現不能な代替平面（法線 N 付近）は誤りにせず予算も消費しない ---
+  {
+    const int saved_prefix = work.ws.store.prefix_count;
+    const int saved_used = work.ws.store.used;
+    ember::NormalComp nmax;
+    ember::BoundedInt<2> c2;
+    all = CHECK(ember::NormalComp::try_from_i64(ember::kNormalLimitN, nmax)) && all;
+    all = CHECK(ember::BoundedInt<2>::try_from_i64(2, c2)) && all;
+    const ember::NormalComp nneg = ember::neg(nmax);
+    const ember::NormalComp zero;
+    const ember::PlaneOffset d0;
+    const ember::BoundedInt<57> d2n = ember::mul(nneg, c2);
+    auto p_nr0 = ember::Entry::make_plane(nmax, zero, zero, d0);
+    auto p_nr1 = ember::Entry::make_plane(zero, nneg, zero, d2n);
+    all = CHECK(p_nr0.ok() && p_nr1.ok()) && all;
+    if (p_nr0.ok() && p_nr1.ok()) {
+      const int nr0 = d::store_push(&work.ws, p_nr0.value());
+      const int nr1 = d::store_push(&work.ws, p_nr1.value());
+      work.ws.store.prefix_count = work.ws.store.used;
+      ember::DefinedPoint big_ref;
+      big_ref.def[0] = nr0; big_ref.def[1] = nr1; big_ref.def[2] = r2_idx;
+      all = CHECK(d::make_point(&work.ws, nr0, nr1, r2_idx, &big_ref.slot)) && all;
+      ember::LocalContext nr_ctx = ctx;
+      nr_ctx.reference = big_ref;
+      // 組 (0,1) の係数 (2,1),(2,-1),(1,2),(1,-2) は 2*N > N で out_of_range → 棄却かつ非消費。
+      // 予算 37 は (1,1) の 18 + (1,-1) の 18 + 組 (0,2) の (1,1) の 1 件 = 37 でちょうど尽きる。
+      CandidateBudget b_nr = b00;
+      b_nr.basis_interior_candidates = 1;
+      b_nr.basis_path_candidates = 37;
+      ember::LeafOutcome oc; std::int64_t wf[2] = {0, 0}, wb[2] = {0, 0};
+      ember::BudgetState bs; ember::GenerationDiagnostics dg;
+      const auto rr = ember::classify_leaf(nr_ctx, b_nr, tgt_face.support_index, tgt_face.bounds, true,
+                                           &work.ws, &oc, wf, wb, &bs, nullptr, &dg);
+      const int kNR = static_cast<int>(ember::RejectReason::not_representable);
+      all = CHECK(rr.ok() && rr.value() == ember::Completion::exhausted && !oc.published) && all;
+      all = CHECK(dg.path_candidates == 64 + 37) && all;
+      all = CHECK(dg.rejections[kNR] == dg0.rejections[kNR] + 4) && all;
+    }
+    work.ws.store.prefix_count = saved_prefix;
+    work.ws.store.used = saved_used;
+  }
+
+  // --- 対照 7: 負の段 2 予算は budget_sane が invalid_input で拒否 ---
+  {
+    CandidateBudget bn1 = b00; bn1.basis_interior_candidates = -1;
+    CandidateBudget bn2 = b00; bn2.basis_path_candidates = -1;
+    ember::LeafOutcome oc; std::int64_t wf[2], wb[2]; ember::BudgetState bs; ember::GenerationDiagnostics dg;
+    all = CHECK(run_leaf(bn1, &oc, wf, wb, &bs, nullptr, &dg).has_error(GenerationError::invalid_input)) && all;
+    all = CHECK(run_leaf(bn2, &oc, wf, wb, &bs, nullptr, &dg).has_error(GenerationError::invalid_input)) && all;
+  }
+
+  // --- 参考観測（非ゲート・§10/§11）: 形 1 全体（A=[-1,1]^3 ∪ B=[0,2]^3, L=12, D=4）---
+  {
+    // fixed-v1（0/0）で既存 exhausted_leaf が維持されることだけはゲートで確認
+    ember::PlanePools wp; ember::BooleanWork ww; ember::OutputSoup wo; ember::CellWork wcw;
+    arena.bind(&wp, &ww, &wo); arena.bind_cells(&wcw);
+    ember::BooleanDiagnostics wbd; ember::CellDiagnostics wcd; ember::CellFailure wcf;
+    const auto r_off = ember::whole_execute(A, B, ember::BoolOp::unite, ember::BooleanPass::count,
+                                            arena.cell_limits(), b00, &wp, &ww, &wcw, &wo, &wbd, &wcd, &wcf);
+    all = CHECK(!r_off.ok() && r_off.has_error(ember::CellError::leaf_failed) &&
+                wcf.has_bool && wcf.boolean_error == ember::BooleanError::exhausted_leaf) && all;
+
+    // 明示予算 1/324 および 4/324 での形 1 全体の観測（通ることは事前期待にしない）
+    for (int bi : {1, 4}) {
+      CandidateBudget b_obs = b00;
+      b_obs.basis_interior_candidates = bi;
+      b_obs.basis_path_candidates = 324;
+      arena.bind(&wp, &ww, &wo); arena.bind_cells(&wcw);
+      ember::BooleanDiagnostics obd; ember::CellDiagnostics ocd; ember::CellFailure ocf;
+      const auto r_obs = ember::whole_execute(A, B, ember::BoolOp::unite, ember::BooleanPass::count,
+                                              arena.cell_limits(), b_obs, &wp, &ww, &wcw, &wo, &obd, &ocd, &ocf);
+      std::printf("defining_basis_whole(%d/324): ok=%d polys=%d bounds=%d cells=%lld leaves=%lld splits=%lld fail_err=%s depth=%d frags=%d\n",
+                  bi, r_obs.ok() ? 1 : 0, wo.poly_count, wo.bound_count,
+                  ocd.cells, ocd.leaves, ocd.splits,
+                  r_obs.ok() ? "none" : cell_error_name(cell_error_of(r_obs)),
+                  ocf.depth, ocf.fragments);
+    }
+  }
+
+  if (all) bump("tool_defining_basis_limited");
+}
+
 // ---- TP3: 斜面の有理切断を、期待有理面領域で照合する ---------------------------
 //
 // ★ A = 箱 [0,8]^3、B = 断面が菱形 (4,1),(7,4),(4,7),(1,4) の角柱（z は -2..10）。
@@ -2701,6 +3151,7 @@ const char* const required[] = {
     "tool_arena_general_bind",    "tool_arena_output_limit",
     "tool_arena_general_cell",   "tool_cells_regions",
     "tool_cells_limits",          "tool_cells_exit_map",
+    "tool_defining_basis_limited",
     "tool_e2e_union",
     "tool_deterministic",         "tool_e2e_empty_is_success",
     "tool_e2e_subtract",          "tool_dry_run_writes_nothing",
@@ -2737,8 +3188,9 @@ int main() {
   t_empty_both_inputs();
   t_regions_three_ops();
   t_cells_regions();      // ★ ⑦ セル木の通し検証
-  t_cells_limits();       // ★ ⑤ 資源上限の負の対照
-  t_cells_exit_map();     // ★ ⑤⑥ 失敗 → 終了値の写しと元原因の引継ぎ
+  t_cells_limits();              // ★ ⑤ 資源上限の負の対照
+  t_cells_exit_map();            // ★ ⑤⑥ 失敗 → 終了値の写しと元原因の引継ぎ
+  t_defining_basis_limited();    // ★ Track B: 同一点定義 3 平面の選び直し限定検証
   t_regions_slanted();
   t_regions_negative();
   t_judge_union();
@@ -2753,9 +3205,9 @@ int main() {
   // ★ 名簿そのものが縮んでいないこと（名簿を空にすれば無検査で緑になる）
   {
     const std::size_t required_n = sizeof(required) / sizeof(required[0]);
-    if (required_n < 40) {
+    if (required_n < 41) {
       ++g_failures;
-      std::printf("ROSTER FAIL: required の件数 %zu < 40\n", required_n);
+      std::printf("ROSTER FAIL: required の件数 %zu < 41\n", required_n);
     }
   }
   for (const char* name : required)
