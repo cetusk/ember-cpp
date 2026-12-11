@@ -45,7 +45,7 @@ jobs:
           with ember_py.Session(use_gpu=False, threads=2) as s:
               r = s.boolean(v, t, v + np.array([1.0, 0.0, 0.0]), t, op='unite', want_esoup=True)
               assert r.tris.shape[0] >= 12 and r.esoup is not None
-              r2 = s.boolean_esoup(r.esoup, v + np.array([2.0, 0.0, 0.0]), t, op='subtract', want_esoup=True)
+              r2 = s.boolean_esoup(r.esoup, 0.5 * v + np.array([0.5, 0.5, 0.5]), t, op='subtract', want_esoup=True)
               assert r2.tris.shape[0] >= 12 and r2.esoup is not None
               rm = s.multi_boolean([(v, t), (v + np.array([1.0, 0.0, 0.0]), t), (v + np.array([0.0, 1.0, 0.0]), t)], op='unite')
               assert rm.tris.shape[0] >= 12
