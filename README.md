@@ -78,10 +78,10 @@ Run exact Boolean, Iterated CSG, multi-input WNV, or Python warm-session calls:
 ```python
 import ember_py  # PYTHONPATH=python, EMBER_API_LIB=./build-cuda/libember_api.so
 
-with ember_py.Session(threads=8, use_gpu=True) as sess:
-    r1 = sess.boolean_mesh("unite", verts_a, tris_a, verts_b, tris_b, want_esoup=True, want_mesh=True)
-    r2 = sess.boolean_esoup("subtract", r1.esoup, verts_c, tris_c, want_mesh=True)
-    # r2.vertices (N,3) float64, r2.triangles (M,3) int32, r2.orig_face_id / r2.mesh_id / r2.flipped
+with ember_py.Session(use_gpu=True, threads=8) as sess:
+    r1 = sess.boolean(verts_a, tris_a, verts_b, tris_b, op="unite", want_esoup=True)
+    r2 = sess.boolean_esoup(r1.esoup, verts_c, tris_c, op="subtract", want_esoup=True)
+    # r2.verts (N,3) float64, r2.tris (M,3) int32, r2.orig_ids / r2.mesh_ids / r2.attr_ids / r2.flipped
 ```
 
 ---

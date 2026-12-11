@@ -10,7 +10,7 @@ on:
 jobs:
   linux-cpu:
     name: Linux Release + CTest + Repro Suite
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -18,10 +18,11 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build libgmp-dev
+          sudo apt-get install -y ninja-build libgmp-dev python3-numpy
 
       - name: Configure & Build (CPU + API, -Wall -Wextra -ffp-contract=off)
         run: |
+          set -o pipefail
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DEMBER_BUILD_TOOL=ON -DEMBER_BUILD_API=ON -DEMBER_ENABLE_CUDA=OFF
           cmake --build build -j 2>&1 | tee build.log
           if grep -qi "warning:" build.log; then
@@ -37,7 +38,6 @@ jobs:
 
       - name: Run Python Binding Smoke Test
         run: |
-          python3 -m pip install --quiet numpy
           PYTHONPATH=python EMBER_API_LIB=./build/libember_api.so python3 -c "
           import numpy as np, ember_py
           v = np.array([[0,0,0],[2,0,0],[2,2,0],[0,2,0],[0,0,2],[2,0,2],[2,2,2],[0,2,2]], dtype=np.float64)
@@ -45,7 +45,11 @@ jobs:
           with ember_py.Session(use_gpu=False, threads=2) as s:
               r = s.boolean(v, t, v + np.array([1.0, 0.0, 0.0]), t, op='unite', want_esoup=True)
               assert r.tris.shape[0] >= 12 and r.esoup is not None
-          print('ember_py CI smoke PASS:', r.tris.shape[0], 'tris')
+              r2 = s.boolean_esoup(r.esoup, v + np.array([2.0, 0.0, 0.0]), t, op='subtract', want_esoup=True)
+              assert r2.tris.shape[0] >= 12 and r2.esoup is not None
+              rm = s.multi_boolean([(v, t), (v + np.array([1.0, 0.0, 0.0]), t), (v + np.array([0.0, 1.0, 0.0]), t)], op='unite')
+              assert rm.tris.shape[0] >= 12
+          print('ember_py CI smoke PASS:', r.tris.shape[0], r2.tris.shape[0], rm.tris.shape[0], 'tris')
           "
 
   windows-msvc-smoke:
