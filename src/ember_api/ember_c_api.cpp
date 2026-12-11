@@ -1,14 +1,17 @@
 #include "ember_c_api.h"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ember_tool/arena.hpp"
@@ -27,9 +30,32 @@ struct EmberSession {
   bool use_gpu = false;
   int num_threads = 1;
   std::string gpu_name;
+  std::mutex arena_mu;
+  bool has_cached_arena = false;
+  ember_tool::ArenaLimits cached_lim{};
+  ember_tool::BooleanArena cached_arena;
 };
 
 namespace {
+
+bool arena_limits_compatible(const ember_tool::ArenaLimits& cached,
+                             const ember_tool::ArenaLimits& want) {
+  const bool c_cells = (cached.max_cells > 0);
+  const bool w_cells = (want.max_cells > 0);
+  if (c_cells != w_cells) return false;
+  if (cached.max_faces < want.max_faces) return false;
+  if (cached.max_bounds_per_face != want.max_bounds_per_face) return false;
+  if (cached.defer_leaf_bsp != want.defer_leaf_bsp) return false;
+  if (cached.extra_supports < want.extra_supports || cached.extra_edges < want.extra_edges)
+    return false;
+  if (!w_cells) return true;
+  return cached.max_depth == want.max_depth && cached.leaf_threshold == want.leaf_threshold &&
+         cached.max_leaf_fragments == want.max_leaf_fragments &&
+         cached.max_cells >= want.max_cells &&
+         static_cast<long long>(cached.max_cells) <= static_cast<long long>(want.max_cells) * 4LL &&
+         cached.max_fragments_total >= want.max_fragments_total &&
+         cached.max_bounds_total >= want.max_bounds_total;
+}
 
 using Clock = std::chrono::steady_clock;
 
@@ -89,139 +115,232 @@ bool raw_mesh_to_raw_tris(const EmberRawMesh& m, std::vector<ember_tool::RawTri>
   return true;
 }
 
-template <typename T>
-T* alloc_copy_vec(const std::vector<T>& v) {
-  if (v.empty()) return nullptr;
-  T* ptr = static_cast<T*>(std::malloc(v.size() * sizeof(T)));
-  if (ptr == nullptr) return nullptr;
-  std::memcpy(ptr, v.data(), v.size() * sizeof(T));
-  return ptr;
-}
-
 // Directly extract fan-triangulated float64 mesh + exact face provenance from OutputSoup + PlanePools.
+// Parallelizes exact homogeneous vertex enumeration across `num_threads` while preserving exact
+// deterministic polygon ordering (100% bit-identical to serial extraction).
 bool extract_mesh_from_soup(const ember::OutputSoup& out, const ember::PlanePools& pools,
                             const ember_tool::Transform& tr, int faces_a, const int32_t* attrs_a,
                             int count_a, const int32_t* attrs_b, int count_b,
-                            const ember::OutputFaceMeta* meta_arr, int meta_count,
+                            const ember::OutputFaceMeta* meta_arr, int meta_count, int num_threads,
                             EmberMeshResult* res, const char** err_out) {
   const double sd = static_cast<double>(tr.scale);
   if (!(sd > 0.0)) {
     *err_out = "invalid transform scale";
     return false;
   }
+  if (out.poly_count <= 0) {
+    res->num_verts = 0;
+    res->num_tris = 0;
+    return true;
+  }
   int max_b = 16;
   for (int i = 0; i < out.poly_count; ++i) {
     if (out.polys[i].bounds_count > max_b) max_b = out.polys[i].bounds_count;
   }
-  std::vector<ember::VertexSlot> vwork(static_cast<std::size_t>(max_b), ember::VertexSlot());
 
-  std::vector<double> verts;
-  std::vector<int32_t> tris;
-  std::vector<int32_t> mesh_ids;
-  std::vector<int64_t> orig_ids;
-  std::vector<int32_t> attr_ids;
-  std::vector<uint8_t> flipped;
-  verts.reserve(static_cast<std::size_t>(out.poly_count) * 9u);
-  tris.reserve(static_cast<std::size_t>(out.poly_count) * 3u);
-  mesh_ids.reserve(static_cast<std::size_t>(out.poly_count));
-  orig_ids.reserve(static_cast<std::size_t>(out.poly_count));
-  attr_ids.reserve(static_cast<std::size_t>(out.poly_count));
-  flipped.reserve(static_cast<std::size_t>(out.poly_count));
+  struct ChunkBuf {
+    std::vector<double> verts;
+    std::vector<int32_t> tris;
+    std::vector<int32_t> mesh_ids;
+    std::vector<int64_t> orig_ids;
+    std::vector<int32_t> attr_ids;
+    std::vector<uint8_t> flipped;
+    const char* err = nullptr;
+    bool ok = true;
+  };
 
-  for (int i = 0; i < out.poly_count; ++i) {
-    const ember::OutputPolygon& p = out.polys[i];
-    ember::PolygonBounds pb;
-    pb.kind = &out.bound_kind[p.bounds_begin];
-    pb.index = &out.bound_index[p.bounds_begin];
-    pb.edges = pools.edges;
-    pb.supports = pools.supports;
-    pb.count = p.bounds_count;
-    auto vr = ember::enumerate_vertices(pools.supports[p.support_index], pb, vwork.data(), max_b);
-    if (!vr.ok() || vr.value() < 3) {
-      *err_out = "enumerate_vertices failed on output polygon";
-      return false;
-    }
-    const int n = vr.value();
-    constexpr std::size_t kI32Max = 0x7fffffffu;
-    const std::size_t cur_verts = verts.size() / 3u;
-    const std::size_t cur_tris = tris.size() / 3u;
-    if (static_cast<std::size_t>(n) > kI32Max - cur_verts ||
-        static_cast<std::size_t>(n - 2) > kI32Max - cur_tris) {
-      *err_out = "output mesh exceeds 32-bit vertex/triangle index limit";
-      return false;
-    }
-    const int32_t base_v = static_cast<int32_t>(cur_verts);
-    for (int k = 0; k < n; ++k) {
-      const ember::HomogeneousPoint& h = vwork[static_cast<std::size_t>(k)].point();
-      const double x4 = ember_tool::detail::limbs_to_double(h.x4());
-      if (x4 == 0.0) {
-        *err_out = "zero homogeneous denominator";
-        return false;
-      }
-      const double xs[3] = {ember_tool::detail::limbs_to_double(h.x1()),
-                            ember_tool::detail::limbs_to_double(h.x2()),
-                            ember_tool::detail::limbs_to_double(h.x3())};
-      for (int c = 0; c < 3; ++c) {
-        const double coord = (xs[c] / x4) / sd + tr.origin[c];
-        if (!std::isfinite(coord)) {
-          *err_out = "non-finite output vertex";
-          return false;
+  const int workers = (num_threads > 1 && out.poly_count >= 512)
+                          ? ((num_threads < out.poly_count) ? num_threads : out.poly_count)
+                          : 1;
+  std::vector<ChunkBuf> chunks(static_cast<std::size_t>(workers));
+  std::atomic<bool> any_err(false);
+
+  auto run_chunk = [&](int wid) {
+    ChunkBuf& cb = chunks[static_cast<std::size_t>(wid)];
+    try {
+      const int p0 = static_cast<int>((static_cast<long long>(out.poly_count) * wid) / workers);
+      const int p1 =
+          static_cast<int>((static_cast<long long>(out.poly_count) * (wid + 1)) / workers);
+      const std::size_t est = static_cast<std::size_t>(p1 - p0);
+      cb.verts.reserve(est * 9u);
+      cb.tris.reserve(est * 3u);
+      cb.mesh_ids.reserve(est);
+      cb.orig_ids.reserve(est);
+      cb.attr_ids.reserve(est);
+      cb.flipped.reserve(est);
+      std::vector<ember::VertexSlot> vwork(static_cast<std::size_t>(max_b), ember::VertexSlot());
+
+      for (int i = p0; i < p1; ++i) {
+        if ((i & 255) == 0 && any_err.load(std::memory_order_relaxed)) {
+          cb.ok = false;
+          return;
         }
-        verts.push_back(coord);
-      }
-    }
+        const ember::OutputPolygon& p = out.polys[i];
+        ember::PolygonBounds pb;
+        pb.kind = &out.bound_kind[p.bounds_begin];
+        pb.index = &out.bound_index[p.bounds_begin];
+        pb.edges = pools.edges;
+        pb.supports = pools.supports;
+        pb.count = p.bounds_count;
+        auto vr = ember::enumerate_vertices(pools.supports[p.support_index], pb, vwork.data(), max_b);
+        if (!vr.ok() || vr.value() < 3) {
+          cb.err = "enumerate_vertices failed on output polygon";
+          cb.ok = false;
+          any_err.store(true, std::memory_order_release);
+          return;
+        }
+        const int n = vr.value();
+        constexpr std::size_t kI32Max = 0x7fffffffu;
+        const std::size_t cur_verts = cb.verts.size() / 3u;
+        const std::size_t cur_tris = cb.tris.size() / 3u;
+        if (static_cast<std::size_t>(n) > kI32Max - cur_verts ||
+            static_cast<std::size_t>(n - 2) > kI32Max - cur_tris) {
+          cb.err = "output mesh exceeds 32-bit vertex/triangle index limit";
+          cb.ok = false;
+          any_err.store(true, std::memory_order_release);
+          return;
+        }
+        const int32_t base_v = static_cast<int32_t>(cur_verts);
+        for (int k = 0; k < n; ++k) {
+          const ember::HomogeneousPoint& h = vwork[static_cast<std::size_t>(k)].point();
+          const double x4 = ember_tool::detail::limbs_to_double(h.x4());
+          if (x4 == 0.0) {
+            cb.err = "zero homogeneous denominator";
+            cb.ok = false;
+            any_err.store(true, std::memory_order_release);
+            return;
+          }
+          const double xs[3] = {ember_tool::detail::limbs_to_double(h.x1()),
+                                ember_tool::detail::limbs_to_double(h.x2()),
+                                ember_tool::detail::limbs_to_double(h.x3())};
+          for (int c = 0; c < 3; ++c) {
+            const double coord = (xs[c] / x4) / sd + tr.origin[c];
+            if (!std::isfinite(coord)) {
+              cb.err = "non-finite output vertex";
+              cb.ok = false;
+              any_err.store(true, std::memory_order_release);
+              return;
+            }
+            cb.verts.push_back(coord);
+          }
+        }
 
-    int32_t mid = 0;
-    int64_t oid = 0;
-    int32_t aid = 0;
-    uint8_t flp = static_cast<uint8_t>(p.support_index & 1);
-    if (meta_arr != nullptr && i < meta_count) {
-      mid = meta_arr[i].mesh_id;
-      oid = meta_arr[i].orig_face_id;
-      aid = meta_arr[i].attr_id;
-      flp = meta_arr[i].flipped;
-    } else {
-      const int gfid = p.support_index / 2;
-      if (gfid < faces_a) {
-        mid = 0;
-        oid = gfid;
-        if (attrs_a != nullptr && gfid >= 0 && gfid < count_a) aid = attrs_a[gfid];
-      } else {
-        mid = 1;
-        oid = gfid - faces_a;
-        if (attrs_b != nullptr && oid >= 0 && oid < count_b) aid = attrs_b[oid];
-      }
-    }
+        int32_t mid = 0;
+        int64_t oid = 0;
+        int32_t aid = 0;
+        uint8_t flp = static_cast<uint8_t>(p.support_index & 1);
+        if (meta_arr != nullptr && i < meta_count) {
+          mid = meta_arr[i].mesh_id;
+          oid = meta_arr[i].orig_face_id;
+          aid = meta_arr[i].attr_id;
+          flp = meta_arr[i].flipped;
+        } else {
+          const int gfid = p.support_index / 2;
+          if (gfid < faces_a) {
+            mid = 0;
+            oid = gfid;
+            if (attrs_a != nullptr && gfid >= 0 && gfid < count_a) aid = attrs_a[gfid];
+          } else {
+            mid = 1;
+            oid = gfid - faces_a;
+            if (attrs_b != nullptr && oid >= 0 && oid < count_b) aid = attrs_b[oid];
+          }
+        }
 
-    for (int k = 1; k + 1 < n; ++k) {
-      tris.push_back(base_v);
-      tris.push_back(base_v + k);
-      tris.push_back(base_v + k + 1);
-      mesh_ids.push_back(mid);
-      orig_ids.push_back(oid);
-      attr_ids.push_back(aid);
-      flipped.push_back(flp);
+        for (int k = 1; k + 1 < n; ++k) {
+          cb.tris.push_back(base_v);
+          cb.tris.push_back(base_v + k);
+          cb.tris.push_back(base_v + k + 1);
+          cb.mesh_ids.push_back(mid);
+          cb.orig_ids.push_back(oid);
+          cb.attr_ids.push_back(aid);
+          cb.flipped.push_back(flp);
+        }
+      }
+    } catch (...) {
+      cb.err = "out of memory during mesh extraction";
+      cb.ok = false;
+      any_err.store(true, std::memory_order_release);
+    }
+  };
+
+  if (workers <= 1) {
+    run_chunk(0);
+  } else {
+    std::vector<std::thread> threads;
+    {
+      ember_tool::detail_run::ThreadJoiner joiner{threads};
+      threads.reserve(static_cast<std::size_t>(workers));
+      for (int w = 0; w < workers; ++w) threads.emplace_back(run_chunk, w);
     }
   }
 
-  const int32_t nverts = static_cast<int32_t>(verts.size() / 3u);
-  const int32_t ntris = static_cast<int32_t>(tris.size() / 3u);
-  res->verts = alloc_copy_vec(verts);
-  res->tris = alloc_copy_vec(tris);
-  res->tri_mesh_ids = alloc_copy_vec(mesh_ids);
-  res->tri_orig_ids = alloc_copy_vec(orig_ids);
-  res->tri_attr_ids = alloc_copy_vec(attr_ids);
-  res->tri_flipped = alloc_copy_vec(flipped);
-  if ((nverts > 0 && res->verts == nullptr) ||
-      (ntris > 0 && (res->tris == nullptr || res->tri_mesh_ids == nullptr ||
-                     res->tri_orig_ids == nullptr || res->tri_attr_ids == nullptr ||
-                     res->tri_flipped == nullptr))) {
+  for (int w = 0; w < workers; ++w) {
+    if (!chunks[static_cast<std::size_t>(w)].ok) {
+      *err_out = chunks[static_cast<std::size_t>(w)].err
+                     ? chunks[static_cast<std::size_t>(w)].err
+                     : "mesh extraction failed";
+      return false;
+    }
+  }
+
+  constexpr std::size_t kI32Max = 0x7fffffffu;
+  std::size_t tot_verts = 0;
+  std::size_t tot_tris = 0;
+  for (int w = 0; w < workers; ++w) {
+    const std::size_t cv = chunks[static_cast<std::size_t>(w)].verts.size() / 3u;
+    const std::size_t ct = chunks[static_cast<std::size_t>(w)].tris.size() / 3u;
+    if (cv > kI32Max - tot_verts || ct > kI32Max - tot_tris) {
+      *err_out = "output mesh exceeds 32-bit vertex/triangle index limit";
+      return false;
+    }
+    tot_verts += cv;
+    tot_tris += ct;
+  }
+
+  if (tot_verts > 0) {
+    res->verts = static_cast<double*>(std::malloc(tot_verts * 3u * sizeof(double)));
+  }
+  if (tot_tris > 0) {
+    res->tris = static_cast<int32_t*>(std::malloc(tot_tris * 3u * sizeof(int32_t)));
+    res->tri_mesh_ids = static_cast<int32_t*>(std::malloc(tot_tris * sizeof(int32_t)));
+    res->tri_orig_ids = static_cast<int64_t*>(std::malloc(tot_tris * sizeof(int64_t)));
+    res->tri_attr_ids = static_cast<int32_t*>(std::malloc(tot_tris * sizeof(int32_t)));
+    res->tri_flipped = static_cast<uint8_t*>(std::malloc(tot_tris * sizeof(uint8_t)));
+  }
+  if ((tot_verts > 0 && res->verts == nullptr) ||
+      (tot_tris > 0 && (res->tris == nullptr || res->tri_mesh_ids == nullptr ||
+                        res->tri_orig_ids == nullptr || res->tri_attr_ids == nullptr ||
+                        res->tri_flipped == nullptr))) {
     ember_mesh_result_free(res);
     *err_out = "out of memory allocating result buffers";
     return false;
   }
-  res->num_verts = nverts;
-  res->num_tris = ntris;
+
+  std::size_t v_off = 0;
+  std::size_t t_off = 0;
+  for (int w = 0; w < workers; ++w) {
+    const ChunkBuf& cb = chunks[static_cast<std::size_t>(w)];
+    const std::size_t cv = cb.verts.size() / 3u;
+    const std::size_t ct = cb.tris.size() / 3u;
+    if (cv > 0) {
+      std::memcpy(res->verts + v_off * 3u, cb.verts.data(), cb.verts.size() * sizeof(double));
+    }
+    if (ct > 0) {
+      const int32_t vb = static_cast<int32_t>(v_off);
+      for (std::size_t k = 0; k < cb.tris.size(); ++k) {
+        res->tris[t_off * 3u + k] = cb.tris[k] + vb;
+      }
+      std::memcpy(res->tri_mesh_ids + t_off, cb.mesh_ids.data(), ct * sizeof(int32_t));
+      std::memcpy(res->tri_orig_ids + t_off, cb.orig_ids.data(), ct * sizeof(int64_t));
+      std::memcpy(res->tri_attr_ids + t_off, cb.attr_ids.data(), ct * sizeof(int32_t));
+      std::memcpy(res->tri_flipped + t_off, cb.flipped.data(), ct * sizeof(uint8_t));
+    }
+    v_off += cv;
+    t_off += ct;
+  }
+  res->num_verts = static_cast<int32_t>(tot_verts);
+  res->num_tris = static_cast<int32_t>(tot_tris);
   return true;
 }
 
@@ -326,7 +445,8 @@ EMBER_API int ember_session_boolean_mesh(
       return out->exit_code;
     }
 
-    const int lt = (leaf_threshold > 0) ? leaf_threshold : ember_tool::kDefaultCliLeafThreshold;
+    const bool auto_lt = (leaf_threshold < 0);
+    const int lt_init = (leaf_threshold > 0) ? leaf_threshold : ember_tool::kDefaultCliLeafThreshold;
     const int md = (max_depth > 0) ? max_depth : ember_tool::kDefaultCliMaxDepth;
 
     const auto tq0 = Clock::now();
@@ -357,20 +477,7 @@ EMBER_API int ember_session_boolean_mesh(
       return out->exit_code;
     }
     const int total_faces = static_cast<int>(qa.size() + qb.size());
-    ember_tool::Options opts;
-    opts.leaf_threshold = lt;
-    opts.max_depth = md;
-    ember_tool::ArenaLimits lim;
-    if (!ember_tool::make_cli_arena_limits(total_faces, opts, &lim)) {
-      set_err(out, static_cast<int>(ember_tool::Exit::alloc), "arena limits out of range");
-      return out->exit_code;
-    }
-    ember_tool::BooleanArena arena;
-    ember_tool::ArenaError ae = ember_tool::ArenaError::bad_limits;
-    if (!ember_tool::BooleanArena::create(lim, &arena, &ae)) {
-      set_err(out, static_cast<int>(ember_tool::Exit::alloc), "arena creation failed");
-      return out->exit_code;
-    }
+    std::lock_guard<std::mutex> arena_lock(session->arena_mu);
 
     ember::InputAssumptions assump;
     assump.nsi_a = (assume_nsi != 0);
@@ -385,35 +492,69 @@ EMBER_API int ember_session_boolean_mesh(
     ember::OutputSoup soup_out;
     ember_tool::Failure fail;
     ember_tool::RunOutput ro;
-    ember_tool::failure_reset(&fail);
 
     const auto tc0 = Clock::now();
     ember_tool::Exit ex = ember_tool::Exit::ok;
-    if (arena.cells()) {
-      ex = ember_tool::detail_run::compute_cells_one_pass(
-          A, B, bop, /*dry_run=*/false, ember_tool::budget_fixed_v1(), session->num_threads,
-          assump, &arena, &pools, &work, &soup_out, &fail, &ro, session->use_gpu);
-    } else {
-      ember::BooleanDiagnostics diag;
-      ember::BooleanFailure bf;
-      arena.bind(&pools, &work, &soup_out);
-      auto c = ember::boolean_count(A, B, bop, ember_tool::budget_fixed_v1(), &pools, &work, &diag,
-                                    &bf, assump);
-      if (!c.ok()) {
-        ex = ember_tool::exit_of_result(c);
+    int cur_lt = lt_init;
+    for (;;) {
+      ember_tool::Options opts;
+      opts.leaf_threshold = cur_lt;
+      opts.max_depth = md;
+      ember_tool::ArenaLimits lim;
+      if (!ember_tool::make_cli_arena_limits(total_faces, opts, &lim)) {
+        set_err(out, static_cast<int>(ember_tool::Exit::alloc), "arena limits out of range");
+        return out->exit_code;
+      }
+      ember_tool::ArenaError ae = ember_tool::ArenaError::bad_limits;
+      if (!session->has_cached_arena || !arena_limits_compatible(session->cached_lim, lim)) {
+        ember_tool::BooleanArena fresh;
+        if (!ember_tool::BooleanArena::create(lim, &fresh, &ae)) {
+          set_err(out, static_cast<int>(ember_tool::Exit::alloc), "arena creation failed");
+          return out->exit_code;
+        }
+        session->cached_arena = std::move(fresh);
+        session->cached_lim = lim;
+        session->has_cached_arena = true;
+      }
+      ember_tool::BooleanArena& arena = session->cached_arena;
+      ember_tool::failure_reset(&fail);
+      ro = ember_tool::RunOutput{};
+      ex = ember_tool::Exit::ok;
+      if (arena.cells()) {
+        ex = ember_tool::detail_run::compute_cells_one_pass(
+            A, B, bop, /*dry_run=*/false, ember_tool::budget_fixed_v1(), session->num_threads,
+            assump, &arena, &pools, &work, &soup_out, &fail, &ro, session->use_gpu);
       } else {
-        ro.counts = c.value();
-        if (!arena.reserve_output(ro.counts, &ae)) {
-          ex = ember_tool::Exit::alloc;
+        ember::BooleanDiagnostics diag;
+        ember::BooleanFailure bf;
+        arena.bind(&pools, &work, &soup_out);
+        auto c = ember::boolean_count(A, B, bop, ember_tool::budget_fixed_v1(), &pools, &work,
+                                      &diag, &bf, assump);
+        if (!c.ok()) {
+          ex = ember_tool::exit_of_result(c);
         } else {
-          arena.bind(&pools, &work, &soup_out);
-          soup_out.poly_capacity = ro.counts.poly_count;
-          soup_out.bound_capacity = ro.counts.bound_count;
-          auto r = ember::boolean_publish(A, B, bop, ember_tool::budget_fixed_v1(), ro.counts,
-                                          &pools, &work, &soup_out, &diag, &bf, assump);
-          if (!r.ok()) ex = ember_tool::exit_of_result(r);
+          ro.counts = c.value();
+          if (!arena.reserve_output(ro.counts, &ae)) {
+            ex = ember_tool::Exit::alloc;
+          } else {
+            arena.bind(&pools, &work, &soup_out);
+            soup_out.poly_capacity = ro.counts.poly_count;
+            soup_out.bound_capacity = ro.counts.bound_count;
+            auto r = ember::boolean_publish(A, B, bop, ember_tool::budget_fixed_v1(), ro.counts,
+                                            &pools, &work, &soup_out, &diag, &bf, assump);
+            if (!r.ok()) ex = ember_tool::exit_of_result(r);
+          }
         }
       }
+      if (auto_lt && ember_tool::is_auto_leaf_retryable(ex, fail)) {
+        const int need = (fail.cell == ember::CellError::limit_fragments) ? fail.cell_fragments : 0;
+        const int nxt = ember_tool::next_auto_leaf_threshold(cur_lt, total_faces, need);
+        if (nxt > cur_lt) {
+          cur_lt = nxt;
+          continue;
+        }
+      }
+      break;
     }
     const auto tc1 = Clock::now();
     if (ex != ember_tool::Exit::ok) {
@@ -423,7 +564,7 @@ EMBER_API int ember_session_boolean_mesh(
 
     const auto te0 = Clock::now();
     if (!extract_mesh_from_soup(soup_out, pools, tr, A.count, attrs_a, A.count, attrs_b, B.count,
-                                nullptr, 0, out, &perr)) {
+                                nullptr, 0, session->num_threads, out, &perr)) {
       set_err(out, static_cast<int>(ember_tool::Exit::internal_contract), perr);
       return out->exit_code;
     }
@@ -537,7 +678,8 @@ EMBER_API int ember_session_boolean_esoup(
     }
     const auto tq1 = Clock::now();
 
-    const int lt = (leaf_threshold > 0) ? leaf_threshold : ember_tool::kDefaultCliLeafThreshold;
+    const bool auto_lt = (leaf_threshold < 0);
+    int cur_lt = (leaf_threshold > 0) ? leaf_threshold : ember_tool::kDefaultCliLeafThreshold;
     const int md = (max_depth > 0) ? max_depth : ember_tool::kDefaultCliMaxDepth;
     ember::InputAssumptions assump;
     assump.nsi_a = (assume_nsi != 0);
@@ -548,10 +690,27 @@ EMBER_API int ember_session_boolean_esoup(
     ember_tool::Failure fail;
     ember_tool::RunOutput ro;
     const auto tc0 = Clock::now();
-    const ember_tool::Exit ex = ember_tool::compute_exact_soups(
-        sa, sb, bop, /*dry_run=*/false, ember_tool::budget_fixed_v1(), lt, md,
-        session->num_threads, &fail, &ro, /*want_obj=*/false, assump, session->use_gpu,
-        /*binary_out=*/true, /*triangulate=*/false, /*want_stl=*/false);
+    ember_tool::Exit ex = ember_tool::Exit::ok;
+    const std::size_t sa_sz = sa.polys.size();
+    const std::size_t sb_sz = sb.polys.size();
+    const int tot_soup_faces =
+        (sa_sz >= 512u || sb_sz >= 512u - sa_sz) ? 512 : static_cast<int>(sa_sz + sb_sz);
+    for (;;) {
+      ro = ember_tool::RunOutput{};
+      ex = ember_tool::compute_exact_soups(
+          sa, sb, bop, /*dry_run=*/false, ember_tool::budget_fixed_v1(), cur_lt, md,
+          session->num_threads, &fail, &ro, /*want_obj=*/false, assump, session->use_gpu,
+          /*binary_out=*/true, /*triangulate=*/false, /*want_stl=*/false);
+      if (auto_lt && ember_tool::is_auto_leaf_retryable(ex, fail)) {
+        const int need = (fail.cell == ember::CellError::limit_fragments) ? fail.cell_fragments : 0;
+        const int nxt = ember_tool::next_auto_leaf_threshold(cur_lt, tot_soup_faces, need);
+        if (nxt > cur_lt) {
+          cur_lt = nxt;
+          continue;
+        }
+      }
+      break;
+    }
     const auto tc1 = Clock::now();
     if (ex != ember_tool::Exit::ok) {
       set_err(out, static_cast<int>(ex), ember_tool::name_of(ex));
@@ -588,7 +747,7 @@ EMBER_API int ember_session_boolean_esoup(
 
     if (!extract_mesh_from_soup(rsoup, rpools, res_soup.transform,
                                 static_cast<int>(sa.polys.size()), nullptr, 0, nullptr, 0, nullptr,
-                                0, out, &perr)) {
+                                0, session->num_threads, out, &perr)) {
       set_err(out, static_cast<int>(ember_tool::Exit::internal_contract), perr);
       return out->exit_code;
     }
@@ -696,16 +855,40 @@ EMBER_API int ember_session_multi_boolean(
     }
     const auto tq1 = Clock::now();
 
-    const int lt = (leaf_threshold > 0) ? leaf_threshold : ember_tool::kDefaultCliLeafThreshold;
+    const bool auto_lt = (leaf_threshold < 0);
+    int cur_lt = (leaf_threshold > 0) ? leaf_threshold : ember_tool::kDefaultCliLeafThreshold;
     const int md = (max_depth > 0) ? max_depth : ember_tool::kDefaultCliMaxDepth;
+    std::size_t tot_multi_sz = 0;
+    for (int m = 0; m < num_meshes; ++m) {
+      const std::size_t sz = qmeshes[static_cast<std::size_t>(m)].size();
+      if (sz >= 512u - tot_multi_sz) {
+        tot_multi_sz = 512u;
+        break;
+      }
+      tot_multi_sz += sz;
+    }
+    const int tot_multi_faces = static_cast<int>(tot_multi_sz);
     ember_tool::Failure fail;
     ember_tool::MultiRunOutput mro;
     const auto tc0 = Clock::now();
-    const ember_tool::Exit ex = ember_tool::compute_multi(
-        qmeshes, attr_ptr, mop, custom_mask, /*dry_run=*/false, tr, ember_tool::budget_fixed_v1(),
-        lt, md, session->num_threads, &fail, &mro, /*want_obj=*/false,
-        /*binary_out=*/(want_exact_esoup != 0), /*triangulate=*/false, /*want_stl=*/false,
-        /*keep_in_memory=*/true, /*want_exact=*/(want_exact_esoup != 0));
+    ember_tool::Exit ex = ember_tool::Exit::ok;
+    for (;;) {
+      mro = ember_tool::MultiRunOutput{};
+      ex = ember_tool::compute_multi(
+          qmeshes, attr_ptr, mop, custom_mask, /*dry_run=*/false, tr, ember_tool::budget_fixed_v1(),
+          cur_lt, md, session->num_threads, &fail, &mro, /*want_obj=*/false,
+          /*binary_out=*/(want_exact_esoup != 0), /*triangulate=*/false, /*want_stl=*/false,
+          /*keep_in_memory=*/true, /*want_exact=*/(want_exact_esoup != 0), session->use_gpu);
+      if (auto_lt && ember_tool::is_auto_leaf_retryable(ex, fail)) {
+        const int need = (fail.cell == ember::CellError::limit_fragments) ? fail.cell_fragments : 0;
+        const int nxt = ember_tool::next_auto_leaf_threshold(cur_lt, tot_multi_faces, need);
+        if (nxt > cur_lt) {
+          cur_lt = nxt;
+          continue;
+        }
+      }
+      break;
+    }
     const auto tc1 = Clock::now();
     if (ex != ember_tool::Exit::ok) {
       set_err(out, static_cast<int>(ex), ember_tool::name_of(ex));
@@ -731,7 +914,8 @@ EMBER_API int ember_session_multi_boolean(
 
     if (!extract_mesh_from_soup(rsoup, rpools, tr, meshes[0].num_tris, nullptr, 0, nullptr, 0,
                                 mro.face_meta.empty() ? nullptr : mro.face_meta.data(),
-                                static_cast<int>(mro.face_meta.size()), out, &perr)) {
+                                static_cast<int>(mro.face_meta.size()), session->num_threads, out,
+                                &perr)) {
       set_err(out, static_cast<int>(ember_tool::Exit::internal_contract), perr);
       return out->exit_code;
     }
@@ -751,7 +935,15 @@ EMBER_API int ember_session_multi_boolean(
     out->stats.compute_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
     out->stats.extract_ms = std::chrono::duration<double, std::milli>(te1 - te0).count();
     out->stats.total_ms = std::chrono::duration<double, std::milli>(te1 - t0).count();
-    out->stats.used_gpu = 0;
+    out->stats.used_gpu = mro.used_gpu ? 1 : 0;
+    out->stats.gpu_leaves = mro.gpu.gpu_leaves;
+    out->stats.gpu_fallback_leaves = mro.gpu.fallback_leaves;
+    out->stats.gpu_pack_ms = mro.gpu.pack_ms;
+    out->stats.gpu_h2d_ms = mro.gpu.h2d_ms;
+    out->stats.gpu_kernel_ms = mro.gpu.kernel_ms;
+    out->stats.gpu_d2h_ms = mro.gpu.d2h_ms;
+    out->stats.gpu_unpack_ms = mro.gpu.unpack_ms;
+    out->stats.gpu_fallback_ms = mro.gpu.fallback_ms;
     out->stats.exact_poly_count = mro.counts.poly_count;
     out->stats.exact_bound_count = mro.counts.bound_count;
     out->exit_code = 0;

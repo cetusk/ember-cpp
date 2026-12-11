@@ -25,7 +25,7 @@ em++ -std=c++17 -O3 -DNDEBUG -Wall -Wextra -Wpedantic \
   -s INITIAL_MEMORY=33554432 \
   -s "${STACK_SETTING}=2097152" \
   -s DISABLE_EXCEPTION_CATCHING=0 \
-  -s EXPORTED_FUNCTIONS="['_ember_wasm_check_fp','_ember_wasm_run','_ember_wasm_get_obj','_ember_wasm_get_soup','_malloc','_free']" \
+  -s EXPORTED_FUNCTIONS="['_ember_wasm_check_fp','_ember_wasm_run','_ember_wasm_run_multi','_ember_wasm_bake_last','_ember_wasm_clear_baked','_ember_wasm_run_baked','_ember_wasm_get_obj','_ember_wasm_get_soup','_malloc','_free']" \
   -s EXPORTED_RUNTIME_METHODS="['UTF8ToString','HEAPF64']" \
   -o "$OUT_DIR/ember_wasm.js"
 

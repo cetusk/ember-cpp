@@ -8,7 +8,9 @@
 // (multi_execute_leaf_job), and returns exact OutputSoup + exact OutputFaceMeta[]
 // (orig_face_id, mesh_id, attr_id, flipped) + optional OBJ / Binary STL exports.
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -27,6 +29,10 @@
 #include "ember_tool/soup_io.hpp"
 #include "ember_tool/status.hpp"
 
+#ifdef EMBER_ENABLE_CUDA
+#include "ember_cuda/cuda_backend.hpp"
+#endif
+
 namespace ember_tool {
 
 struct MultiRunOutput {
@@ -36,6 +42,9 @@ struct MultiRunOutput {
   std::string stl_bytes;
   std::vector<ember::OutputFaceMeta> face_meta;
   ember::CellDiagnostics cells = {};
+  bool used_gpu = false;
+  GpuTelemetry gpu;
+  Stage2Telemetry stage2;
   bool is_binary_exact = false;
   // Also preserve exact pools + output soup in-memory when requested by C/Python API
   std::vector<SupportPlane> supports_out;
@@ -313,7 +322,7 @@ inline Exit compute_multi(const std::vector<std::vector<ember::TriangleInput>>& 
                           int max_depth, int num_threads, Failure* fail, MultiRunOutput* ro,
                           bool want_obj, bool binary_out = false, bool triangulate = false,
                           bool want_stl = false, bool keep_in_memory = false,
-                          bool want_exact = true) {
+                          bool want_exact = true, bool use_gpu = false) {
   failure_reset(fail);
   const int dim = static_cast<int>(qmeshes.size());
   if (ro == nullptr || !ember::multi_op_valid(op, dim) || num_threads < 1 ||
@@ -333,6 +342,9 @@ inline Exit compute_multi(const std::vector<std::vector<ember::TriangleInput>>& 
   ro->bound_kind_out.clear();
   ro->bound_index_out.clear();
   ember::cell_diag_reset(&ro->cells);
+  ro->used_gpu = false;
+  ro->gpu = GpuTelemetry{};
+  ro->stage2 = Stage2Telemetry{};
   ro->is_binary_exact = binary_out;
 
   std::size_t total_sz = 0;
@@ -458,6 +470,25 @@ inline Exit compute_multi(const std::vector<std::vector<ember::TriangleInput>>& 
     if (fail != nullptr) fail->code = e;
     return e;
   }
+  {
+    int max_lf = 0;
+    for (int L = 0; L < plan.leaf_count; ++L) {
+      if (leaves[static_cast<std::size_t>(L)].frag_count > max_lf) {
+        max_lf = leaves[static_cast<std::size_t>(L)].frag_count;
+      }
+    }
+    ro->stage2 = Stage2Telemetry{};
+    ro->stage2.max_leaf_frags = max_lf;
+    ro->stage2.support_planes_used = plan.support_count;
+    ro->stage2.support_planes_cap = pools.support_capacity;
+    ro->stage2.edge_planes_used = plan.edge_count;
+    ro->stage2.edge_planes_cap = pools.edge_capacity;
+    ro->stage2.frag_used = plan.frag_used;
+    ro->stage2.frag_cap = cw.frag_capacity;
+    ro->stage2.bound_used = plan.bound_used;
+    ro->stage2.bound_cap = cw.bound_capacity;
+    ro->stage2.leaf_threshold_used = clim.leaf_threshold;
+  }
 
   ember::InputFaceTable table;
   table.mesh_id = face_mesh_id.data();
@@ -467,8 +498,254 @@ inline Exit compute_multi(const std::vector<std::vector<ember::TriangleInput>>& 
 
   const int leaf_count = plan.leaf_count;
   std::vector<detail_multi::MultiLeafResult> results(static_cast<std::size_t>(leaf_count));
-  if (leaf_count > 0) {
-    const int workers = (num_threads < leaf_count) ? num_threads : leaf_count;
+  std::vector<int> cpu_jobs;
+  bool gpu_dispatched = false;
+
+#ifdef EMBER_ENABLE_CUDA
+  if (use_gpu && leaf_count > 0 && ember_cuda::cuda_is_available()) {
+    const auto t_pack0 = std::chrono::steady_clock::now();
+    std::vector<ember::GpuSupportPlane> g_sups(static_cast<std::size_t>(pools.support_count));
+    for (int i = 0; i < pools.support_count; ++i)
+      g_sups[static_cast<std::size_t>(i)] = ember::pack_support_plane(pools.supports[i]);
+    std::vector<ember::GpuEdgePlane> g_edgs(static_cast<std::size_t>(pools.edge_count));
+    for (int i = 0; i < pools.edge_count; ++i)
+      g_edgs[static_cast<std::size_t>(i)] = ember::pack_edge_plane(pools.edges[i]);
+
+    long long total_gfrags = 0;
+    long long total_gbnds = 0;
+    for (int L = 0; L < leaf_count; ++L) {
+      const auto& jb = leaves[static_cast<std::size_t>(L)];
+      total_gfrags += jb.frag_count;
+      for (int fi = 0; fi < jb.frag_count; ++fi) {
+        total_gbnds += cw.frag[jb.frag_begin + fi].bounds.count;
+      }
+    }
+    const long long kIntMaxLL2 = static_cast<long long>(std::numeric_limits<int>::max());
+    if (total_gfrags <= kIntMaxLL2 && total_gbnds <= kIntMaxLL2) {
+      std::vector<ember::GpuLeafTask> g_leaves(static_cast<std::size_t>(leaf_count));
+      std::vector<std::int64_t> multi_w_ref(static_cast<std::size_t>(leaf_count) * 8u, 0);
+      std::vector<ember::GpuFragMeta> g_frags;
+      std::vector<ember::GpuAabb> g_aabbs;
+      std::vector<std::int64_t> multi_frag_dw;
+      std::vector<std::int32_t> g_fleaf;
+      std::vector<std::int32_t> g_flocal;
+      std::vector<std::uint8_t> g_bk;
+      std::vector<std::int32_t> g_bi;
+      g_frags.reserve(static_cast<std::size_t>(total_gfrags));
+      g_aabbs.reserve(static_cast<std::size_t>(total_gfrags));
+      multi_frag_dw.reserve(static_cast<std::size_t>(total_gfrags) * 8u);
+      g_fleaf.reserve(static_cast<std::size_t>(total_gfrags));
+      g_flocal.reserve(static_cast<std::size_t>(total_gfrags));
+      g_bk.reserve(static_cast<std::size_t>(total_gbnds));
+      g_bi.reserve(static_cast<std::size_t>(total_gbnds));
+
+      for (int L = 0; L < leaf_count; ++L) {
+        const auto& jb = leaves[static_cast<std::size_t>(L)];
+        ember::GpuLeafTask gt;
+        for (int c = 0; c < 3; ++c) {
+          gt.box.lo[c] = jb.box.lo[c];
+          gt.box.hi[c] = jb.box.hi[c];
+        }
+        gt.box.bounded = 1;
+        gt.box.pad = 0;
+        for (int f = 0; f < 6; ++f) gt.box_face[f] = jb.box.face[f];
+        for (int d = 0; d < 3; ++d) {
+          gt.ref_def[d] = jb.reference.def[d];
+          gt.ref_planes[d] = ember::pack_support_plane(jb.ref_defs[d]);
+        }
+        gt.pad0 = 0;
+        gt.w_ref[0] = jb.w_ref[0];
+        gt.w_ref[1] = jb.w_ref[1];
+        gt.frag_begin = static_cast<std::int32_t>(g_frags.size());
+        gt.frag_count = jb.frag_count;
+        gt.depth = jb.depth;
+        gt.sibling = jb.sibling;
+        g_leaves[static_cast<std::size_t>(L)] = gt;
+        for (int k = 0; k < dim; ++k)
+          multi_w_ref[static_cast<std::size_t>(L) * 8u + static_cast<std::size_t>(k)] = jb.w_ref[k];
+
+        for (int fi = 0; fi < jb.frag_count; ++fi) {
+          const int gidx = jb.frag_begin + fi;
+          const ember::SoupFace& cf_frag = cw.frag[gidx];
+          const std::int64_t gid = cf_frag.id;
+          ember::GpuFragMeta gm;
+          gm.support_index = cf_frag.support_index;
+          gm.bound_begin = static_cast<std::int32_t>(g_bk.size());
+          gm.bound_count = cf_frag.bounds.count;
+          gm.mesh_id = (gid >= 0 && gid < total) ? face_mesh_id[static_cast<std::size_t>(gid)] : 0;
+          gm.orig_id = gid;
+          gm.dw[0] = (gid >= 0 && gid < total) ? multi_fdw[static_cast<std::size_t>(gid) * static_cast<std::size_t>(dim)] : 0;
+          gm.dw[1] = (gid >= 0 && gid < total && dim > 1) ? multi_fdw[static_cast<std::size_t>(gid) * static_cast<std::size_t>(dim) + 1u] : 0;
+          g_frags.push_back(gm);
+          g_aabbs.push_back(ember::pack_aabb(
+              cw.frag_aabb != nullptr ? cw.frag_aabb[gidx] : ember::aabb_unbounded()));
+          for (int k = 0; k < 8; ++k) {
+            multi_frag_dw.push_back((k < dim && gid >= 0 && gid < total)
+                                        ? multi_fdw[static_cast<std::size_t>(gid) *
+                                                        static_cast<std::size_t>(dim) +
+                                                    static_cast<std::size_t>(k)]
+                                        : 0);
+          }
+          g_fleaf.push_back(L);
+          g_flocal.push_back(fi);
+          for (int bi = 0; bi < cf_frag.bounds.count; ++bi) {
+            g_bk.push_back(static_cast<std::uint8_t>(cf_frag.bounds.kind[bi]));
+            g_bi.push_back(cf_frag.bounds.index[bi]);
+          }
+        }
+      }
+
+      ember::GpuLeafBatchView bview;
+      bview.supports = g_sups.empty() ? nullptr : g_sups.data();
+      bview.support_count = static_cast<int>(g_sups.size());
+      bview.edges = g_edgs.empty() ? nullptr : g_edgs.data();
+      bview.edge_count = static_cast<int>(g_edgs.size());
+      bview.frags = g_frags.empty() ? nullptr : g_frags.data();
+      bview.frag_aabbs = g_aabbs.empty() ? nullptr : g_aabbs.data();
+      bview.frag_count = static_cast<int>(g_frags.size());
+      bview.bound_kind = g_bk.empty() ? nullptr : g_bk.data();
+      bview.bound_index = g_bi.empty() ? nullptr : g_bi.data();
+      bview.bound_index_neg = nullptr;
+      bview.bound_count = static_cast<int>(g_bk.size());
+      bview.leaves = g_leaves.data();
+      bview.leaf_count = leaf_count;
+      const auto t_pack1 = std::chrono::steady_clock::now();
+
+      ember_cuda::CudaLeafBatchOutput cout;
+      ember_cuda::CudaStats cstats;
+      std::string cerr_msg;
+      if (ember_cuda::cuda_run_multi_leaf_batch(
+              bview, multi_w_ref.data(), multi_frag_dw.data(), dim, static_cast<int>(op),
+              custom_mask, g_fleaf.data(), g_flocal.data(), &cout, &cstats, &cerr_msg)) {
+        const auto t_unp0 = std::chrono::steady_clock::now();
+        std::vector<std::vector<std::size_t>> leaf_poly_idx(static_cast<std::size_t>(leaf_count));
+        const bool bound_sizes_match = (cout.bound_kind.size() == cout.bound_index.size());
+        if (!bound_sizes_match) {
+          for (int L = 0; L < leaf_count; ++L) cout.leaf_fallback[static_cast<std::size_t>(L)] = 1;
+        }
+        const std::size_t btotal = bound_sizes_match ? cout.bound_kind.size() : 0;
+        for (std::size_t pi = 0; pi < cout.polys.size(); ++pi) {
+          const auto& gp = cout.polys[pi];
+          if (gp.leaf_id < 0 || gp.leaf_id >= leaf_count) continue;
+          const std::size_t L = static_cast<std::size_t>(gp.leaf_id);
+          if (cout.leaf_fallback[L] != 0) continue;
+          const auto& jb = leaves[L];
+          bool poly_valid =
+              (gp.frag_local >= 0 && gp.frag_local < jb.frag_count && gp.bounds_count >= 3 &&
+               gp.bounds_begin >= 0 && gp.flipped <= 1 &&
+               static_cast<std::size_t>(gp.bounds_begin) <= btotal &&
+               static_cast<std::size_t>(gp.bounds_count) <=
+                   btotal - static_cast<std::size_t>(gp.bounds_begin) &&
+               gp.support_index >= 0 && gp.support_index < pools.support_count);
+          if (poly_valid) {
+            for (int j = 0; j < gp.bounds_count; ++j) {
+              const std::size_t bp = static_cast<std::size_t>(gp.bounds_begin + j);
+              const std::uint8_t bk = cout.bound_kind[bp];
+              const std::int32_t bi = cout.bound_index[bp];
+              if (bk > 1) {
+                poly_valid = false;
+                break;
+              }
+              const int b_lim = (bk == 0) ? plan.edge_count : plan.support_count;
+              if (bi < 0 || bi >= b_lim) {
+                poly_valid = false;
+                break;
+              }
+            }
+          }
+          if (!poly_valid) {
+            cout.leaf_fallback[L] = 1;
+            continue;
+          }
+          leaf_poly_idx[L].push_back(pi);
+        }
+
+        int gpu_ok_leaves = 0;
+        for (int L = 0; L < leaf_count; ++L) {
+          const std::size_t Lu = static_cast<std::size_t>(L);
+          if (cout.leaf_fallback[Lu] != 0) {
+            cpu_jobs.push_back(L);
+            continue;
+          }
+          auto& idxs = leaf_poly_idx[Lu];
+          std::sort(idxs.begin(), idxs.end(), [&](std::size_t a, std::size_t b) {
+            const auto& pa = cout.polys[a];
+            const auto& pb = cout.polys[b];
+            if (pa.frag_local != pb.frag_local) return pa.frag_local < pb.frag_local;
+            return pa.sub_idx < pb.sub_idx;
+          });
+          auto& lr = results[Lu];
+          lr.ok = true;
+          long long bsum_ll = 0;
+          for (std::size_t pi : idxs) bsum_ll += cout.polys[pi].bounds_count;
+          if (idxs.size() > static_cast<std::size_t>(kIntMaxLL) || bsum_ll > kIntMaxLL) {
+            lr.ok = false;
+            cpu_jobs.push_back(L);
+            continue;
+          }
+          const int bsum = static_cast<int>(bsum_ll);
+          lr.poly_count = static_cast<int>(idxs.size());
+          lr.bound_count = bsum;
+          if (!dry_run) {
+            lr.polys.reserve(idxs.size());
+            lr.meta.reserve(idxs.size());
+            lr.bound_kind.reserve(static_cast<std::size_t>(bsum));
+            lr.bound_index.reserve(static_cast<std::size_t>(bsum));
+            const auto& jb = leaves[Lu];
+            for (std::size_t pi : idxs) {
+              const auto& gp = cout.polys[pi];
+              ember::OutputPolygon op_poly;
+              op_poly.support_index = gp.support_index;
+              op_poly.bounds_begin = static_cast<int>(lr.bound_kind.size());
+              op_poly.bounds_count = gp.bounds_count;
+              lr.polys.push_back(op_poly);
+              for (int j = 0; j < gp.bounds_count; ++j) {
+                const std::size_t bi = static_cast<std::size_t>(gp.bounds_begin + j);
+                lr.bound_kind.push_back(static_cast<BoundKind>(cout.bound_kind[bi]));
+                lr.bound_index.push_back(cout.bound_index[bi]);
+              }
+              const std::int64_t gid = cw.frag[jb.frag_begin + gp.frag_local].id;
+              ember::OutputFaceMeta fm;
+              fm.mesh_id = (gid >= 0 && gid < total) ? table.mesh_id[gid] : 0;
+              fm.orig_face_id = (gid >= 0 && gid < total) ? table.orig_face_id[gid] : gid;
+              fm.attr_id =
+                  (table.attr_id != nullptr && gid >= 0 && gid < total) ? table.attr_id[gid] : 0;
+              fm.flipped = gp.flipped;
+              fm.pad[0] = fm.pad[1] = fm.pad[2] = 0u;
+              lr.meta.push_back(fm);
+            }
+          }
+          ++gpu_ok_leaves;
+        }
+        const auto t_unp1 = std::chrono::steady_clock::now();
+        gpu_dispatched = true;
+        ro->used_gpu = true;
+        ro->gpu.device_name = cstats.device_name;
+        ro->gpu.total_leaves = leaf_count;
+        ro->gpu.gpu_leaves = gpu_ok_leaves;
+        ro->gpu.fallback_leaves = static_cast<int>(cpu_jobs.size());
+        ro->gpu.total_frags = static_cast<int>(g_frags.size());
+        ro->gpu.pack_ms = std::chrono::duration<double, std::milli>(t_pack1 - t_pack0).count();
+        ro->gpu.h2d_ms = cstats.h2d_ms;
+        ro->gpu.kernel_ms = cstats.kernel_ms;
+        ro->gpu.d2h_ms = cstats.d2h_ms;
+        ro->gpu.unpack_ms = std::chrono::duration<double, std::milli>(t_unp1 - t_unp0).count();
+      }
+    }
+  }
+#else
+  (void)use_gpu;
+#endif
+
+  if (!gpu_dispatched) {
+    cpu_jobs.resize(static_cast<std::size_t>(leaf_count));
+    for (int L = 0; L < leaf_count; ++L) cpu_jobs[static_cast<std::size_t>(L)] = L;
+  }
+
+  const int cpu_job_count = static_cast<int>(cpu_jobs.size());
+  if (cpu_job_count > 0) {
+    const auto t_fb0 = std::chrono::steady_clock::now();
+    const int workers = (num_threads < cpu_job_count) ? num_threads : cpu_job_count;
     const DerivedSizes& sz = arena.sizes();
     std::atomic<int> next_job(0);
     std::atomic<int> first_failed(leaf_count);
@@ -485,8 +762,9 @@ inline Exit compute_multi(const std::vector<std::vector<ember::TriangleInput>>& 
         detail_multi::MultiWorkerScratch scratch;
         scratch.init(pools, plan, sz, clim.max_leaf_fragments, dim, dry_run, sproto);
         while (true) {
-          const int idx = next_job.fetch_add(1, std::memory_order_relaxed);
-          if (idx >= leaf_count) break;
+          const int jpos = next_job.fetch_add(1, std::memory_order_relaxed);
+          if (jpos >= cpu_job_count) break;
+          const int idx = cpu_jobs[static_cast<std::size_t>(jpos)];
           if (idx >= first_failed.load(std::memory_order_acquire)) break;
           try {
             detail_multi::run_multi_leaf_adaptive(
@@ -561,6 +839,10 @@ inline Exit compute_multi(const std::vector<std::vector<ember::TriangleInput>>& 
       const Exit e = exit_of_cell_error(ember::CellError::leaf_failed, lcf);
       if (fail != nullptr) fail->code = e;
       return e;
+    }
+    if (gpu_dispatched) {
+      const auto t_fb1 = std::chrono::steady_clock::now();
+      ro->gpu.fallback_ms = std::chrono::duration<double, std::milli>(t_fb1 - t_fb0).count();
     }
   }
 

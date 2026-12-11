@@ -59,7 +59,8 @@ function syncOrbitEnabled() {
 
 function maybeLiveRunBoolean() {
   if (!emberMod || !document.getElementById("chk-autorun").checked) return;
-  if (inputA.triCount + inputB.triCount > 1200) return;
+  const totalIn = (isBakedA ? bakedPolyCount : inputA.triCount) + inputB.triCount + (useMeshC ? inputC.triCount : 0);
+  if (totalIn > 1200) return;
   const now = performance.now();
   const minInterval = Math.max(20, Math.min(250, lastRunDurationMs * 1.15));
   const remaining = minInterval - (now - lastLiveRunMs);
@@ -95,10 +96,15 @@ transform.addEventListener("objectChange", () => {
 
 // ---- Mesh State ----
 let emberMod = null;
-let currentOp = 0; // 0=unite, 1=intersect, 2=subtract
+let currentOp = 0; // 0=unite, 1=intersect, 2=subtract, 3=xor
 let randomSeed = 42;
 let lastObjText = "";
 let hasValidResult = false;
+let useMeshC = false;
+let isBakedA = false;
+let bakedStepCount = 0;
+let bakedPolyCount = 0;
+let lastParsedResult = null;
 
 function flatTrisToBufferGeometry(positionsF64) {
   const f32 = new Float32Array(positionsF64.length);
@@ -132,6 +138,8 @@ function makeInputGroup(colorHex, initialPos) {
 
 const inputA = makeInputGroup(0x58a6ff, [-0.65, 0.0, 0.0]);
 const inputB = makeInputGroup(0xf78166, [0.65, 0.15, 0.1]);
+const inputC = makeInputGroup(0x3fb950, [0.0, 0.55, -0.45]);
+inputC.group.visible = false;
 
 const resultGroup = new THREE.Group();
 scene.add(resultGroup);
@@ -273,12 +281,52 @@ function syncVisibility() {
   const showEdg = document.getElementById("vis-edges").checked;
   const showA = document.getElementById("vis-a").checked;
   const showB = document.getElementById("vis-b").checked;
+  const showC = useMeshC && document.getElementById("vis-c").checked;
   if (resultSolidMesh) resultSolidMesh.visible = showRes;
   if (resultEdgeLines) resultEdgeLines.visible = showEdg;
   inputA.wireMesh.visible = showA;
   inputA.ghostMesh.visible = showA;
   inputB.wireMesh.visible = showB;
   inputB.ghostMesh.visible = showB;
+  inputC.group.visible = useMeshC;
+  inputC.wireMesh.visible = showC;
+  inputC.ghostMesh.visible = showC;
+}
+
+function updateModeUi() {
+  const bakedBadge = document.getElementById("baked-badge");
+  bakedBadge.style.display = isBakedA ? "inline-flex" : "none";
+  bakedBadge.textContent = `Baked CSG #${bakedStepCount}`;
+  document.getElementById("btn-unbake").disabled = !isBakedA;
+  document.getElementById("sel-a").disabled = isBakedA;
+  document.getElementById("shape-a").disabled = isBakedA;
+  document.getElementById("sel-c").disabled = !useMeshC || isBakedA;
+  document.getElementById("shape-c-row").style.display = useMeshC ? "block" : "none";
+  document.getElementById("vis-c-wrap").style.display = useMeshC ? "flex" : "none";
+  document.getElementById("chk-mesh-c").checked = useMeshC;
+  document.getElementById("chk-mesh-c").disabled = isBakedA;
+  document.getElementById("op-xor").disabled = isBakedA;
+  if (isBakedA && currentOp === 3) {
+    currentOp = 2; // switch to Subtract when baking from XOR
+    document.querySelectorAll("[data-op]").forEach((b) =>
+      b.classList.toggle("active", parseInt(b.dataset.op, 10) === currentOp)
+    );
+  }
+  syncVisibility();
+}
+
+function clearBakedState(restoreShapeA) {
+  if (emberMod && emberMod._ember_wasm_clear_baked) emberMod._ember_wasm_clear_baked();
+  isBakedA = false;
+  bakedStepCount = 0;
+  bakedPolyCount = 0;
+  if (restoreShapeA) {
+    inputA.group.position.set(-0.65, 0.0, 0.0);
+    inputA.group.rotation.set(0, 0, 0);
+    inputA.group.scale.set(1, 1, 1);
+    setInputShape(inputA, document.getElementById("shape-a").value, randomSeed);
+  }
+  updateModeUi();
 }
 
 function setText(id, val) { document.getElementById(id).textContent = val; }
@@ -291,43 +339,60 @@ function clearResultStats() {
 
 function runBoolean() {
   if (!emberMod) return;
-  const worldA = getWorldFlatTris(inputA);
   const worldB = getWorldFlatTris(inputB);
-  const na = inputA.triCount;
   const nb = inputB.triCount;
   const assumeNnc = document.getElementById("chk-nnc").checked ? 1 : 0;
 
-  setText("st-in", `${na} + ${nb}`);
-
   let pa = 0;
   let pb = 0;
+  let pc = 0;
   let resJson = null;
   let elapsed = 0;
   try {
-    pa = emberMod._malloc(worldA.byteLength);
     pb = emberMod._malloc(worldB.byteLength);
-    if (!pa || !pb) {
-      runBadgeEl.textContent = "OOM";
-      runBadgeEl.className = "badge err";
-      setText("st-ms", "—");
-      clearResultStats();
-      lastObjText = "";
-      hasValidResult = false;
-      updateResultGeometry(null);
-      return;
-    }
-    emberMod.HEAPF64.set(worldA, pa >>> 3);
+    if (!pb) throw new Error("OOM_B");
     emberMod.HEAPF64.set(worldB, pb >>> 3);
-    const t0 = performance.now();
-    const resPtr = emberMod._ember_wasm_run(currentOp, pa, na, pb, nb, assumeNnc, 25, 14);
-    elapsed = performance.now() - t0;
-    resJson = JSON.parse(emberMod.UTF8ToString(resPtr));
+
+    if (isBakedA) {
+      setText("st-in", `soup(${bakedPolyCount}p) + ${nb}`);
+      const t0 = performance.now();
+      const resPtr = emberMod._ember_wasm_run_baked(currentOp, pb, nb, assumeNnc, 25, 14);
+      elapsed = performance.now() - t0;
+      resJson = JSON.parse(emberMod.UTF8ToString(resPtr));
+    } else if (useMeshC) {
+      const worldA = getWorldFlatTris(inputA);
+      const worldC = getWorldFlatTris(inputC);
+      const na = inputA.triCount;
+      const nc = inputC.triCount;
+      setText("st-in", `${na} + ${nb} + ${nc}`);
+      pa = emberMod._malloc(worldA.byteLength);
+      pc = emberMod._malloc(worldC.byteLength);
+      if (!pa || !pc) throw new Error("OOM_AC");
+      emberMod.HEAPF64.set(worldA, pa >>> 3);
+      emberMod.HEAPF64.set(worldC, pc >>> 3);
+      const t0 = performance.now();
+      const resPtr = emberMod._ember_wasm_run_multi(currentOp, pa, na, pb, nb, pc, nc, 25, 14);
+      elapsed = performance.now() - t0;
+      resJson = JSON.parse(emberMod.UTF8ToString(resPtr));
+    } else {
+      const worldA = getWorldFlatTris(inputA);
+      const na = inputA.triCount;
+      setText("st-in", `${na} + ${nb}`);
+      pa = emberMod._malloc(worldA.byteLength);
+      if (!pa) throw new Error("OOM_A");
+      emberMod.HEAPF64.set(worldA, pa >>> 3);
+      const t0 = performance.now();
+      const resPtr = emberMod._ember_wasm_run(currentOp, pa, na, pb, nb, assumeNnc, 25, 14);
+      elapsed = performance.now() - t0;
+      resJson = JSON.parse(emberMod.UTF8ToString(resPtr));
+    }
   } catch (err) {
-    runBadgeEl.textContent = "WASM TRAP";
+    runBadgeEl.textContent = String(err.message || "").startsWith("OOM") ? "OOM" : "WASM TRAP";
     runBadgeEl.className = "badge err";
     setText("st-ms", "—");
     clearResultStats();
     lastObjText = "";
+    lastParsedResult = null;
     hasValidResult = false;
     updateResultGeometry(null);
     console.error("ember-wasm error:", err);
@@ -335,16 +400,21 @@ function runBoolean() {
   } finally {
     if (pa) emberMod._free(pa);
     if (pb) emberMod._free(pb);
+    if (pc) emberMod._free(pc);
   }
 
   lastRunDurationMs = elapsed;
   setText("st-ms", `${elapsed.toFixed(1)} ms`);
 
   if (!resJson.ok) {
-    runBadgeEl.textContent = `ERR: ${resJson.error}`;
+    runBadgeEl.textContent =
+      resJson.error === "mesh_b_outside_baked_grid"
+        ? "B OUTSIDE BAKED GRID"
+        : `ERR: ${resJson.error}`;
     runBadgeEl.className = "badge err";
     clearResultStats();
     lastObjText = "";
+    lastParsedResult = null;
     hasValidResult = false;
     updateResultGeometry(null);
     return;
@@ -353,9 +423,11 @@ function runBoolean() {
   lastObjText = emberMod.UTF8ToString(emberMod._ember_wasm_get_obj());
   hasValidResult = true;
   const parsed = parseResultObj(lastObjText);
+  lastParsedResult = parsed;
   updateResultGeometry(parsed);
 
-  runBadgeEl.textContent = resJson.fp_ok ? "EXACT OK" : "EXACT (RATIONAL)";
+  const modeTag = isBakedA ? "EXACT CSG" : useMeshC ? "3-MESH WNV" : "EXACT OK";
+  runBadgeEl.textContent = resJson.fp_ok ? modeTag : `${modeTag} (RAT)`;
   runBadgeEl.className = "badge ok";
   setText("st-poly", String(resJson.polygons));
   setText("st-bnd", String(resJson.bounds));
@@ -366,10 +438,14 @@ function runBoolean() {
 }
 
 function applyPreset(name) {
+  clearBakedState(false);
   inputA.group.rotation.set(0, 0, 0);
   inputB.group.rotation.set(0, 0, 0);
+  inputC.group.rotation.set(0, 0, 0);
   inputA.group.scale.set(1, 1, 1);
   inputB.group.scale.set(1, 1, 1);
+  inputC.group.scale.set(1, 1, 1);
+  useMeshC = (name === "multi3");
 
   if (name === "random") {
     randomSeed = (randomSeed + 17) >>> 0;
@@ -403,7 +479,20 @@ function applyPreset(name) {
     setInputShape(inputB, "random16", randomSeed);
     inputA.group.position.set(-0.3, 0.0, 0.0);
     inputB.group.position.set(0.6, 0.15, 0.1);
+  } else if (name === "multi3") {
+    randomSeed = (randomSeed + 37) >>> 0;
+    document.getElementById("shape-a").value = "box";
+    document.getElementById("shape-b").value = "sphere1";
+    document.getElementById("shape-c").value = "octa";
+    setInputShape(inputA, "box", 1);
+    setInputShape(inputB, "sphere1", 2);
+    setInputShape(inputC, "octa", 3);
+    inputA.group.position.set(-0.5, 0.0, 0.0);
+    inputB.group.position.set(0.55, 0.1, 0.15);
+    inputC.group.position.set(0.05, 0.55, -0.4);
   }
+  updateModeUi();
+  if (!useMeshC && transform.object === inputC.group) selectMesh("a");
   runBoolean();
 }
 
@@ -419,10 +508,13 @@ function downloadText(filename, text) {
 
 // ---- UI Wiring ----
 function selectMesh(which) {
-  const isA = which === "a";
-  transform.attach(isA ? inputA.group : inputB.group);
-  document.getElementById("sel-a").classList.toggle("active", isA);
-  document.getElementById("sel-b").classList.toggle("active", !isA);
+  if (which === "a" && isBakedA) which = "b";
+  if (which === "c" && (!useMeshC || isBakedA)) which = "b";
+  const slot = which === "a" ? inputA : which === "c" ? inputC : inputB;
+  transform.attach(slot.group);
+  document.getElementById("sel-a").classList.toggle("active", which === "a");
+  document.getElementById("sel-b").classList.toggle("active", which === "b");
+  document.getElementById("sel-c").classList.toggle("active", which === "c");
 }
 
 function setGizmoMode(mode) {
@@ -434,6 +526,7 @@ function setGizmoMode(mode) {
 
 document.querySelectorAll("[data-op]").forEach((btn) => {
   btn.addEventListener("click", () => {
+    if (btn.disabled) return;
     currentOp = parseInt(btn.dataset.op, 10);
     document.querySelectorAll("[data-op]").forEach((b) => b.classList.toggle("active", b === btn));
     runBoolean();
@@ -442,11 +535,64 @@ document.querySelectorAll("[data-op]").forEach((btn) => {
 
 document.getElementById("sel-a").addEventListener("click", () => selectMesh("a"));
 document.getElementById("sel-b").addEventListener("click", () => selectMesh("b"));
+document.getElementById("sel-c").addEventListener("click", () => selectMesh("c"));
 document.getElementById("mode-translate").addEventListener("click", () => setGizmoMode("translate"));
 document.getElementById("mode-rotate").addEventListener("click", () => setGizmoMode("rotate"));
 document.getElementById("mode-scale").addEventListener("click", () => setGizmoMode("scale"));
 document.getElementById("btn-run").addEventListener("click", runBoolean);
 document.getElementById("chk-nnc").addEventListener("change", runBoolean);
+
+document.getElementById("chk-mesh-c").addEventListener("change", (e) => {
+  useMeshC = e.target.checked;
+  if (useMeshC && !inputC.localTris) {
+    setInputShape(inputC, document.getElementById("shape-c").value, randomSeed + 203);
+  }
+  updateModeUi();
+  if (!useMeshC && transform.object === inputC.group) selectMesh("a");
+  runBoolean();
+});
+
+document.getElementById("btn-bake").addEventListener("click", () => {
+  if (!emberMod || !hasValidResult || !lastParsedResult) return;
+  if (!emberMod._ember_wasm_bake_last()) return;
+  isBakedA = true;
+  useMeshC = false;
+  bakedStepCount += 1;
+  bakedPolyCount = parseInt(document.getElementById("st-poly").textContent, 10) || 0;
+  // Visualize baked exact soup inside Mesh A wire at world origin (planes are fixed in exact grid)
+  inputA.group.position.set(0, 0, 0);
+  inputA.group.rotation.set(0, 0, 0);
+  inputA.group.scale.set(1, 1, 1);
+  const f64 = new Float64Array(lastParsedResult.triPositions.length);
+  for (let i = 0; i < f64.length; ++i) f64[i] = lastParsedResult.triPositions[i];
+  inputA.localTris = f64;
+  inputA.triCount = Math.floor(f64.length / 9);
+  const geo = flatTrisToBufferGeometry(f64);
+  inputA.wireMesh.geometry.dispose();
+  inputA.ghostMesh.geometry.dispose();
+  inputA.hitMesh.geometry.dispose();
+  inputA.wireMesh.geometry = geo;
+  inputA.ghostMesh.geometry = geo.clone();
+  inputA.hitMesh.geometry = geo.clone();
+  // Pull Mesh B slightly toward origin so next cut stays inside the baked grid and is immediately visible
+  inputB.group.position.multiplyScalar(0.65);
+  inputB.group.position.y *= 0.85;
+  if (currentOp === 0) {
+    currentOp = 2; // Default to Subtract for intuitive sculptural CSG carving
+    document.querySelectorAll("[data-op]").forEach((b) =>
+      b.classList.toggle("active", parseInt(b.dataset.op, 10) === currentOp)
+    );
+  }
+  updateModeUi();
+  selectMesh("b");
+  runBoolean();
+});
+
+document.getElementById("btn-unbake").addEventListener("click", () => {
+  clearBakedState(true);
+  selectMesh("a");
+  runBoolean();
+});
 
 document.getElementById("btn-new-random").addEventListener("click", () => applyPreset("random"));
 document.getElementById("btn-snap-z").addEventListener("click", () => {
@@ -471,11 +617,16 @@ document.getElementById("shape-b").addEventListener("change", (e) => {
   setInputShape(inputB, e.target.value, randomSeed);
   runBoolean();
 });
+document.getElementById("shape-c").addEventListener("change", (e) => {
+  randomSeed = (randomSeed + 19) >>> 0;
+  setInputShape(inputC, e.target.value, randomSeed);
+  runBoolean();
+});
 document.querySelectorAll("[data-preset]").forEach((btn) => {
   btn.addEventListener("click", () => applyPreset(btn.dataset.preset));
 });
 
-["vis-result", "vis-edges", "vis-a", "vis-b"].forEach((id) => {
+["vis-result", "vis-edges", "vis-a", "vis-b", "vis-c"].forEach((id) => {
   document.getElementById(id).addEventListener("change", syncVisibility);
 });
 
@@ -502,13 +653,19 @@ function updatePointerNdc(ev) {
 }
 
 function pickInputSlot(ev) {
-  if (!inputA.localTris || !inputB.localTris) return null;
+  if (!inputB.localTris) return null;
   if (!updatePointerNdc(ev)) return null;
   raycaster.setFromCamera(pointerNdc, camera);
-  const hits = raycaster.intersectObjects([inputA.hitMesh, inputB.hitMesh], false);
+  const targets = [];
+  if (!isBakedA && inputA.localTris) targets.push(inputA.hitMesh);
+  targets.push(inputB.hitMesh);
+  if (useMeshC && !isBakedA && inputC.localTris) targets.push(inputC.hitMesh);
+  const hits = raycaster.intersectObjects(targets, false);
   if (hits.length === 0) return null;
-  const isA = hits[0].object === inputA.hitMesh;
-  return { which: isA ? "a" : "b", slot: isA ? inputA : inputB };
+  const obj = hits[0].object;
+  if (obj === inputA.hitMesh) return { which: "a", slot: inputA };
+  if (obj === inputC.hitMesh) return { which: "c", slot: inputC };
+  return { which: "b", slot: inputB };
 }
 
 function endFreeDrag(runFinal) {

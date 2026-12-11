@@ -124,9 +124,14 @@ int main() {
   const EmberRawMesh arr3[3] = {view_of(m0), view_of(m1), view_of(m2)};
   const int32_t* attrs3[3] = {m0.attrs.data(), m1.attrs.data(), m2.attrs.data()};
 
-  EmberMeshResult r3u, r3i, r3s;
+  EmberMeshResult r3u, r3i, r3s, r3x;
   rc = ember_session_multi_boolean(sess, EMBER_OP_UNITE, 0ULL, 3, arr3, attrs3, 25, 12, 0, &r3u);
   check(rc == 0 && near(signed_volume(r3u), 16.0), "3-mesh unite volume == 16.0");
+  if (ember_session_has_gpu(sess)) {
+    check(r3u.stats.used_gpu == 1, "3-mesh unite used GPU");
+    std::printf("ember_api_tests: 3-mesh unite GPU leaves=%d fallback=%d kernel=%.3fms\n",
+                r3u.stats.gpu_leaves, r3u.stats.gpu_fallback_leaves, r3u.stats.gpu_kernel_ms);
+  }
   bool seen_m[3] = {false, false, false};
   for (int32_t i = 0; i < r3u.num_tris; ++i) {
     const int32_t mid = r3u.tri_mesh_ids[i];
@@ -150,6 +155,11 @@ int main() {
   check(rc == 0 && near(signed_volume(r3s), 4.0), "3-mesh subtract_all volume == 4.0");
   ember_mesh_result_free(&r3s);
 
+  rc = ember_session_multi_boolean(sess, EMBER_OP_XOR, 0ULL, 3, arr3, attrs3, 25, 12, 0, &r3x);
+  // 5 single-overlap cells (vol 2 each) + 1 triple-overlap cell (vol 2) = 12.0
+  check(rc == 0 && near(signed_volume(r3x), 12.0), "3-mesh xor_parity volume == 12.0");
+  ember_mesh_result_free(&r3x);
+
   // 4. Custom truth table: exactly 2 of 3 meshes (popcount == 2 -> bits 3, 5, 6 -> mask 0b01101000 = 0x68)
   EmberMeshResult r3c;
   rc = ember_session_multi_boolean(sess, EMBER_OP_CUSTOM_MASK, 0x68ULL, 3, arr3, attrs3, 25, 12, 0,
@@ -157,6 +167,75 @@ int main() {
   // m0&m1&!m2: [1,2]x[0,1]x[0,2]=2.0, m1&m2&!m0: [2,3]x[1,2]x[0,2]=2.0, m0&m2&!m1: empty -> total 4.0
   check(rc == 0 && near(signed_volume(r3c), 4.0), "3-mesh custom_mask (exactly 2 of 3) vol == 4.0");
   ember_mesh_result_free(&r3c);
+
+  // 5. GPU vs CPU exact multi-input parity check (4 overlapping boxes, xor + unite + subtract)
+  if (ember_session_has_gpu(sess)) {
+    EmberSession* cpu_sess = ember_session_create(/*use_gpu=*/0, /*num_threads=*/2);
+    check(cpu_sess != nullptr, "cpu_sess create");
+    if (cpu_sess) {
+      const BoxMesh m3 = make_box(0.5, 0.5, 0.5, 2.5, 2.5, 2.5, 4000);
+      const EmberRawMesh arr4[4] = {view_of(m0), view_of(m1), view_of(m2), view_of(m3)};
+      const int32_t* attrs4[4] = {m0.attrs.data(), m1.attrs.data(), m2.attrs.data(),
+                                  m3.attrs.data()};
+      const int ops[4] = {EMBER_OP_UNITE, EMBER_OP_INTERSECT, EMBER_OP_SUBTRACT, EMBER_OP_XOR};
+      for (int oi = 0; oi < 4; ++oi) {
+        EmberMeshResult rg, rc_res;
+        int eg = ember_session_multi_boolean(sess, ops[oi], 0ULL, 4, arr4, attrs4, 25, 12, 0, &rg);
+        int ec = ember_session_multi_boolean(cpu_sess, ops[oi], 0ULL, 4, arr4, attrs4, 25, 12, 0,
+                                             &rc_res);
+        check(eg == 0 && ec == 0, "4-mesh GPU vs CPU exit==0");
+        check(rg.stats.used_gpu == 1, "4-mesh GPU used_gpu==1");
+        check(near(signed_volume(rg), signed_volume(rc_res), 1e-5), "4-mesh GPU vs CPU vol match");
+        ember_mesh_result_free(&rg);
+        ember_mesh_result_free(&rc_res);
+      }
+      ember_session_destroy(cpu_sess);
+    }
+  }
+
+  // 6. Adaptive high-valence pole handling (64-tri cone apex: strict L=25 fails closed,
+  //    EMBER_AUTO_LEAF_THRESHOLD escalates & succeeds with exact volume)
+  {
+    const int N = 64;
+    const double R = 1.0, H = 2.0;
+    std::vector<double> cv;
+    std::vector<int32_t> ct;
+    // vertex 0 = apex (0,0,H), vertex 1 = base center (0,0,0), vertices 2..N+1 = ring
+    cv.insert(cv.end(), {0.0, 0.0, H, 0.0, 0.0, 0.0});
+    for (int i = 0; i < N; ++i) {
+      const double ang =
+          2.0 * 3.14159265358979323846 * static_cast<double>(i) / static_cast<double>(N);
+      cv.push_back(R * std::cos(ang));
+      cv.push_back(R * std::sin(ang));
+      cv.push_back(0.0);
+    }
+    for (int i = 0; i < N; ++i) {
+      const int v0 = 2 + i;
+      const int v1 = 2 + ((i + 1) % N);
+      // Side face (CCW outward)
+      ct.insert(ct.end(), {v0, v1, 0});
+      // Base face (CCW outward, -z normal)
+      ct.insert(ct.end(), {1, v1, v0});
+    }
+    EmberRawMesh cone{cv.data(), static_cast<int32_t>(cv.size() / 3),
+                      ct.data(), static_cast<int32_t>(ct.size() / 3)};
+    const BoxMesh cut_box = make_box(-0.5, -0.5, 0.5, 0.5, 0.5, 2.5, 5000);
+    EmberRawMesh cut_box_raw = view_of(cut_box);
+
+    EmberMeshResult r_strict;
+    int rc_strict = ember_session_boolean_mesh(sess, EMBER_OP_UNITE, &cone, &cut_box_raw, nullptr,
+                                               nullptr, 0, 0, 25, 10, 0, &r_strict);
+    check(rc_strict == 5, "high-valence 64-fan strict L=25 D=10 fails closed with exit=5");
+    ember_mesh_result_free(&r_strict);
+
+    EmberMeshResult r_auto;
+    int rc_auto = ember_session_boolean_mesh(sess, EMBER_OP_UNITE, &cone, &cut_box_raw, nullptr,
+                                             nullptr, 0, 0, EMBER_AUTO_LEAF_THRESHOLD, 10, 0,
+                                             &r_auto);
+    check(rc_auto == 0, "high-valence 64-fan EMBER_AUTO_LEAF_THRESHOLD succeeds");
+    check(signed_volume(r_auto) > 2.0, "high-valence 64-fan auto unite volume > 2.0");
+    ember_mesh_result_free(&r_auto);
+  }
 
   ember_session_destroy(sess);
   if (fails == 0) {

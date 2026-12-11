@@ -26,6 +26,7 @@ void usage() {
                "   or:     --op <unite|intersect|subtract|xor> --mesh <f1> --mesh <f2> [--mesh <f3> ... (up to 8)] --out <f>\n"
                "           [--quantize-scale <int> --quantize-origin <x> <y> <z>]\n"
                "           [--max-faces <int>] [--leaf-threshold <int>] [--max-depth <int>]\n"
+               "           [--auto-leaf-threshold]\n"
                "           [--threads <int>] [--gpu] [--budget-preset fixed-v1]\n"
                "           [--assume-nsi] [--assume-nnc]\n"
                "           [--binary-out] [--triangulate]\n"
@@ -129,6 +130,9 @@ int run_main(int argc, char** argv) {
       if (!set_once(&max_faces_s, &have_max_faces, argv[++i], "--max-faces")) return 1;
     } else if (k == "--leaf-threshold" && need(1)) {
       if (!set_once(&leaf_thresh_s, &have_leaf_thresh, argv[++i], "--leaf-threshold")) return 1;
+    } else if (k == "--auto-leaf-threshold") {
+      if (o.auto_leaf_threshold) { std::fprintf(stderr, "error: --auto-leaf-threshold given twice\n"); return 1; }
+      o.auto_leaf_threshold = true;
     } else if (k == "--max-depth" && need(1)) {
       if (!set_once(&max_depth_s, &have_max_depth, argv[++i], "--max-depth")) return 1;
     } else if (k == "--threads" && need(1)) {
@@ -227,9 +231,9 @@ int run_main(int argc, char** argv) {
     std::fprintf(stderr, "error: --dry-run and --export-obj/--export-stl cannot be combined\n");
     return 1;
   }
-  if ((is_multi_mode || op_is_xor) && (o.use_gpu || have_nsi || have_nnc)) {
+  if ((is_multi_mode || op_is_xor) && (have_nsi || have_nnc)) {
     std::fprintf(stderr,
-                 "error: --gpu / --assume-nsi / --assume-nnc are not supported with --mesh or --op xor\n");
+                 "error: --assume-nsi / --assume-nnc are not supported with --mesh or --op xor\n");
     return 1;
   }
   // ★ --assume-nnc は自己交差なし（--assume-nsi）を前提とする（暗黙に有効化しない）
@@ -388,10 +392,26 @@ int run_main(int argc, char** argv) {
     }
     faces_b_cnt = total_rest;
     MultiRunOutput mro;
-    e = compute_multi(qmeshes, nullptr, multi_op, 0ULL, o.dry_run, tr, budget_fixed_v1(),
-                      o.leaf_threshold, o.max_depth, o.threads, &f, &mro,
-                      /*want_obj=*/!o.export_obj.empty(), o.binary_out, o.triangulate,
-                      /*want_stl=*/!o.export_stl.empty(), /*keep_in_memory=*/false);
+    int cur_lt = o.leaf_threshold;
+    int auto_retries = 0;
+    for (;;) {
+      mro = MultiRunOutput{};
+      e = compute_multi(qmeshes, nullptr, multi_op, 0ULL, o.dry_run, tr, budget_fixed_v1(),
+                        cur_lt, o.max_depth, o.threads, &f, &mro,
+                        /*want_obj=*/!o.export_obj.empty(), o.binary_out, o.triangulate,
+                        /*want_stl=*/!o.export_stl.empty(), /*keep_in_memory=*/false,
+                        /*want_exact=*/true, o.use_gpu);
+      if (o.auto_leaf_threshold && is_auto_leaf_retryable(e, f)) {
+        const int need = (f.cell == ember::CellError::limit_fragments) ? f.cell_fragments : 0;
+        const int nxt = next_auto_leaf_threshold(cur_lt, faces_a_cnt + faces_b_cnt, need);
+        if (nxt > cur_lt) {
+          cur_lt = nxt;
+          ++auto_retries;
+          continue;
+        }
+      }
+      break;
+    }
     ro.counts = mro.counts;
     ro.exact_text = std::move(mro.exact_text);
     ro.obj_text = std::move(mro.obj_text);
@@ -399,6 +419,11 @@ int run_main(int argc, char** argv) {
     ro.is_binary_exact = mro.is_binary_exact;
     ro.cells = mro.cells;
     ro.used_cells = true;
+    ro.used_gpu = mro.used_gpu;
+    ro.gpu = mro.gpu;
+    ro.stage2 = mro.stage2;
+    ro.stage2.leaf_threshold_used = cur_lt;
+    ro.stage2.auto_leaf_retries = auto_retries;
   } else if (seen_a_soup || seen_b_soup) {
     LoadedExactSoup sa, sb;
     std::string soup_err;
@@ -482,10 +507,26 @@ int run_main(int argc, char** argv) {
     }
     faces_a_cnt = static_cast<int>(sa.polys.size());
     faces_b_cnt = static_cast<int>(sb.polys.size());
-    e = compute_exact_soups(sa, sb, o.op, o.dry_run, budget_fixed_v1(), o.leaf_threshold,
-                            o.max_depth, o.threads, &f, &ro, /*want_obj=*/!o.export_obj.empty(),
-                            o.assumptions, o.use_gpu, o.binary_out, o.triangulate,
-                            /*want_stl=*/!o.export_stl.empty());
+    int cur_lt = o.leaf_threshold;
+    int auto_retries = 0;
+    for (;;) {
+      e = compute_exact_soups(sa, sb, o.op, o.dry_run, budget_fixed_v1(), cur_lt,
+                              o.max_depth, o.threads, &f, &ro, /*want_obj=*/!o.export_obj.empty(),
+                              o.assumptions, o.use_gpu, o.binary_out, o.triangulate,
+                              /*want_stl=*/!o.export_stl.empty());
+      if (o.auto_leaf_threshold && is_auto_leaf_retryable(e, f)) {
+        const int need = (f.cell == ember::CellError::limit_fragments) ? f.cell_fragments : 0;
+        const int nxt = next_auto_leaf_threshold(cur_lt, faces_a_cnt + faces_b_cnt, need);
+        if (nxt > cur_lt) {
+          cur_lt = nxt;
+          ++auto_retries;
+          continue;
+        }
+      }
+      break;
+    }
+    ro.stage2.leaf_threshold_used = cur_lt;
+    ro.stage2.auto_leaf_retries = auto_retries;
   } else {
     // ---- 通常 OBJ 入力を読む（★ 総面数上限 o.max_faces + 1 面目で止める）----
     std::vector<RawTri> ra, rb;
@@ -539,23 +580,41 @@ int run_main(int argc, char** argv) {
       return static_cast<int>(Exit::too_many_faces);
     }
     const int total_faces = static_cast<int>(qa.size() + qb.size());
-    ArenaLimits lim;
-    if (!make_cli_arena_limits(total_faces, o, &lim)) {
-      std::fprintf(stderr, "error: arena limits out of range (faces=%d, L=%d, D=%d)\n",
-                   total_faces, o.leaf_threshold, o.max_depth);
-      return static_cast<int>(Exit::alloc);
-    }
-    BooleanArena arena;
-    ArenaError ae = ArenaError::bad_limits;
-    if (!BooleanArena::create(lim, &arena, &ae)) {
-      std::fprintf(stderr, "error: arena: code %d\n", static_cast<int>(ae));
-      return static_cast<int>(Exit::alloc);
-    }
     faces_a_cnt = static_cast<int>(qa.size());
     faces_b_cnt = static_cast<int>(qb.size());
-    e = compute(qa, qb, o.op, o.dry_run, tr, budget_fixed_v1(), o.threads, &arena, &f, &ro,
-                /*want_obj=*/!o.export_obj.empty(), o.assumptions, o.use_gpu, o.binary_out,
-                o.triangulate, /*want_stl=*/!o.export_stl.empty());
+    int cur_lt = o.leaf_threshold;
+    int auto_retries = 0;
+    for (;;) {
+      Options o_try = o;
+      o_try.leaf_threshold = cur_lt;
+      ArenaLimits lim;
+      if (!make_cli_arena_limits(total_faces, o_try, &lim)) {
+        std::fprintf(stderr, "error: arena limits out of range (faces=%d, L=%d, D=%d)\n",
+                     total_faces, cur_lt, o.max_depth);
+        return static_cast<int>(Exit::alloc);
+      }
+      BooleanArena arena;
+      ArenaError ae = ArenaError::bad_limits;
+      if (!BooleanArena::create(lim, &arena, &ae)) {
+        std::fprintf(stderr, "error: arena: code %d\n", static_cast<int>(ae));
+        return static_cast<int>(Exit::alloc);
+      }
+      e = compute(qa, qb, o.op, o.dry_run, tr, budget_fixed_v1(), o.threads, &arena, &f, &ro,
+                  /*want_obj=*/!o.export_obj.empty(), o.assumptions, o.use_gpu, o.binary_out,
+                  o.triangulate, /*want_stl=*/!o.export_stl.empty());
+      if (o.auto_leaf_threshold && is_auto_leaf_retryable(e, f)) {
+        const int need = (f.cell == ember::CellError::limit_fragments) ? f.cell_fragments : 0;
+        const int nxt = next_auto_leaf_threshold(cur_lt, total_faces, need);
+        if (nxt > cur_lt) {
+          cur_lt = nxt;
+          ++auto_retries;
+          continue;
+        }
+      }
+      break;
+    }
+    ro.stage2.leaf_threshold_used = cur_lt;
+    ro.stage2.auto_leaf_retries = auto_retries;
   }
   if (e != Exit::ok) {
     std::fprintf(stderr, "error: boolean failed (exit=%s", name_of(e));
@@ -583,12 +642,21 @@ int run_main(int argc, char** argv) {
                   faces_a_cnt, faces_b_cnt);
     ro.report_text = buf;
     if (ro.used_cells) {
-      char cbuf[256];
+      char cbuf[512];
       std::snprintf(cbuf, sizeof(cbuf),
-                    "cells %lld\nsplits %lld\nleaves %lld\nearly_discarded %lld\ndepth_seen %lld\n",
+                    "cells %lld\nsplits %lld\nleaves %lld\nearly_discarded %lld\ndepth_seen %lld\n"
+                    "max_leaf_frags %d\nsupport_planes %d/%d\nedge_planes %d/%d\n"
+                    "leaf_threshold_used %d\n",
                     ro.cells.cells, ro.cells.splits, ro.cells.leaves, ro.cells.early_discarded,
-                    ro.cells.depth_seen);
+                    ro.cells.depth_seen, ro.stage2.max_leaf_frags, ro.stage2.support_planes_used,
+                    ro.stage2.support_planes_cap, ro.stage2.edge_planes_used,
+                    ro.stage2.edge_planes_cap, ro.stage2.leaf_threshold_used);
       ro.report_text += cbuf;
+      if (ro.stage2.auto_leaf_retries > 0) {
+        char abuf[64];
+        std::snprintf(abuf, sizeof(abuf), "auto_leaf_retries %d\n", ro.stage2.auto_leaf_retries);
+        ro.report_text += abuf;
+      }
     }
     if (ro.used_gpu) {
       char gbuf[1024];

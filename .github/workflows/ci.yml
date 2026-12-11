@@ -43,26 +43,26 @@ jobs:
           v = np.array([[0,0,0],[2,0,0],[2,2,0],[0,2,0],[0,0,2],[2,0,2],[2,2,2],[0,2,2]], dtype=np.float64)
           t = np.array([[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[2,3,7],[2,7,6],[0,4,7],[0,7,3],[1,2,6],[1,6,5]], dtype=np.int32)
           with ember_py.Session(use_gpu=False, threads=2) as s:
-              r = s.boolean(v, t, v + np.array([1.0, 0.0, 0.0]), t, op='unite', want_esoup=True)
+              r = s.boolean(v, t, v + np.array([1.0, 0.0, 0.0]), t, op='unite', want_esoup=True, auto_leaf_threshold=True)
               assert r.tris.shape[0] >= 12 and r.esoup is not None
               r2 = s.boolean_esoup(r.esoup, 0.5 * v + np.array([0.5, 0.5, 0.5]), t, op='subtract', want_esoup=True)
               assert r2.tris.shape[0] >= 12 and r2.esoup is not None
-              rm = s.multi_boolean([(v, t), (v + np.array([1.0, 0.0, 0.0]), t), (v + np.array([0.0, 1.0, 0.0]), t)], op='unite')
+              rm = s.multi_boolean([(v, t), (v + np.array([1.0, 0.0, 0.0]), t), (v + np.array([0.0, 1.0, 0.0]), t)], op='xor')
               assert rm.tris.shape[0] >= 12
           print('ember_py CI smoke PASS:', r.tris.shape[0], r2.tris.shape[0], rm.tris.shape[0], 'tris')
           "
 
   windows-msvc-smoke:
-    name: Windows MSVC Core Smoke
+    name: Windows MSVC Core + API DLL
     runs-on: windows-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Configure & Build Smoke
+      - name: Configure & Build Core Smoke + Shared API DLL
         run: |
-          cmake -S . -B build -DEMBER_BUILD_TESTS=ON -DEMBER_BUILD_TOOL=OFF -DEMBER_ENABLE_CUDA=OFF
-          cmake --build build --config Release --target ember_a0_smoke
+          cmake -S . -B build -DEMBER_BUILD_TESTS=ON -DEMBER_BUILD_TOOL=OFF -DEMBER_BUILD_API=ON -DEMBER_ENABLE_CUDA=OFF
+          cmake --build build --config Release --target ember_a0_smoke ember_api ember_api_tests
 
-      - name: Run MSVC Smoke Test
-        run: ctest --test-dir build -C Release --output-on-failure -R a0_smoke
+      - name: Run MSVC Smoke & API DLL Tests
+        run: ctest --test-dir build -C Release --output-on-failure -R "a0_smoke|api_unit"

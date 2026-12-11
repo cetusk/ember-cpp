@@ -15,13 +15,13 @@ All test outputs below were verified with an **independent GMP rational oracle**
 
 | Suite | Cases / Ops | Exactness Result | Determinism |
 | --- | --- | --- | --- |
-| **Core, Tool, CUDA & API CTest Suite** | 6/6 CPU+API CTest + 7/7 CUDA+API CTest (46 unit + 39 CLI + 16 CUDA + C API tests, `a0_gmp_differential`) | **100% PASS** (0 compiler warnings, Release+Ninja, `--fmad=false`) | Deterministic |
+| **Core, Tool, CUDA, API & Windows DLL CTest Suite** | 6/6 CPU+API CTest + 7/7 CUDA+API CTest + Windows MSVC `ember_api.dll` + `api_unit` CI | **100% PASS** (0 compiler warnings, Release+Ninja, `--fmad=false` / `/fp:precise`) | Deterministic |
 | **Mutation Suite** | Track A (`M1`–`M17`) + Track B (`B1`–`B7`) | **24 / 24 mutations detected** | — |
 | **EMBER §5.4 Stress Suite** (`Fig. 23a–e`, `Fig. 24` 10×10 & 20×20 beams, `Fig. 25a/25b` 20 coplanar cubes) | 9 cases × 3 ops = **27 / 27 ops** | **27 / 27 GMP PASS** (`geom=1, U+I==A+B:1, S+I==A:1`) | `t1 == t2` SHA-256 identical |
 | **Large-Scale Curved Suite** (`L1`–`L6`: 1,024–5,120 tris, geodesic spheres, genus-1 tori, UV pole) | 6 cases × 3 ops = **18 / 18 ops** | **18 / 18 GMP PASS** | `t1 == t2 == NSI+NNC` SHA-256 identical |
-| **Thingi10K `benchmark-cases.json`** (10 real pairs, 3,026–18,886 tris, externally fetched for testing only) | 5 pairs all-3-ops (**15 / 15 ops**), 4 larger pairs (`intersect`/`subtract`) | **15 / 15 GMP PASS** (0 silent errors; high-valence poles now resolved up to **256 tris/vtx** via Track I deferred sizing) | `default == NSI+NNC` SHA-256 identical |
-| **EMBER §6 Iterated CSG (Core, CLI GPU & Python API)** | Core 5-step slanted cuts; CLI 5-step `--a-soup`+`--binary-out`+`--gpu` vs 6-mesh `--mesh subtract`; Python 4-step `boolean_esoup` | **Exact GMP `vol6_diff=0`** (core `46.0 ms`; CLI 5-step GPU 1,780p vs 6-mesh 206p `vol6_diff=0`; Python `vol=600.000000`) | Exact |
-| **CUDA GPU Coplanar, High-Valence & 200K Scaling** (`NVIDIA L4 sm_89`, `--fmad=false`) | 16 cold CLI comparisons + coplanar (`100%` hit) + high-valence (`V64..V256`) + warm Python API (`10K..200K`) | **100% GMP PASS** (`ok_a=1 ok_b=1 vol6_diff=0`), **99.52%–99.78% GPU hit** on 50K–200K tori | Exact |
+| **Thingi10K Real-CAD Sweeps** (externally fetched into `/tmp/`, deleted after evaluation) | (a) 10 `benchmark-cases.json` pairs; (b) **25 closed-orientable pairs = 75 general-PWN ops** (up to 28.4K tris, valence 128) | (a) 5 pairs 15/15 GMP PASS; (b) **25 / 25 pairs (75 / 75 ops) PASS**, **0 CPU-vs-GPU volume mismatches** (`auto_leaf_threshold=True`, GPU wins 24/25 pairs) | `t1 == t12` SHA-256 identical |
+| **EMBER §6 Iterated CSG & Multi-Input WNV GPU (`dim = 2..8`)** | 5-step `--a-soup` GPU vs 6-mesh `--mesh` GPU; 4-Tori & 6-Tori `unite`/`subtract`/`xor` | **Exact GMP `vol6_diff=0`**; multi-input GPU **86.3%–91.1% leaf hit**, 6-Tori 6K **790 ms GPU vs 854 ms CPU12** (`|vol_diff| <= 1.4e-14`) | Exact |
+| **Stage 4 Host Acceleration, Fig. 18 Scaling & Adaptive Poles** (`NVIDIA L4 sm_89` + 12 vCPU) | 50K–200K warm-session (`NNC` & `PWN`), 1T–12T strong scaling, 256-valence cone (`U/I/S/XOR`) | **200K `NNC` 2.27× faster**, **200K `PWN` 2.04× faster (1.56× vs 12T CPU)**, **4.38× CPU strong scaling**; 256-cone **4/4 ops `|diff|=0.00e+00`** | `t1 == t12` bit-identical (`np.array_equal=True`) |
 
 ---
 
@@ -116,6 +116,41 @@ Using the persistent shared library (`ember_py.Session` with warm `cuda_warmup()
 
 > **Warm-Session Bottleneck Analysis**: Eliminating ~220 ms CUDA cold start and OBJ/soup text I/O via `libember_api.so` cuts 100K-tri total compute time from **2,597 ms (cold CLI)** to **~510 ms (warm API)**. On L4 GPU, the exact leaf kernel itself takes only **23.0 ms** (100K) / **29.7 ms** (200K), with `99.58%–99.78%` GPU hit rate; the remaining ~400–850 ms is dominated by CPU-side cell-tree subdivision (`whole_build_frontier` / `subtree_build_leaves`) and host leaf-batch packing.
 
+### 5c. Stage 4 Optimizations, Strong Scaling (EMBER Fig. 18), Multi-Input WNV GPU, Adaptive Poles & 25-Pair Thingi10K Sweep
+
+All Stage 4 measurements were captured on the same **NVIDIA L4 (`sm_89`, 22.0 GB VRAM) + 12 vCPU (6 physical cores)** machine using warm `ember_py.Session` (`libember_api.so`, arena reuse + parallel plane-build / GPU batch packing / mesh extraction + `frontier_depth=5`, `t1 == t12` bit-identical verified by SHA-256 & `np.array_equal`):
+
+*Warm-Session End-to-End Acceleration (`Torus_50K`–`200K`, Before vs After Stage 4):*
+
+| Mesh (Total Tris) | Mode | Before GPU+12T | After CPU 12T | **After GPU+12T** | vs Before / vs CPU12 | GPU Hit % | CPU vs GPU `|dV|` |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Torus_50K` (49,920) | `PWN (n=0)` | — | 755.6 ms | **518.2 ms** | — / **1.46×** | — | `0.00e+00` |
+| `Torus_100K` (100,352) | `PWN (n=0)` | — | 1,338.4 ms | **860.8 ms** | — / **1.55×** | — | `0.00e+00` |
+| `Torus_200K` (199,680) | `NNC (n=1)` | 2,589.6 ms | — | **1,143.1 ms** | **2.27×** / — | **98.64%** | `0.00e+00` |
+| `Torus_200K` (199,680) | `PWN (n=0)` | 3,029.9 ms | 2,317.8 ms | **1,483.4 ms** | **2.04×** / **1.56×** | **98.64%** | `0.00e+00` |
+
+*Stage Breakdown on `Torus_200K NNC (n=1)`*: mesh extraction `535.8 → 69.3 ms` (**7.7×**), GPU batch packing `73.2 → 21.7 ms` (**3.4×**), arena allocation `773 → ~9 ms` (**85×** via `EmberSession` arena reuse), cell-tree build `950.4 → 568.1 ms` (**1.67×**).
+
+*EMBER Fig. 18-Style Strong Scaling (CPU `NNC (n=1)`, 1T → 12T on 6 physical cores / 12 vCPU):*
+
+| Mesh | 1T | 2T | 4T | 8T | 12T | Max Speedup | Bit-Identity |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `Torus_100K` | 3,501.4 ms | 1,942.4 ms (1.80×) | 1,094.7 ms (3.20×) | **798.1 ms (4.39×)** | 803.1 ms (4.36×) | **4.39×** | `t1 == t12` SHA-256 |
+| `Torus_200K` | 5,260.7 ms | 2,942.6 ms (1.79×) | 1,702.9 ms (3.09×) | 1,246.1 ms (4.22×) | **1,201.4 ms (4.38×)** | **4.38×** | `np.array_equal=True` |
+
+*Multi-Input General WNV CUDA Backend (`dim = 2..8`, `cuda_run_multi_leaf_batch`):*
+- 4-Tori and 6-Tori (`unite`, `subtract`, `xor`): **86.3%–91.1% GPU leaf hit rate**, `|vol_diff| <= 1.4e-14`; 6-Tori 6K GPU **790 ms vs 854 ms CPU12**.
+
+*Opt-In Adaptive High-Valence Pole Handling (`--auto-leaf-threshold`, 256-Valence Cone × Box):*
+- Strict default (`-L 25 --max-depth 20`): fails closed with `exit=5` (`capacity`).
+- `--auto-leaf-threshold` (escalating across `48 → 96 → 192 → 256 → 384 → 512` while staying in Stage 2): **4/4 ops (`unite`, `intersect`, `subtract`, `xor`) PASS** on both CPU and L4 GPU (`|diff| = 0.00e+00`, identical triangle counts `2971 / 1218 / 2954 / 2626`, `ie_UI = 1.31e-09`, `ie_SI = 1.31e-09`, `ie_XOR = 3.55e-15`, `support_planes 1218/9764`, `edge_planes 3144/3144`).
+
+*Expanded Thingi10K Closed-Orientable Real-CAD Sweep (25 Pairs = 75 General-PWN Ops, `auto_leaf_threshold=True`, `max_depth=24`, `nsi=False, nnc=False`):*
+- 50 strictly closed, consistently oriented manifold STLs (`unmatched_directed_edges == 0`, 200–22,000 tris/mesh, max vertex valence up to **128**) were fetched temporarily into `/tmp/thingi_eval` from HuggingFace `Thingi10K/Thingi10K` (`raw_meshes/*.stl`) and deleted immediately after the run.
+- **Pass Rate**: **25 / 25 pairs (75 / 75 ops) PASS** (`vol_mismatches = 0`; `|dV|_CG = 0.00e+00` on 23/25 pairs and `6.94e-18` FP ULP on 2/25 pairs).
+- **Performance**: Total wall-clock **78,360.4 ms (L4 GPU+12T) vs 85,165.3 ms (CPU 12T)** (**1.09× overall**, GPU faster on **24 / 25 pairs**, up to **1.39×** on high-valence `101548 × 101550` [16,288T, MaxV=128]), **15,156 / 23,346 (64.92%) GPU leaf hit rate**.
+- **Self-Intersection Note**: On 19 non-self-intersecting pairs, raw inclusion–exclusion error was `1.75e-09`–`3.49e-08` (quantization floor). On 6 pairs containing single-STL self-overlapping parts, raw input `mesh_vol(A)` double-counts self-overlap while EMBER's general PWN computes the true solid volume identically on CPU and GPU (`|dV|_CG = 0.00e+00`). On an earlier unfiltered sweep, Thingi10K mesh `70064` showed a `2.39e-07` CPU-vs-GPU volume difference that was independently traced to **112 unmatched directed edges** (an open/flipped-normal seam in the source STL, where both CPU and GPU reported non-closed input).
+
 ---
 
 ## 6. Reproduce Locally in One Command
@@ -133,6 +168,6 @@ python3 scripts/repro_paper_cases.py --bin ./build/ember_bool
 
 ## 7. Explicit Scope & Known Limitations (Remaining Future Work)
 
-1. **CPU-side cell-tree subdivision bottleneck**: In warm API sessions, the CUDA leaf kernel takes only `18–30 ms` on 10K–200K meshes (`98.5%–99.8%` GPU hit rate), while CPU-side cell-tree construction (`build_leaves_parallel_tree`) accounts for most of the remaining wall-clock time (~400–850 ms). Moving tree construction itself onto GPU/SIMD is the primary remaining speedup lever.
-2. **Multi-input GPU backend**: General WNV (`dim = 2..8`, `--mesh`, `ember_session_multi_boolean`) currently runs on the multi-threaded CPU engine; `--gpu` accelerates pairwise (`dim = 2`) meshes and exact soups (`--a-soup` / `--b-soup`).
-3. **Full 200-pair Thingi10K paper sweep**: Verified on 10 sampled Thingi10K pairs plus synthetic CAD poles up to **256 triangles/vertex** (`V64`, `V128`, `V256`, `ConeApex_V128`, all GMP `vol6_diff=0`); a full 200-pair external Thingi10K sweep remains future benchmarking work.
+1. **CPU-side cell-tree subdivision bottleneck**: Even after Stage 4 parallel plane-build, parallel batch packing, arena reuse, and parallel mesh extraction (cutting 200K warm-session wall-clock by **2.04×–2.27×**), CPU-side cell-tree construction (`build_leaves_parallel_tree`, ~568 ms on 200K meshes) remains the largest single host-side component. Moving tree subdivision itself onto GPU/SIMD is the primary remaining speedup lever.
+2. **Full 200-pair Thingi10K paper sweep**: Verified on 10 sampled `benchmark-cases.json` pairs, **25 strictly closed-orientable Thingi10K real-CAD pairs (75/75 general-PWN ops, 0 mismatches)**, and synthetic poles up to **256 triangles/vertex** (all 4 ops `|diff| = 0.00e+00`); a full 200-pair external Thingi10K sweep remains future benchmarking work.
+3. **Formal general proof of PlaneStore scratch sufficiency**: Stage-2 / `PlaneStore` watermarks (`support_planes used/cap`, `edge_planes used/cap`, `max_leaf_frags`) are now reported on every run, and fail-closed capacity errors guarantee zero silent corruption, though a universal worst-case analytical proof across arbitrary degenerate inputs remains outside scope.

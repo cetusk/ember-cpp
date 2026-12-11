@@ -41,6 +41,8 @@ struct DevLeafView {
   const std::int32_t* bound_index;
   const ember::GpuLeafTask* leaves;
   const std::uint8_t* leaf_mode;
+  const std::int64_t* multi_w_ref;    // non-null when MAX_DIM == 8 (leaf_count * 8)
+  const std::int64_t* multi_frag_dw;  // non-null when MAX_DIM == 8 (frag_count * 8)
   int leaf_count;
   int frag_count;
 };
@@ -92,12 +94,46 @@ __device__ inline bool dev_neg_checked(std::int64_t a, std::int64_t* out) {
   return true;
 }
 
-__device__ inline bool dev_indicator(const std::int64_t w[2], int op_code) {
-  const bool a = (w[0] != 0);
-  const bool b = (w[1] != 0);
-  if (op_code == 0) return a || b;   // unite
-  if (op_code == 1) return a && b;   // intersect
-  return a && !b;                    // subtract
+template <int MAX_DIM>
+__device__ inline bool dev_indicator(const std::int64_t w[MAX_DIM], int dim, int op_code,
+                                     std::uint64_t custom_mask) {
+  if (MAX_DIM == 2) {
+    const bool a = (w[0] != 0);
+    const bool b = (w[1] != 0);
+    if (op_code == 0) return a || b;   // unite
+    if (op_code == 1) return a && b;   // intersect
+    return a && !b;                    // subtract
+  }
+  if (op_code == 0) {  // unite
+    for (int k = 0; k < dim; ++k)
+      if (w[k] != 0) return true;
+    return false;
+  }
+  if (op_code == 1) {  // intersect
+    for (int k = 0; k < dim; ++k)
+      if (w[k] == 0) return false;
+    return true;
+  }
+  if (op_code == 2) {  // subtract_all
+    if (w[0] == 0) return false;
+    for (int k = 1; k < dim; ++k)
+      if (w[k] != 0) return false;
+    return true;
+  }
+  if (op_code == 3) {  // xor_parity
+    int parity = 0;
+    for (int k = 0; k < dim; ++k)
+      if (w[k] != 0) parity ^= 1;
+    return parity != 0;
+  }
+  if (op_code == 4 && dim >= 2 && dim <= 6) {  // custom_mask
+    unsigned bits = 0u;
+    for (int k = 0; k < dim; ++k) {
+      if (w[k] != 0) bits |= (1u << static_cast<unsigned>(k));
+    }
+    return ((custom_mask >> bits) & 1ULL) != 0ULL;
+  }
+  return false;
 }
 
 __device__ inline int dev_locate_in_poly_raw(const DevHomoPoint& h, const std::uint8_t* bk,
@@ -210,7 +246,7 @@ __device__ inline int dev_split_poly_by_support(const DevPoly& in, const ember::
   for (int pass = 0; pass < 2; ++pass) {
     const bool neg_side = (pass == 0);
     DevPoly* dst = neg_side ? out_neg : out_pos;
-    const std::int32_t c_idx = neg_side ? cut_sup_idx : (cut_sup_idx + 1);
+    const std::int32_t c_idx = neg_side ? cut_sup_idx : (cut_sup_idx ^ 1);
     int start = -1;
     for (int i = 0; i < n && start < 0; ++i) {
       const int prev = (i == 0) ? (n - 1) : (i - 1);
@@ -286,11 +322,12 @@ __device__ inline bool dev_extract_axis_ref(const ember::GpuLeafTask& leaf,
 // Trace a single axis-aligned segment (start -> end) along axis `var_axis` with fixed integer
 // coordinates X_{f1}=v1, X_{f2}=v2. Exact match to trace.hpp:242-317.
 // Returns: 1 = ok, 0 = ineligible (try next candidate), -1 = overflow/error (fallback).
+template <int MAX_DIM>
 __device__ inline int dev_trace_axis_segment(const DevLeafView& v, const ember::GpuLeafTask& leaf,
                                              const DevHomoPoint& p_start, const DevHomoPoint& p_end,
                                              const ember::GpuAabb& seg_aabb, int var_axis, int f1,
                                              std::int64_t v1, int f2, std::int64_t v2, int shift,
-                                             bool is_last, std::int64_t w[2]) {
+                                             bool is_last, int dim, std::int64_t w[MAX_DIM]) {
   for (int fi = 0; fi < leaf.frag_count; ++fi) {
     const int gfi = leaf.frag_begin + fi;
     if (ember::gpu_aabb_disjoint(seg_aabb, v.frag_aabbs[gfi])) continue;
@@ -334,8 +371,12 @@ __device__ inline int dev_trace_axis_segment(const DevLeafView& v, const ember::
     if (loc == 0) return 0;  // edge/vertex contact -> ineligible
 
     const int sigma = s_start;
-    for (int k = 0; k < 2; ++k) {
-      std::int64_t term = f.dw[k];
+    const std::int64_t* dw_src =
+        (MAX_DIM == 2) ? f.dw : (v.multi_frag_dw + static_cast<std::size_t>(gfi) * 8u);
+    const int d_lim = (MAX_DIM == 2) ? 2 : dim;
+    for (int k = 0; k < d_lim; ++k) {
+      std::int64_t term = dw_src[k];
+      if (term == 0) continue;
       if (sigma < 0 && !dev_neg_checked(term, &term)) return -1;
       if (!dev_add_checked(w[k], term, &w[k])) return -1;
     }
@@ -379,12 +420,15 @@ __device__ inline ember::GpuAabb dev_make_i64_aabb(const std::int64_t q[3]) {
 // Exact GPU Manhattan-path classification of convex sub-polygon `poly` on `target_sup_idx`.
 // Matches trace.hpp + boolean.hpp indicator/flip semantics 100%.
 // Returns true iff exact verdict (out_keep, out_flip) was proved; false => caller falls back to CPU.
-__device__ inline bool dev_classify_subpoly(const DevLeafView& v, const ember::GpuLeafTask& leaf,
+template <int MAX_DIM>
+__device__ inline bool dev_classify_subpoly(const DevLeafView& v, int leaf_id,
+                                            const ember::GpuLeafTask& leaf,
                                             const std::int64_t ref_xyz[3],
                                             std::int32_t target_sup_idx, const std::uint8_t* pbk,
                                             const std::int32_t* pbi, int pcount,
-                                            const DevHomoPoint* pverts, int op_code,
-                                            bool* out_keep, bool* out_flip) {
+                                            const DevHomoPoint* pverts, int dim, int op_code,
+                                            std::uint64_t custom_mask, bool* out_keep,
+                                            bool* out_flip) {
   const ember::GpuSupportPlane& st = v.supports[target_sup_idx];
 
   // Dominant axis k of target support normal (guaranteed n[k] != 0)
@@ -488,7 +532,12 @@ __device__ inline bool dev_classify_subpoly(const DevLeafView& v, const ember::G
             const std::int64_t t1 = (ord == 0) ? r1 : r2;
             const std::int64_t t2 = (ord == 0) ? r2 : r1;
 
-            std::int64_t w[2] = {leaf.w_ref[0], leaf.w_ref[1]};
+            const int d_lim = (MAX_DIM == 2) ? 2 : dim;
+            std::int64_t w[MAX_DIM];
+            const std::int64_t* wref_src =
+                (MAX_DIM == 2) ? leaf.w_ref
+                               : (v.multi_w_ref + static_cast<std::size_t>(leaf_id) * 8u);
+            for (int k = 0; k < d_lim; ++k) w[k] = wref_src[k];
             bool path_ok = true;
 
             std::int64_t cur_s[3] = {ref_s[0], ref_s[1], ref_s[2]};
@@ -501,9 +550,9 @@ __device__ inline bool dev_classify_subpoly(const DevLeafView& v, const ember::G
               const DevHomoPoint nxt_pt =
                   dev_point_from_scaled(nxt_s[0], nxt_s[1], nxt_s[2], shift);
               const ember::GpuAabb nxt_aabb = dev_make_scaled_aabb(nxt_s, shift);
-              const int rc = dev_trace_axis_segment(v, leaf, cur_pt, nxt_pt,
-                                                    dev_aabb_union(cur_aabb, nxt_aabb), ea, u1,
-                                                    cur_s[u1], u2, cur_s[u2], shift, false, w);
+              const int rc = dev_trace_axis_segment<MAX_DIM>(
+                  v, leaf, cur_pt, nxt_pt, dev_aabb_union(cur_aabb, nxt_aabb), ea, u1, cur_s[u1],
+                  u2, cur_s[u2], shift, false, d_lim, w);
               if (rc < 0) return false;
               if (rc == 0) path_ok = false;
               for (int c = 0; c < 3; ++c) cur_s[c] = nxt_s[c];
@@ -517,9 +566,9 @@ __device__ inline bool dev_classify_subpoly(const DevLeafView& v, const ember::G
               const DevHomoPoint nxt_pt =
                   dev_point_from_scaled(nxt_s[0], nxt_s[1], nxt_s[2], shift);
               const ember::GpuAabb nxt_aabb = dev_make_scaled_aabb(nxt_s, shift);
-              const int rc = dev_trace_axis_segment(v, leaf, cur_pt, nxt_pt,
-                                                    dev_aabb_union(cur_aabb, nxt_aabb), a1, a2,
-                                                    cur_s[a2], ea, cur_s[ea], shift, false, w);
+              const int rc = dev_trace_axis_segment<MAX_DIM>(
+                  v, leaf, cur_pt, nxt_pt, dev_aabb_union(cur_aabb, nxt_aabb), a1, a2, cur_s[a2],
+                  ea, cur_s[ea], shift, false, d_lim, w);
               if (rc < 0) return false;
               if (rc == 0) path_ok = false;
               for (int c = 0; c < 3; ++c) cur_s[c] = nxt_s[c];
@@ -528,16 +577,17 @@ __device__ inline bool dev_classify_subpoly(const DevLeafView& v, const ember::G
             }
 
             if (path_ok && t2 != cur_s[a2]) {
-              const int rc = dev_trace_axis_segment(v, leaf, cur_pt, p2,
-                                                    dev_aabb_union(cur_aabb, aabb2), a2, a1,
-                                                    cur_s[a1], ea, cur_s[ea], shift, false, w);
+              const int rc = dev_trace_axis_segment<MAX_DIM>(
+                  v, leaf, cur_pt, p2, dev_aabb_union(cur_aabb, aabb2), a2, a1, cur_s[a1], ea,
+                  cur_s[ea], shift, false, d_lim, w);
               if (rc < 0) return false;
               if (rc == 0) path_ok = false;
             }
 
             if (path_ok) {
-              const int rc = dev_trace_axis_segment(v, leaf, p2, p3, dev_aabb_union(aabb2, aabb3),
-                                                    ea, u1, r1, u2, r2, shift, true, w);
+              const int rc = dev_trace_axis_segment<MAX_DIM>(
+                  v, leaf, p2, p3, dev_aabb_union(aabb2, aabb3), ea, u1, r1, u2, r2, shift, true,
+                  d_lim, w);
               if (rc < 0) return false;
               if (rc == 0) path_ok = false;
             }
@@ -545,8 +595,12 @@ __device__ inline bool dev_classify_subpoly(const DevLeafView& v, const ember::G
             if (!path_ok) continue;
 
             // Surface-endpoint aggregation D (exact match to trace.hpp:332-361)
-            std::int64_t wf[2] = {w[0], w[1]};
-            std::int64_t wb[2] = {w[0], w[1]};
+            std::int64_t wf[MAX_DIM];
+            std::int64_t wb[MAX_DIM];
+            for (int k = 0; k < d_lim; ++k) {
+              wf[k] = w[k];
+              wb[k] = w[k];
+            }
             int reached = 0;
             bool endpoint_ok = true;
             for (int fi = 0; fi < leaf.frag_count; ++fi) {
@@ -570,8 +624,11 @@ __device__ inline bool dev_classify_subpoly(const DevLeafView& v, const ember::G
                 break;
               }
               ++reached;
-              for (int k = 0; k < 2; ++k) {
-                std::int64_t term = f.dw[k];
+              const std::int64_t* dw_src =
+                  (MAX_DIM == 2) ? f.dw : (v.multi_frag_dw + static_cast<std::size_t>(gfi) * 8u);
+              for (int k = 0; k < d_lim; ++k) {
+                std::int64_t term = dw_src[k];
+                if (term == 0) continue;
                 if (sigma_f < 0 && !dev_neg_checked(term, &term)) return false;
                 std::int64_t* dst = (sigma_ref > 0) ? &wb[k] : &wf[k];
                 if (!dev_add_checked(*dst, term, dst)) return false;
@@ -579,8 +636,8 @@ __device__ inline bool dev_classify_subpoly(const DevLeafView& v, const ember::G
             }
             if (!endpoint_ok || reached == 0) continue;
 
-            const bool in_f = dev_indicator(wf, op_code);
-            const bool in_b = dev_indicator(wb, op_code);
+            const bool in_f = dev_indicator<MAX_DIM>(wf, d_lim, op_code, custom_mask);
+            const bool in_b = dev_indicator<MAX_DIM>(wb, d_lim, op_code, custom_mask);
             *out_keep = (in_f != in_b);
             *out_flip = in_f;
             return true;
@@ -627,8 +684,8 @@ __global__ void k_nnc_leaves(DevLeafView v, int op_code, std::int32_t* leaf_fall
   }
 
   bool keep = false, flip = false;
-  if (!dev_classify_subpoly(v, leaf, ref_xyz, f0.support_index, bk, bi, f0.bound_count, verts,
-                            op_code, &keep, &flip)) {
+  if (!dev_classify_subpoly<2>(v, L, leaf, ref_xyz, f0.support_index, bk, bi, f0.bound_count, verts,
+                               2, op_code, 0ULL, &keep, &flip)) {
     atomicOr(&leaf_fallback[L], 1);
     return;
   }
@@ -637,17 +694,19 @@ __global__ void k_nnc_leaves(DevLeafView v, int op_code, std::int32_t* leaf_fall
 
 // ---- Kernel 2b: General PWN & NSI leaf fragments (1 thread per fragment) ------------
 
+template <int MAX_DIM>
 __global__ void k_general_leaf_fragments(DevLeafView v, const std::int32_t* frag_leaf_id,
-                                         const std::int32_t* frag_local_idx, int op_code,
-                                         std::int32_t* leaf_fallback, CudaLeafOutPoly* out_polys,
-                                         int out_poly_cap, int* out_poly_count,
-                                         std::uint8_t* out_bk, std::int32_t* out_bi,
-                                         int out_bound_cap, int* out_bound_count) {
+                                         const std::int32_t* frag_local_idx, int dim, int op_code,
+                                         std::uint64_t custom_mask, std::int32_t* leaf_fallback,
+                                         CudaLeafOutPoly* out_polys, int out_poly_cap,
+                                         int* out_poly_count, std::uint8_t* out_bk,
+                                         std::int32_t* out_bi, int out_bound_cap,
+                                         int* out_bound_count) {
   const int gf = blockIdx.x * blockDim.x + threadIdx.x;
   if (gf >= v.frag_count) return;
 
   const int L = frag_leaf_id[gf];
-  const std::uint8_t mode = v.leaf_mode[L];
+  const std::uint8_t mode = (MAX_DIM == 2) ? v.leaf_mode[L] : 0u;
   if (mode == 2) return;  // handled by k_nnc_leaves
 
   const ember::GpuLeafTask& leaf = v.leaves[L];
@@ -829,8 +888,9 @@ __global__ void k_general_leaf_fragments(DevLeafView v, const std::int32_t* frag
       vptr = p_verts;
     }
     bool keep = false, flip = false;
-    if (!dev_classify_subpoly(v, leaf, ref_xyz, ft.support_index, subpolys[sp].kind,
-                              subpolys[sp].idx, subpolys[sp].count, vptr, op_code, &keep, &flip)) {
+    if (!dev_classify_subpoly<MAX_DIM>(v, L, leaf, ref_xyz, ft.support_index, subpolys[sp].kind,
+                                       subpolys[sp].idx, subpolys[sp].count, vptr, dim, op_code,
+                                       custom_mask, &keep, &flip)) {
       atomicOr(&leaf_fallback[L], 1);
       return;
     }
@@ -863,9 +923,13 @@ __global__ void k_general_leaf_fragments(DevLeafView v, const std::int32_t* frag
     op_rec.leaf_id = L;
     op_rec.frag_local = flocal;
     op_rec.sub_idx = sp;
-    op_rec.support_index = flip ? (ft.support_index + 1) : ft.support_index;
+    op_rec.support_index = flip ? (ft.support_index ^ 1) : ft.support_index;
     op_rec.bounds_begin = b_cur;
     op_rec.bounds_count = poly.count;
+    op_rec.flipped = flip ? 1u : 0u;
+    op_rec.pad[0] = 0u;
+    op_rec.pad[1] = 0u;
+    op_rec.pad[2] = 0u;
     out_polys[p_base + k] = op_rec;
     for (int j = 0; j < poly.count; ++j) {
       const int src = flip ? (poly.count - 1 - j) : j;
@@ -1077,6 +1141,8 @@ bool cuda_run_leaf_batch(const ember::GpuLeafBatchView& batch, const std::int32_
   view.bound_index = d_bi.ptr;
   view.leaves = d_leaves.ptr;
   view.leaf_mode = d_lmode.ptr;
+  view.multi_w_ref = nullptr;
+  view.multi_frag_dw = nullptr;
   view.leaf_count = batch.leaf_count;
   view.frag_count = batch.frag_count;
 
@@ -1088,10 +1154,11 @@ bool cuda_run_leaf_batch(const ember::GpuLeafBatchView& batch, const std::int32_
   }
   if (has_gen && batch.frag_count > 0) {
     const int grid_f = (batch.frag_count + block - 1) / block;
-    k_general_leaf_fragments<<<grid_f, block>>>(
-        view, d_fleaf.ptr, d_flocal.ptr, op_code, d_fallback.ptr, d_out_polys.ptr, out_poly_cap,
-        d_out_pcount.ptr, d_out_bk.ptr, d_out_bi.ptr, out_bound_cap, d_out_bcount.ptr);
-    if (!check_cuda(cudaGetLastError(), "k_general_leaf_fragments launch", err_msg)) return false;
+    k_general_leaf_fragments<2><<<grid_f, block>>>(
+        view, d_fleaf.ptr, d_flocal.ptr, 2, op_code, 0ULL, d_fallback.ptr, d_out_polys.ptr,
+        out_poly_cap, d_out_pcount.ptr, d_out_bk.ptr, d_out_bi.ptr, out_bound_cap,
+        d_out_bcount.ptr);
+    if (!check_cuda(cudaGetLastError(), "k_general_leaf_fragments<2> launch", err_msg)) return false;
   }
 
   if (ev_k_1.valid) cudaEventRecord(ev_k_1.ev);
@@ -1153,6 +1220,284 @@ bool cuda_run_leaf_batch(const ember::GpuLeafBatchView& batch, const std::int32_
 
   if (ev_d2h_1.valid) cudaEventRecord(ev_d2h_1.ev);
   if (!check_cuda(cudaDeviceSynchronize(), "cuda_run_leaf_batch final sync", err_msg)) return false;
+
+  if (stats != nullptr) {
+    int gpu_ok = 0, fb_cnt = 0;
+    for (int L = 0; L < batch.leaf_count; ++L) {
+      if (out->leaf_fallback[static_cast<std::size_t>(L)] == 0) ++gpu_ok;
+      else ++fb_cnt;
+    }
+    stats->gpu_leaves = gpu_ok;
+    stats->fallback_leaves = fb_cnt;
+    stats->gpu_polys_emitted = static_cast<int>(out->polys.size());
+    float ms = 0.0f;
+    if (ev_h2d_0.valid && ev_h2d_1.valid &&
+        cudaEventElapsedTime(&ms, ev_h2d_0.ev, ev_h2d_1.ev) == cudaSuccess) {
+      stats->h2d_ms = static_cast<double>(ms);
+    }
+    if (ev_h2d_1.valid && ev_k_1.valid &&
+        cudaEventElapsedTime(&ms, ev_h2d_1.ev, ev_k_1.ev) == cudaSuccess) {
+      stats->kernel_ms = static_cast<double>(ms);
+    }
+    if (ev_k_1.valid && ev_d2h_1.valid &&
+        cudaEventElapsedTime(&ms, ev_k_1.ev, ev_d2h_1.ev) == cudaSuccess) {
+      stats->d2h_ms = static_cast<double>(ms);
+    }
+  }
+  return true;
+}
+
+bool cuda_run_multi_leaf_batch(const ember::GpuLeafBatchView& batch,
+                               const std::int64_t* multi_w_ref,
+                               const std::int64_t* multi_frag_dw, int dim, int op_code,
+                               std::uint64_t custom_mask, const std::int32_t* frag_leaf_id,
+                               const std::int32_t* frag_local_idx, CudaLeafBatchOutput* out,
+                               CudaStats* stats, std::string* err_msg) {
+  if (out == nullptr) {
+    if (err_msg != nullptr) *err_msg = "null output in cuda_run_multi_leaf_batch";
+    return false;
+  }
+  out->leaf_fallback.clear();
+  out->nnc_verdict.clear();
+  out->polys.clear();
+  out->bound_kind.clear();
+  out->bound_index.clear();
+
+  if (stats != nullptr) {
+    *stats = CudaStats{};
+    stats->available = cuda_is_available();
+    stats->device_name = cuda_get_device_name();
+    stats->total_leaves = batch.leaf_count;
+    stats->total_frags = batch.frag_count;
+  }
+  if (dim < 2 || dim > 8) {
+    if (err_msg != nullptr) *err_msg = "invalid dim in cuda_run_multi_leaf_batch";
+    return false;
+  }
+  if (op_code < 0 || op_code > 4 || (op_code == 4 && dim > 6)) {
+    if (err_msg != nullptr) *err_msg = "invalid op_code/dim in cuda_run_multi_leaf_batch";
+    return false;
+  }
+  if (batch.leaf_count < 0 || batch.support_count < 0 || batch.edge_count < 0 ||
+      batch.frag_count < 0 || batch.bound_count < 0) {
+    if (err_msg != nullptr) *err_msg = "negative counts in GpuLeafBatchView";
+    return false;
+  }
+  if (batch.leaf_count == 0) return true;
+  if (batch.supports == nullptr || batch.leaves == nullptr || multi_w_ref == nullptr) {
+    if (err_msg != nullptr) *err_msg = "null required pointers in cuda_run_multi_leaf_batch";
+    return false;
+  }
+  if (batch.edge_count > 0 && batch.edges == nullptr) {
+    if (err_msg != nullptr) *err_msg = "null edge pointers in cuda_run_multi_leaf_batch";
+    return false;
+  }
+  if (batch.frag_count > 0 &&
+      (batch.frags == nullptr || batch.frag_aabbs == nullptr || multi_frag_dw == nullptr ||
+       frag_leaf_id == nullptr || frag_local_idx == nullptr)) {
+    if (err_msg != nullptr) *err_msg = "null fragment pointers in cuda_run_multi_leaf_batch";
+    return false;
+  }
+  if (batch.bound_count > 0 && (batch.bound_kind == nullptr || batch.bound_index == nullptr)) {
+    if (err_msg != nullptr) *err_msg = "null bound pointers in cuda_run_multi_leaf_batch";
+    return false;
+  }
+
+  const std::size_t n_sup = static_cast<std::size_t>(batch.support_count);
+  const std::size_t n_edg = static_cast<std::size_t>(batch.edge_count);
+  const std::size_t n_frg = static_cast<std::size_t>(batch.frag_count);
+  const std::size_t n_bnd = static_cast<std::size_t>(batch.bound_count);
+  const std::size_t n_lf = static_cast<std::size_t>(batch.leaf_count);
+
+  const std::int64_t kIntMax64 = static_cast<std::int64_t>(INT_MAX);
+  std::int64_t poly_cap_64 = static_cast<std::int64_t>(batch.frag_count) * 4;
+  if (poly_cap_64 < 65536) poly_cap_64 = 65536;
+  if (poly_cap_64 > kIntMax64) poly_cap_64 = kIntMax64;
+  std::int64_t bound_cap_64 = static_cast<std::int64_t>(batch.frag_count) * 20;
+  if (bound_cap_64 < 262144) bound_cap_64 = 262144;
+  if (bound_cap_64 > kIntMax64) bound_cap_64 = kIntMax64;
+  const int out_poly_cap = static_cast<int>(poly_cap_64);
+  const int out_bound_cap = static_cast<int>(bound_cap_64);
+
+  DeviceBuf<ember::GpuSupportPlane> d_sup;
+  DeviceBuf<ember::GpuEdgePlane> d_edg;
+  DeviceBuf<ember::GpuFragMeta> d_frg;
+  DeviceBuf<ember::GpuAabb> d_aabb;
+  DeviceBuf<std::uint8_t> d_bk;
+  DeviceBuf<std::int32_t> d_bi;
+  DeviceBuf<ember::GpuLeafTask> d_leaves;
+  DeviceBuf<std::int64_t> d_mwref, d_mfdw;
+  DeviceBuf<std::int32_t> d_fleaf, d_flocal;
+  DeviceBuf<std::int32_t> d_fallback;
+  DeviceBuf<CudaLeafOutPoly> d_out_polys;
+  DeviceBuf<std::uint8_t> d_out_bk;
+  DeviceBuf<std::int32_t> d_out_bi;
+  DeviceBuf<int> d_out_pcount, d_out_bcount;
+
+  if (!check_cuda(d_sup.alloc(n_sup), "cudaMalloc d_sup", err_msg)) return false;
+  if (!check_cuda(d_edg.alloc(n_edg), "cudaMalloc d_edg", err_msg)) return false;
+  if (!check_cuda(d_frg.alloc(n_frg), "cudaMalloc d_frg", err_msg)) return false;
+  if (!check_cuda(d_aabb.alloc(n_frg), "cudaMalloc d_aabb", err_msg)) return false;
+  if (!check_cuda(d_bk.alloc(n_bnd), "cudaMalloc d_bk", err_msg)) return false;
+  if (!check_cuda(d_bi.alloc(n_bnd), "cudaMalloc d_bi", err_msg)) return false;
+  if (!check_cuda(d_leaves.alloc(n_lf), "cudaMalloc d_leaves", err_msg)) return false;
+  if (!check_cuda(d_mwref.alloc(n_lf * 8u), "cudaMalloc d_mwref", err_msg)) return false;
+  if (!check_cuda(d_mfdw.alloc(n_frg * 8u), "cudaMalloc d_mfdw", err_msg)) return false;
+  if (!check_cuda(d_fleaf.alloc(n_frg), "cudaMalloc d_fleaf", err_msg)) return false;
+  if (!check_cuda(d_flocal.alloc(n_frg), "cudaMalloc d_flocal", err_msg)) return false;
+  if (!check_cuda(d_fallback.alloc(n_lf), "cudaMalloc d_fallback", err_msg)) return false;
+  if (!check_cuda(d_out_polys.alloc(static_cast<std::size_t>(out_poly_cap)),
+                  "cudaMalloc d_out_polys", err_msg))
+    return false;
+  if (!check_cuda(d_out_bk.alloc(static_cast<std::size_t>(out_bound_cap)), "cudaMalloc d_out_bk",
+                  err_msg))
+    return false;
+  if (!check_cuda(d_out_bi.alloc(static_cast<std::size_t>(out_bound_cap)), "cudaMalloc d_out_bi",
+                  err_msg))
+    return false;
+  if (!check_cuda(d_out_pcount.alloc(1), "cudaMalloc d_out_pcount", err_msg)) return false;
+  if (!check_cuda(d_out_bcount.alloc(1), "cudaMalloc d_out_bcount", err_msg)) return false;
+
+  CudaEventGuard ev_h2d_0, ev_h2d_1, ev_k_1, ev_d2h_1;
+  if (ev_h2d_0.valid) cudaEventRecord(ev_h2d_0.ev);
+
+  if (n_sup > 0 && !check_cuda(cudaMemcpy(d_sup.ptr, batch.supports,
+                                          n_sup * sizeof(ember::GpuSupportPlane),
+                                          cudaMemcpyHostToDevice),
+                               "H2D sup", err_msg))
+    return false;
+  if (n_edg > 0 && !check_cuda(cudaMemcpy(d_edg.ptr, batch.edges,
+                                          n_edg * sizeof(ember::GpuEdgePlane),
+                                          cudaMemcpyHostToDevice),
+                               "H2D edg", err_msg))
+    return false;
+  if (n_frg > 0) {
+    if (!check_cuda(cudaMemcpy(d_frg.ptr, batch.frags, n_frg * sizeof(ember::GpuFragMeta),
+                               cudaMemcpyHostToDevice),
+                    "H2D frg", err_msg))
+      return false;
+    if (!check_cuda(cudaMemcpy(d_aabb.ptr, batch.frag_aabbs, n_frg * sizeof(ember::GpuAabb),
+                               cudaMemcpyHostToDevice),
+                    "H2D aabb", err_msg))
+      return false;
+    if (!check_cuda(cudaMemcpy(d_mfdw.ptr, multi_frag_dw, n_frg * 8u * sizeof(std::int64_t),
+                               cudaMemcpyHostToDevice),
+                    "H2D mfdw", err_msg))
+      return false;
+    if (!check_cuda(cudaMemcpy(d_fleaf.ptr, frag_leaf_id, n_frg * sizeof(std::int32_t),
+                               cudaMemcpyHostToDevice),
+                    "H2D fleaf", err_msg))
+      return false;
+    if (!check_cuda(cudaMemcpy(d_flocal.ptr, frag_local_idx, n_frg * sizeof(std::int32_t),
+                               cudaMemcpyHostToDevice),
+                    "H2D flocal", err_msg))
+      return false;
+  }
+  if (n_bnd > 0) {
+    if (!check_cuda(cudaMemcpy(d_bk.ptr, batch.bound_kind, n_bnd * sizeof(std::uint8_t),
+                               cudaMemcpyHostToDevice),
+                    "H2D bk", err_msg))
+      return false;
+    if (!check_cuda(cudaMemcpy(d_bi.ptr, batch.bound_index, n_bnd * sizeof(std::int32_t),
+                               cudaMemcpyHostToDevice),
+                    "H2D bi", err_msg))
+      return false;
+  }
+  if (!check_cuda(cudaMemcpy(d_leaves.ptr, batch.leaves, n_lf * sizeof(ember::GpuLeafTask),
+                             cudaMemcpyHostToDevice),
+                  "H2D leaves", err_msg))
+    return false;
+  if (!check_cuda(cudaMemcpy(d_mwref.ptr, multi_w_ref, n_lf * 8u * sizeof(std::int64_t),
+                             cudaMemcpyHostToDevice),
+                  "H2D mwref", err_msg))
+    return false;
+  if (!check_cuda(cudaMemset(d_fallback.ptr, 0, n_lf * sizeof(std::int32_t)), "memset fallback",
+                  err_msg))
+    return false;
+  if (!check_cuda(cudaMemset(d_out_pcount.ptr, 0, sizeof(int)), "memset pcount", err_msg))
+    return false;
+  if (!check_cuda(cudaMemset(d_out_bcount.ptr, 0, sizeof(int)), "memset bcount", err_msg))
+    return false;
+  if (!check_cuda(cudaMemset(d_out_polys.ptr, 0xff,
+                             static_cast<std::size_t>(out_poly_cap) * sizeof(CudaLeafOutPoly)),
+                  "memset d_out_polys", err_msg))
+    return false;
+
+  if (ev_h2d_1.valid) cudaEventRecord(ev_h2d_1.ev);
+
+  DevLeafView view;
+  view.supports = d_sup.ptr;
+  view.edges = d_edg.ptr;
+  view.frags = d_frg.ptr;
+  view.frag_aabbs = d_aabb.ptr;
+  view.bound_kind = d_bk.ptr;
+  view.bound_index = d_bi.ptr;
+  view.leaves = d_leaves.ptr;
+  view.leaf_mode = nullptr;
+  view.multi_w_ref = d_mwref.ptr;
+  view.multi_frag_dw = d_mfdw.ptr;
+  view.leaf_count = batch.leaf_count;
+  view.frag_count = batch.frag_count;
+
+  const int block = 128;
+  if (batch.frag_count > 0) {
+    const int grid_f = (batch.frag_count + block - 1) / block;
+    k_general_leaf_fragments<8><<<grid_f, block>>>(
+        view, d_fleaf.ptr, d_flocal.ptr, dim, op_code, custom_mask, d_fallback.ptr, d_out_polys.ptr,
+        out_poly_cap, d_out_pcount.ptr, d_out_bk.ptr, d_out_bi.ptr, out_bound_cap,
+        d_out_bcount.ptr);
+    if (!check_cuda(cudaGetLastError(), "k_general_leaf_fragments<8> launch", err_msg))
+      return false;
+  }
+
+  if (ev_k_1.valid) cudaEventRecord(ev_k_1.ev);
+
+  out->leaf_fallback.assign(n_lf, 0);
+  if (!check_cuda(cudaMemcpy(out->leaf_fallback.data(), d_fallback.ptr,
+                             n_lf * sizeof(std::int32_t), cudaMemcpyDeviceToHost),
+                  "D2H fallback", err_msg))
+    return false;
+
+  int h_pcount = 0, h_bcount = 0;
+  if (!check_cuda(cudaMemcpy(&h_pcount, d_out_pcount.ptr, sizeof(int), cudaMemcpyDeviceToHost),
+                  "D2H pcount", err_msg))
+    return false;
+  if (!check_cuda(cudaMemcpy(&h_bcount, d_out_bcount.ptr, sizeof(int), cudaMemcpyDeviceToHost),
+                  "D2H bcount", err_msg))
+    return false;
+
+  if (h_pcount < 0 || h_bcount < 0) {
+    for (int L = 0; L < batch.leaf_count; ++L) out->leaf_fallback[static_cast<std::size_t>(L)] = 1;
+  } else {
+    const int copy_p = (h_pcount > out_poly_cap) ? out_poly_cap : h_pcount;
+    const int copy_b = (h_bcount > out_bound_cap) ? out_bound_cap : h_bcount;
+    if (copy_p > 0) {
+      out->polys.resize(static_cast<std::size_t>(copy_p));
+      if (!check_cuda(cudaMemcpy(out->polys.data(), d_out_polys.ptr,
+                                 static_cast<std::size_t>(copy_p) * sizeof(CudaLeafOutPoly),
+                                 cudaMemcpyDeviceToHost),
+                      "D2H out_polys", err_msg))
+        return false;
+    }
+    if (copy_b > 0) {
+      out->bound_kind.resize(static_cast<std::size_t>(copy_b));
+      out->bound_index.resize(static_cast<std::size_t>(copy_b));
+      if (!check_cuda(cudaMemcpy(out->bound_kind.data(), d_out_bk.ptr,
+                                 static_cast<std::size_t>(copy_b) * sizeof(std::uint8_t),
+                                 cudaMemcpyDeviceToHost),
+                      "D2H out_bk", err_msg))
+        return false;
+      if (!check_cuda(cudaMemcpy(out->bound_index.data(), d_out_bi.ptr,
+                                 static_cast<std::size_t>(copy_b) * sizeof(std::int32_t),
+                                 cudaMemcpyDeviceToHost),
+                      "D2H out_bi", err_msg))
+        return false;
+    }
+  }
+
+  if (ev_d2h_1.valid) cudaEventRecord(ev_d2h_1.ev);
+  if (!check_cuda(cudaDeviceSynchronize(), "cuda_run_multi_leaf_batch final sync", err_msg))
+    return false;
 
   if (stats != nullptr) {
     int gpu_ok = 0, fb_cnt = 0;

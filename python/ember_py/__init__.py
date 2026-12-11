@@ -102,7 +102,9 @@ def _find_library(lib_path: Optional[Union[str, os.PathLike]]) -> str:
         here / "build-api" / "libember_api.so",
         here / "libember_api.so",
         here / "build" / "libember_api.dylib",
+        here / "build" / "Release" / "ember_api.dll",
         here / "build" / "ember_api.dll",
+        here / "ember_api.dll",
     ]
     for c in candidates:
         if c.is_file():
@@ -305,8 +307,9 @@ class Session:
         nsi: bool = False,
         nnc: bool = False,
         leaf_threshold: int = 25,
-        max_depth: int = 16,
+        max_depth: int = 20,
         want_esoup: bool = False,
+        auto_leaf_threshold: bool = False,
     ) -> BooleanResult:
         if not self._handle:
             raise RuntimeError("Session is closed")
@@ -337,7 +340,7 @@ class Session:
             ab_ptr,
             1 if nsi else 0,
             1 if nnc else 0,
-            int(leaf_threshold),
+            -1 if auto_leaf_threshold else int(leaf_threshold),
             int(max_depth),
             1 if want_esoup else 0,
             ctypes.byref(res),
@@ -353,8 +356,9 @@ class Session:
         nsi: bool = False,
         nnc: bool = False,
         leaf_threshold: int = 25,
-        max_depth: int = 16,
+        max_depth: int = 20,
         want_esoup: bool = True,
+        auto_leaf_threshold: bool = False,
     ) -> BooleanResult:
         if not self._handle:
             raise RuntimeError("Session is closed")
@@ -370,7 +374,7 @@ class Session:
             ctypes.byref(rm_b),
             1 if nsi else 0,
             1 if nnc else 0,
-            int(leaf_threshold),
+            -1 if auto_leaf_threshold else int(leaf_threshold),
             int(max_depth),
             1 if want_esoup else 0,
             ctypes.byref(res),
@@ -384,8 +388,9 @@ class Session:
         custom_mask: int = 0,
         face_attrs: Optional[Sequence] = None,
         leaf_threshold: int = 25,
-        max_depth: int = 16,
+        max_depth: int = 20,
         want_esoup: bool = False,
+        auto_leaf_threshold: bool = False,
     ) -> BooleanResult:
         if not self._handle:
             raise RuntimeError("Session is closed")
@@ -421,7 +426,7 @@ class Session:
             n,
             raw_arr,
             attr_ptrs,
-            int(leaf_threshold),
+            -1 if auto_leaf_threshold else int(leaf_threshold),
             int(max_depth),
             1 if want_esoup else 0,
             ctypes.byref(res),

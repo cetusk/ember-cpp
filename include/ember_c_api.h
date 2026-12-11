@@ -28,6 +28,9 @@ enum EmberOp {
   EMBER_OP_CUSTOM_MASK = 4
 };
 
+/* Pass as leaf_threshold to opt in to bounded adaptive high-valence pole escalation (default: 0 => strict L=25). */
+#define EMBER_AUTO_LEAF_THRESHOLD (-1)
+
 typedef struct EmberSession EmberSession;
 
 typedef struct EmberRawMesh {

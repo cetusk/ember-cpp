@@ -65,8 +65,30 @@ struct Options {
   int max_depth = kDefaultCliMaxDepth;
   int threads = kDefaultCliThreads;
   bool use_gpu = false;
+  bool auto_leaf_threshold = false;
   ember::InputAssumptions assumptions;
 };
+
+// Bounded adaptive leaf-threshold escalation schedule for opt-in high-valence pole handling.
+// Returns true when an exit=capacity cell-tree failure is retryable via leaf-threshold escalation
+// (either max-depth exhaustion or an unsplit high-valence leaf exceeding max_leaf_fragments).
+inline bool is_auto_leaf_retryable(Exit ex, const Failure& f) noexcept {
+  if (ex != Exit::capacity || !f.has_cell) return false;
+  return f.cell == ember::CellError::limit_depth ||
+         f.cell == ember::CellError::limit_fragments;
+}
+
+// Returns the next larger threshold (<= min(512, max_limit)), or -1 when exhausted.
+inline int next_auto_leaf_threshold(int cur, int max_limit, int needed_frags = 0) noexcept {
+  const int cap = (max_limit > 0 && max_limit < 512) ? max_limit : 512;
+  if (cur >= cap) return -1;
+  const int floor_need = (needed_frags > cur) ? needed_frags : (cur + 1);
+  static constexpr int kSchedule[] = {48, 96, 192, 256, 384, 512};
+  for (int s : kSchedule) {
+    if (s >= floor_need) return (s <= cap) ? s : cap;
+  }
+  return (cur < cap) ? cap : -1;
+}
 
 // 入力総面数と CLI 設定から ArenaLimits を構成する。
 // - total_faces <= o.leaf_threshold: 単一セル（第 1 段の軽量器。総面数 0 でも max_faces = 1）
@@ -78,7 +100,7 @@ inline bool make_cli_arena_limits(int total_faces, const Options& o, ArenaLimits
   if (o.max_depth < 1 || o.max_depth > ember::kCellMaxDepth) return false;
   ArenaLimits lim;
   lim.max_faces = (total_faces > 0) ? total_faces : 1;
-  if (total_faces > o.leaf_threshold) {
+  if (total_faces > o.leaf_threshold || total_faces > kDefaultCliLeafThreshold) {
     const long long F = total_faces;
     const long long mlf_target = static_cast<long long>(o.leaf_threshold) + kDefaultCliLeafHeadroom;
     const long long mlf = (F < mlf_target) ? F : mlf_target;
@@ -183,6 +205,20 @@ struct GpuTelemetry {
   double fallback_ms = 0.0;
 };
 
+struct Stage2Telemetry {
+  int max_leaf_frags = 0;
+  int support_planes_used = 0;
+  int support_planes_cap = 0;
+  int edge_planes_used = 0;
+  int edge_planes_cap = 0;
+  int frag_used = 0;
+  int frag_cap = 0;
+  int bound_used = 0;
+  int bound_cap = 0;
+  int leaf_threshold_used = 0;
+  int auto_leaf_retries = 0;
+};
+
 struct RunOutput {
   ember::BooleanCounts counts;  // 公開された件数（--dry-run なら計数だけ）
   std::string exact_text;       // 厳密表現（テキスト ember-soup 3 またはバイナリ ESUP v1。--dry-run では空）
@@ -195,6 +231,7 @@ struct RunOutput {
   bool used_cells = false;
   bool used_gpu = false;
   GpuTelemetry gpu;
+  Stage2Telemetry stage2;
 };
 
 namespace detail_run {
@@ -550,9 +587,10 @@ struct SubtreeWorkerScratch {
     const long long want_extra = 4096LL + kAuxReserve;
     const long long extra_sup = (want_extra < rem_sup) ? want_extra : rem_sup;
     const int init_sup = base_sup + ((extra_sup > 0) ? static_cast<int>(extra_sup) : 0);
-    sup.assign(static_cast<std::size_t>(init_sup), sproto);
-    for (int i = 0; i < base_sup; ++i)
-      sup[static_cast<std::size_t>(i)] = shared_pools.supports[i];
+    sup.clear();
+    sup.reserve(static_cast<std::size_t>(init_sup));
+    sup.insert(sup.end(), shared_pools.supports, shared_pools.supports + base_sup);
+    sup.resize(static_cast<std::size_t>(init_sup), sproto);
 
     const long long want_f_ll =
         (static_cast<long long>(max_frontier_frags) * 8LL > 16384LL)
@@ -591,6 +629,207 @@ struct SubtreeWorkerScratch {
   }
 };
 
+// Parallel triangle plane + AABB pre-builder (100% bit-identical to ember::boolean_build).
+// Populates pools->supports[0..2*total+5], pools->edges[0..6*total-1], cw->frag[0..total-1],
+// cw->frag_aabb[0..total-1], cw->bkind/bindex/bref[0..3*total-1], and work->face_dw[0..2*total-1].
+inline bool build_triangles_parallel(const ember::MeshInput& A, const ember::MeshInput& B,
+                                     int num_threads, ember::PlanePools* pools,
+                                     ember::BooleanWork* work, ember::CellWork* cw,
+                                     ember::Box* out_box, ember::DefinedPoint* out_ref,
+                                     bool* out_fp_failed) {
+  *out_fp_failed = false;
+  if (A.count < 0 || B.count < 0 || (A.count > 0 && A.tris == nullptr) ||
+      (B.count > 0 && B.tris == nullptr))
+    return false;
+  const int fa = A.count;
+  const int fb = B.count;
+  if (fa > ember::kBoolArithMaxFaces - fb) return false;
+  const int total = fa + fb;
+  if (total <= 0 || total > ember::kBoolArithMaxFaces) return false;
+  if (total > work->face_capacity || 3 * total > work->bound_capacity ||
+      2 * total + 6 > pools->support_capacity || 6 * total > pools->edge_capacity ||
+      total > cw->frag_capacity || 3 * total > cw->bound_capacity)
+    return false;
+
+  const int workers = (num_threads < total) ? num_threads : total;
+  std::vector<std::int64_t> t_lo(static_cast<std::size_t>(workers) * 3u, 0);
+  std::vector<std::int64_t> t_hi(static_cast<std::size_t>(workers) * 3u, 0);
+  std::vector<unsigned char> t_any(static_cast<std::size_t>(workers), 0);
+  std::atomic<bool> failed(false);
+  std::atomic<bool> fp_bad(false);
+  const std::int64_t limit = ember::kCoordLimitV - 1;
+
+  auto worker_fn = [&](int wid) {
+    if (check_fp_environment() != FpEnvError::ok) {
+      fp_bad.store(true, std::memory_order_release);
+      failed.store(true, std::memory_order_release);
+      return;
+    }
+    const int f_begin = static_cast<int>((static_cast<long long>(total) * wid) / workers);
+    const int f_end = static_cast<int>((static_cast<long long>(total) * (wid + 1)) / workers);
+    std::int64_t lo[3] = {0, 0, 0};
+    std::int64_t hi[3] = {0, 0, 0};
+    bool any = false;
+
+    for (int f = f_begin; f < f_end; ++f) {
+      if ((f & 255) == 0 && failed.load(std::memory_order_relaxed)) return;
+      const ember::TriangleInput& t = (f < fa) ? A.tris[f] : B.tris[f - fa];
+      for (int k = 0; k < 3; ++k) {
+        for (int c = 0; c < 3; ++c) {
+          if (t.v[k][c] > limit || t.v[k][c] < -limit) {
+            failed.store(true, std::memory_order_release);
+            return;
+          }
+        }
+      }
+      auto q0 = Entry::make_point(t.v[0][0], t.v[0][1], t.v[0][2]);
+      auto q1 = Entry::make_point(t.v[1][0], t.v[1][1], t.v[1][2]);
+      auto q2 = Entry::make_point(t.v[2][0], t.v[2][1], t.v[2][2]);
+      if (!q0.ok() || !q1.ok() || !q2.ok()) {
+        failed.store(true, std::memory_order_release);
+        return;
+      }
+      auto tp = ember::triangle_planes_from_points(q0.value(), q1.value(), q2.value());
+      if (!tp.ok()) {
+        failed.store(true, std::memory_order_release);
+        return;
+      }
+      ember::FaceAabb faabb;
+      faabb.bounded = true;
+      for (int c = 0; c < 3; ++c) {
+        std::int64_t mn = t.v[0][c];
+        std::int64_t mx = t.v[0][c];
+        if (t.v[1][c] < mn) mn = t.v[1][c];
+        if (t.v[1][c] > mx) mx = t.v[1][c];
+        if (t.v[2][c] < mn) mn = t.v[2][c];
+        if (t.v[2][c] > mx) mx = t.v[2][c];
+        faabb.lo[c] = mn;
+        faabb.hi[c] = mx;
+        if (!any || mn < lo[c]) lo[c] = mn;
+        if (!any || mx > hi[c]) hi[c] = mx;
+      }
+      any = true;
+
+      pools->supports[2 * f] = tp.value().support();
+      pools->supports[2 * f + 1] = ember::negate_plane(tp.value().support());
+
+      const int b_off = 3 * f;
+      for (int e = 0; e < 3; ++e) {
+        const EdgePlane& ep = tp.value().edge(e);
+        const int ei = 6 * f + 2 * e;
+        const int eni = ei + 1;
+        pools->edges[ei] = ep;
+        pools->edges[eni] = ember::negate_plane(ep);
+        cw->bkind[b_off + e] = BoundKind::edge;
+        cw->bindex[b_off + e] = ei;
+        cw->bref[b_off + e].kind = BoundKind::edge;
+        cw->bref[b_off + e].index = ei;
+        cw->bref[b_off + e].index_neg = eni;
+      }
+      work->face_dw[2 * f + 0] = (f < fa) ? 1 : 0;
+      work->face_dw[2 * f + 1] = (f < fa) ? 0 : 1;
+
+      SoupFace& sf = cw->frag[f];
+      sf.support_index = 2 * f;
+      sf.bounds.kind = &cw->bkind[b_off];
+      sf.bounds.index = &cw->bindex[b_off];
+      sf.bounds.edges = pools->edges;
+      sf.bounds.supports = pools->supports;
+      sf.bounds.count = 3;
+      sf.dw = &work->face_dw[2 * f];
+      sf.id = static_cast<long long>(f);
+      if (cw->frag_aabb != nullptr) cw->frag_aabb[f] = faabb;
+    }
+    if (any) {
+      t_any[static_cast<std::size_t>(wid)] = 1;
+      for (int c = 0; c < 3; ++c) {
+        t_lo[static_cast<std::size_t>(wid) * 3u + static_cast<std::size_t>(c)] = lo[c];
+        t_hi[static_cast<std::size_t>(wid) * 3u + static_cast<std::size_t>(c)] = hi[c];
+      }
+    }
+  };
+
+  if (workers <= 1) {
+    worker_fn(0);
+  } else {
+    std::vector<std::thread> threads;
+    bool spawn_failed = false;
+    {
+      ThreadJoiner joiner{threads};
+      try {
+        threads.reserve(static_cast<std::size_t>(workers));
+        for (int w = 0; w < workers; ++w) threads.emplace_back(worker_fn, w);
+      } catch (...) {
+        spawn_failed = true;
+        failed.store(true, std::memory_order_release);
+      }
+    }
+    if (spawn_failed) return false;
+  }
+  if (fp_bad.load(std::memory_order_acquire)) {
+    *out_fp_failed = true;
+    return false;
+  }
+  if (failed.load(std::memory_order_acquire)) return false;
+
+  std::int64_t glo[3] = {0, 0, 0};
+  std::int64_t ghi[3] = {0, 0, 0};
+  bool any = false;
+  for (int w = 0; w < workers; ++w) {
+    if (!t_any[static_cast<std::size_t>(w)]) continue;
+    for (int c = 0; c < 3; ++c) {
+      const std::int64_t l = t_lo[static_cast<std::size_t>(w) * 3u + static_cast<std::size_t>(c)];
+      const std::int64_t h = t_hi[static_cast<std::size_t>(w) * 3u + static_cast<std::size_t>(c)];
+      if (!any || l < glo[c]) glo[c] = l;
+      if (!any || h > ghi[c]) ghi[c] = h;
+    }
+    any = true;
+  }
+  if (!any) return false;
+
+  for (int c = 0; c < 3; ++c) {
+    glo[c] -= 1;
+    ghi[c] += 1;
+    out_box->lo[c] = glo[c];
+    out_box->hi[c] = ghi[c];
+  }
+  pools->support_count = 2 * total;
+  pools->edge_count = 6 * total;
+
+  auto make_box_plane = [](int axis, std::int64_t val,
+                           int sgn) -> Fallible<SupportPlane, ember::PlaneEntryError> {
+    ember::BoundedInt<2> n[3];
+    for (int i = 0; i < 3; ++i) {
+      if (!ember::BoundedInt<2>::try_from_i64((i == axis) ? sgn : 0, n[i]))
+        return Fallible<SupportPlane, ember::PlaneEntryError>::failure(
+            ember::PlaneEntryError::out_of_range);
+    }
+    ember::BoundedInt<63> d;
+    if (!ember::BoundedInt<63>::try_from_i64((sgn > 0) ? -val : val, d))
+      return Fallible<SupportPlane, ember::PlaneEntryError>::failure(
+          ember::PlaneEntryError::out_of_range);
+    return Entry::make_plane(n[0], n[1], n[2], d);
+  };
+  for (int axis = 0; axis < 3; ++axis) {
+    auto ph = make_box_plane(axis, ghi[axis], 1);
+    auto pl = make_box_plane(axis, glo[axis], -1);
+    if (!ph.ok() || !pl.ok()) return false;
+    out_box->face[2 * axis] = pools->support_count;
+    pools->supports[pools->support_count++] = ph.value();
+    out_box->face[2 * axis + 1] = pools->support_count;
+    pools->supports[pools->support_count++] = pl.value();
+  }
+  auto rp = ember::intersect_3_planes(pools->supports[out_box->face[1]],
+                                      pools->supports[out_box->face[3]],
+                                      pools->supports[out_box->face[5]]);
+  if (!rp.ok()) return false;
+  out_ref->slot.assign(rp.value());
+  out_ref->def[0] = out_box->face[1];
+  out_ref->def[1] = out_box->face[3];
+  out_ref->def[2] = out_box->face[5];
+  return true;
+}
+
 // Track I-3 (EMBER §4.5.4): フロンティア分割 → 並列部分木構築 → 直列 DFS 完全一致マージ。
 inline ParallelTreeOutcome build_leaves_parallel_tree(
     const ember::MeshInput& A, const ember::MeshInput& B, ember::BoolOp op, int num_threads,
@@ -599,7 +838,11 @@ inline ParallelTreeOutcome build_leaves_parallel_tree(
     ember::CellLeafJob* leaves, int leaf_capacity, ember::CellTreePlan* plan,
     ember::CellDiagnostics* cd, ember::CellFailure* cf) {
   try {
-    int frontier_depth = (num_threads >= 8) ? 4 : 3;
+    const long long total_in = static_cast<long long>(A.count) + B.count;
+    int frontier_depth =
+        (num_threads >= 8 && total_in >= 16384 && clim.max_depth >= 6)
+            ? 5
+            : ((num_threads >= 8) ? 4 : 3);
     if (frontier_depth > clim.max_depth - 1) frontier_depth = clim.max_depth - 1;
     if (frontier_depth < 1) return ParallelTreeOutcome::fallback_serial;
 
@@ -607,10 +850,29 @@ inline ParallelTreeOutcome build_leaves_parallel_tree(
     std::vector<ember::CellLeafJob> tasks;
     tasks.assign(static_cast<std::size_t>(task_cap), ember::CellLeafJob(sproto));
 
-    Fallible<int, ember::CellError> fr = ember::whole_build_frontier(
-        A, B, op, frontier_depth, clim, budget, pools, work, cw, tasks.data(), task_cap, plan, cd,
-        cf);
-    if (!fr.ok()) return ParallelTreeOutcome::fallback_serial;
+    bool built_preloaded = false;
+    if (num_threads > 1 && total_in >= 1024) {
+      ember::Box root_box;
+      ember::DefinedPoint root_ref;
+      bool fp_bad = false;
+      if (build_triangles_parallel(A, B, num_threads, pools, work, cw, &root_box, &root_ref,
+                                   &fp_bad)) {
+        Fallible<int, ember::CellError> fr = ember::whole_build_leaves_preloaded(
+            A.count, static_cast<int>(total_in), static_cast<int>(3 * total_in), root_box,
+            root_ref, op, clim, budget, pools, work, cw, tasks.data(), task_cap, plan, cd, cf,
+            frontier_depth);
+        if (!fr.ok()) return ParallelTreeOutcome::fallback_serial;
+        built_preloaded = true;
+      } else if (fp_bad) {
+        return ParallelTreeOutcome::fp_env_failed;
+      }
+    }
+    if (!built_preloaded) {
+      Fallible<int, ember::CellError> fr = ember::whole_build_frontier(
+          A, B, op, frontier_depth, clim, budget, pools, work, cw, tasks.data(), task_cap, plan,
+          cd, cf);
+      if (!fr.ok()) return ParallelTreeOutcome::fallback_serial;
+    }
 
     const int nt = plan->leaf_count;
     if (nt <= 0) {
@@ -1152,6 +1414,24 @@ inline Exit execute_collected_leaves(const std::vector<ember::CellLeafJob>& leav
   const ember::CellLimits& clim = arena->cell_limits();
   // 2. 葉実行（1 パス・GPU+CPU フォールバック、または CPU 並列/直列）
   const int leaf_count = plan.leaf_count;
+  {
+    int max_lf = 0;
+    for (int L = 0; L < leaf_count; ++L) {
+      if (leaves[static_cast<std::size_t>(L)].frag_count > max_lf) {
+        max_lf = leaves[static_cast<std::size_t>(L)].frag_count;
+      }
+    }
+    ro->stage2.max_leaf_frags = max_lf;
+    ro->stage2.support_planes_used = plan.support_count;
+    ro->stage2.support_planes_cap = pools->support_capacity;
+    ro->stage2.edge_planes_used = plan.edge_count;
+    ro->stage2.edge_planes_cap = pools->edge_capacity;
+    ro->stage2.frag_used = plan.frag_used;
+    ro->stage2.frag_cap = cw.frag_capacity;
+    ro->stage2.bound_used = plan.bound_used;
+    ro->stage2.bound_cap = cw.bound_capacity;
+    ro->stage2.leaf_threshold_used = clim.leaf_threshold;
+  }
   std::vector<LeafResult> results;
   if (leaf_count > 0) {
     try {
@@ -1172,79 +1452,116 @@ inline Exit execute_collected_leaves(const std::vector<ember::CellLeafJob>& leav
         using Clock = std::chrono::steady_clock;
         const auto t_pack0 = Clock::now();
         std::vector<ember::GpuSupportPlane> h_sups(static_cast<std::size_t>(plan.support_count));
-        for (int i = 0; i < plan.support_count; ++i) {
-          h_sups[static_cast<std::size_t>(i)] = ember::pack_support_plane(pools->supports[i]);
-        }
         std::vector<ember::GpuEdgePlane> h_edgs(static_cast<std::size_t>(plan.edge_count));
-        for (int i = 0; i < plan.edge_count; ++i) {
-          h_edgs[static_cast<std::size_t>(i)] = ember::pack_edge_plane(pools->edges[i]);
-        }
-
         std::vector<ember::GpuLeafTask> h_leaves(static_cast<std::size_t>(leaf_count));
         std::vector<std::uint8_t> h_lmode(static_cast<std::size_t>(leaf_count), 0);
+        std::vector<int> leaf_frag_off(static_cast<std::size_t>(leaf_count) + 1u, 0);
+        std::vector<int> leaf_bound_off(static_cast<std::size_t>(leaf_count) + 1u, 0);
         int total_frags = 0;
         int total_bounds = 0;
         for (int L = 0; L < leaf_count; ++L) {
+          leaf_frag_off[static_cast<std::size_t>(L)] = total_frags;
+          leaf_bound_off[static_cast<std::size_t>(L)] = total_bounds;
           const ember::CellLeafJob& job = leaves[static_cast<std::size_t>(L)];
           total_frags += job.frag_count;
           for (int fi = 0; fi < job.frag_count; ++fi) {
             total_bounds += cw.frag[job.frag_begin + fi].bounds.count;
           }
         }
-        std::vector<ember::GpuFragMeta> h_frags;
-        std::vector<ember::GpuAabb> h_aabbs;
-        std::vector<std::int32_t> h_fleaf;
-        std::vector<std::int32_t> h_flocal;
-        std::vector<std::uint8_t> h_bk;
-        std::vector<std::int32_t> h_bi;
-        h_frags.reserve(static_cast<std::size_t>(total_frags));
-        h_aabbs.reserve(static_cast<std::size_t>(total_frags));
-        h_fleaf.reserve(static_cast<std::size_t>(total_frags));
-        h_flocal.reserve(static_cast<std::size_t>(total_frags));
-        h_bk.reserve(static_cast<std::size_t>(total_bounds));
-        h_bi.reserve(static_cast<std::size_t>(total_bounds));
+        leaf_frag_off[static_cast<std::size_t>(leaf_count)] = total_frags;
+        leaf_bound_off[static_cast<std::size_t>(leaf_count)] = total_bounds;
 
-        for (int L = 0; L < leaf_count; ++L) {
-          const ember::CellLeafJob& job = leaves[static_cast<std::size_t>(L)];
-          ember::GpuLeafTask gt = ember::pack_leaf_task(job);
-          gt.frag_begin = static_cast<std::int32_t>(h_frags.size());
-          h_leaves[static_cast<std::size_t>(L)] = gt;
+        std::vector<ember::GpuFragMeta> h_frags(static_cast<std::size_t>(total_frags));
+        std::vector<ember::GpuAabb> h_aabbs(static_cast<std::size_t>(total_frags));
+        std::vector<std::int32_t> h_fleaf(static_cast<std::size_t>(total_frags));
+        std::vector<std::int32_t> h_flocal(static_cast<std::size_t>(total_frags));
+        std::vector<std::uint8_t> h_bk(static_cast<std::size_t>(total_bounds));
+        std::vector<std::int32_t> h_bi(static_cast<std::size_t>(total_bounds));
 
-          bool all_a = true;
-          bool all_b = true;
-          for (int fi = 0; fi < job.frag_count; ++fi) {
-            const SoupFace& sf = cw.frag[job.frag_begin + fi];
-            if (sf.id < plan.faces_a) all_b = false;
-            else all_a = false;
-
-            ember::GpuFragMeta fm;
-            fm.support_index = sf.support_index;
-            fm.bound_begin = static_cast<std::int32_t>(h_bk.size());
-            fm.bound_count = sf.bounds.count;
-            fm.mesh_id = (sf.id < plan.faces_a) ? 0 : 1;
-            fm.orig_id = static_cast<std::int64_t>(sf.id);
-            fm.dw[0] = sf.dw[0];
-            fm.dw[1] = sf.dw[1];
-            h_frags.push_back(fm);
-
-            if (cw.frag_aabb != nullptr) {
-              h_aabbs.push_back(ember::pack_aabb(cw.frag_aabb[job.frag_begin + fi]));
-            } else {
-              ember::GpuAabb ua = {{0, 0, 0}, {0, 0, 0}, 0, 0};
-              h_aabbs.push_back(ua);
-            }
-            h_fleaf.push_back(L);
-            h_flocal.push_back(fi);
-            for (int j = 0; j < sf.bounds.count; ++j) {
-              h_bk.push_back(static_cast<std::uint8_t>(sf.bounds.kind[j]));
-              h_bi.push_back(sf.bounds.index[j]);
-            }
+        int pack_workers =
+            (num_threads > 1 && (plan.support_count + total_frags) >= 4096) ? num_threads : 1;
+        auto pack_worker = [&](int wid) {
+          const int s0 = static_cast<int>((static_cast<long long>(plan.support_count) * wid) /
+                                          pack_workers);
+          const int s1 = static_cast<int>(
+              (static_cast<long long>(plan.support_count) * (wid + 1)) / pack_workers);
+          for (int i = s0; i < s1; ++i) {
+            h_sups[static_cast<std::size_t>(i)] = ember::pack_support_plane(pools->supports[i]);
           }
-          const bool use_nsi =
-              (job.frag_count > 0) && ((all_a && assumptions.nsi_a) || (all_b && assumptions.nsi_b));
-          const bool use_nnc =
-              use_nsi && ((all_a && assumptions.nnc_a) || (all_b && assumptions.nnc_b));
-          h_lmode[static_cast<std::size_t>(L)] = use_nnc ? 2 : (use_nsi ? 1 : 0);
+          const int e0 =
+              static_cast<int>((static_cast<long long>(plan.edge_count) * wid) / pack_workers);
+          const int e1 = static_cast<int>((static_cast<long long>(plan.edge_count) * (wid + 1)) /
+                                          pack_workers);
+          for (int i = e0; i < e1; ++i) {
+            h_edgs[static_cast<std::size_t>(i)] = ember::pack_edge_plane(pools->edges[i]);
+          }
+          const int l0 =
+              static_cast<int>((static_cast<long long>(leaf_count) * wid) / pack_workers);
+          const int l1 =
+              static_cast<int>((static_cast<long long>(leaf_count) * (wid + 1)) / pack_workers);
+          for (int L = l0; L < l1; ++L) {
+            const ember::CellLeafJob& job = leaves[static_cast<std::size_t>(L)];
+            int f_dst = leaf_frag_off[static_cast<std::size_t>(L)];
+            int b_dst = leaf_bound_off[static_cast<std::size_t>(L)];
+            ember::GpuLeafTask gt = ember::pack_leaf_task(job);
+            gt.frag_begin = static_cast<std::int32_t>(f_dst);
+            h_leaves[static_cast<std::size_t>(L)] = gt;
+
+            bool all_a = true;
+            bool all_b = true;
+            for (int fi = 0; fi < job.frag_count; ++fi) {
+              const SoupFace& sf = cw.frag[job.frag_begin + fi];
+              if (sf.id < plan.faces_a) all_b = false;
+              else all_a = false;
+
+              ember::GpuFragMeta fm;
+              fm.support_index = sf.support_index;
+              fm.bound_begin = static_cast<std::int32_t>(b_dst);
+              fm.bound_count = sf.bounds.count;
+              fm.mesh_id = (sf.id < plan.faces_a) ? 0 : 1;
+              fm.orig_id = static_cast<std::int64_t>(sf.id);
+              fm.dw[0] = sf.dw[0];
+              fm.dw[1] = sf.dw[1];
+              h_frags[static_cast<std::size_t>(f_dst)] = fm;
+              if (cw.frag_aabb != nullptr) {
+                h_aabbs[static_cast<std::size_t>(f_dst)] =
+                    ember::pack_aabb(cw.frag_aabb[job.frag_begin + fi]);
+              } else {
+                ember::GpuAabb ua = {{0, 0, 0}, {0, 0, 0}, 0, 0};
+                h_aabbs[static_cast<std::size_t>(f_dst)] = ua;
+              }
+              h_fleaf[static_cast<std::size_t>(f_dst)] = L;
+              h_flocal[static_cast<std::size_t>(f_dst)] = fi;
+              for (int j = 0; j < sf.bounds.count; ++j) {
+                h_bk[static_cast<std::size_t>(b_dst)] = static_cast<std::uint8_t>(sf.bounds.kind[j]);
+                h_bi[static_cast<std::size_t>(b_dst)] = sf.bounds.index[j];
+                ++b_dst;
+              }
+              ++f_dst;
+            }
+            const bool use_nsi = (job.frag_count > 0) &&
+                                 ((all_a && assumptions.nsi_a) || (all_b && assumptions.nsi_b));
+            const bool use_nnc =
+                use_nsi && ((all_a && assumptions.nnc_a) || (all_b && assumptions.nnc_b));
+            h_lmode[static_cast<std::size_t>(L)] = use_nnc ? 2 : (use_nsi ? 1 : 0);
+          }
+        };
+        if (pack_workers <= 1) {
+          pack_worker(0);
+        } else {
+          bool pack_spawn_failed = false;
+          try {
+            std::vector<std::thread> pthreads;
+            ThreadJoiner pjoiner{pthreads};
+            pthreads.reserve(static_cast<std::size_t>(pack_workers));
+            for (int w = 0; w < pack_workers; ++w) pthreads.emplace_back(pack_worker, w);
+          } catch (const std::system_error&) {
+            pack_spawn_failed = true;
+          }
+          if (pack_spawn_failed) {
+            pack_workers = 1;
+            pack_worker(0);
+          }
         }
 
         ember::GpuLeafBatchView view;
@@ -1360,7 +1677,7 @@ inline Exit execute_collected_leaves(const std::vector<ember::CellLeafJob>& leav
                   for (int fi = 0; fi < job.frag_count; ++fi) {
                     const SoupFace& sf = cw.frag[job.frag_begin + fi];
                     ember::OutputPolygon op_rec;
-                    op_rec.support_index = flip ? (sf.support_index + 1) : sf.support_index;
+                    op_rec.support_index = flip ? (sf.support_index ^ 1) : sf.support_index;
                     op_rec.bounds_begin = boff;
                     op_rec.bounds_count = sf.bounds.count;
                     lr.polys.push_back(op_rec);
@@ -1690,6 +2007,7 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
   ro->used_cells = false;
   ro->used_gpu = false;
   ro->gpu = GpuTelemetry{};
+  ro->stage2 = Stage2Telemetry{};
   ro->exact_text.clear();
   ro->obj_text.clear();
   ro->stl_bytes.clear();
@@ -1780,6 +2098,7 @@ inline Exit compute_exact_soups(const LoadedExactSoup& sa, const LoadedExactSoup
   ro->used_cells = false;
   ro->used_gpu = false;
   ro->gpu = GpuTelemetry{};
+  ro->stage2 = Stage2Telemetry{};
   ro->exact_text.clear();
   ro->obj_text.clear();
   ro->stl_bytes.clear();

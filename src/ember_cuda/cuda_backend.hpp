@@ -39,6 +39,8 @@ struct CudaLeafOutPoly {
   std::int32_t support_index;
   std::int32_t bounds_begin;
   std::int32_t bounds_count;
+  std::uint8_t flipped;
+  std::uint8_t pad[3];
 };
 
 struct CudaLeafBatchOutput {
@@ -73,6 +75,17 @@ bool cuda_run_leaf_batch(const ember::GpuLeafBatchView& batch, const std::int32_
                          const std::int32_t* frag_local_idx, const std::uint8_t* leaf_mode,
                          ember::BoolOp op, CudaLeafBatchOutput* out, CudaStats* stats,
                          std::string* err_msg = nullptr);
+
+// Kernel 2-multi: Exact GPU multi-input general WNV leaf execution batch (dim = 2..8).
+// multi_w_ref: leaf_count * 8 int64s (row-major per leaf, first `dim` entries active).
+// multi_frag_dw: frag_count * 8 int64s (row-major per fragment, first `dim` entries active).
+// op_code: 0 = unite, 1 = intersect, 2 = subtract_all, 3 = xor_parity, 4 = custom_mask (dim <= 6).
+bool cuda_run_multi_leaf_batch(const ember::GpuLeafBatchView& batch,
+                               const std::int64_t* multi_w_ref,
+                               const std::int64_t* multi_frag_dw, int dim, int op_code,
+                               std::uint64_t custom_mask, const std::int32_t* frag_leaf_id,
+                               const std::int32_t* frag_local_idx, CudaLeafBatchOutput* out,
+                               CudaStats* stats, std::string* err_msg = nullptr);
 
 // Differential unit-test hook: evaluates intersect_3 + classify_support/edge on GPU
 struct CudaExactTestQuery {

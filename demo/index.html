@@ -111,6 +111,9 @@
     }
     .dot-a { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #58a6ff; }
     .dot-b { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #f78166; }
+    .dot-c { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #3fb950; }
+    .badge.warn { color: var(--warn); border-color: #d2992255; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
   </style>
   <script type="importmap">
     {
@@ -135,24 +138,38 @@
       </div>
 
       <div class="card">
-        <div class="card-title">Boolean Operation</div>
-        <div class="grid3">
+        <div class="card-title">
+          <span>Boolean Operation</span>
+          <span id="baked-badge" class="badge warn" style="display:none;">Baked CSG #0</span>
+        </div>
+        <div class="grid2">
           <button id="op-unite" class="active" data-op="0">A ∪ B Unite</button>
           <button id="op-intersect" data-op="1">A ∩ B Intersect</button>
           <button id="op-subtract" data-op="2">A \ B Subtract</button>
+          <button id="op-xor" data-op="3">A ⊕ B XOR</button>
         </div>
         <div class="row" style="justify-content:space-between;">
           <label class="chk"><input type="checkbox" id="chk-autorun" checked /> Auto-run on drag</label>
           <label class="chk"><input type="checkbox" id="chk-nnc" checked /> Assume NSI+NNC</label>
         </div>
+        <div class="grid2">
+          <button id="btn-bake" title="Promote exact plane-based result soup into Mesh A for lossless iterated CSG (EMBER §6)">Bake Result → A</button>
+          <button id="btn-unbake" disabled title="Clear baked exact soup and restore editable Mesh A">Reset Baked</button>
+        </div>
         <button id="btn-run" class="primary">Run Exact Boolean</button>
       </div>
 
       <div class="card">
-        <div class="card-title">Interactive Transform Gizmo</div>
-        <div class="grid2">
-          <button id="sel-a" class="active"><span class="dot-a"></span> Move Mesh A</button>
-          <button id="sel-b"><span class="dot-b"></span> Move Mesh B</button>
+        <div class="card-title">
+          <span>Interactive Transform Gizmo</span>
+          <label class="chk" style="text-transform:none;letter-spacing:0;color:var(--fg);">
+            <input type="checkbox" id="chk-mesh-c" /> 3-Mesh WNV
+          </label>
+        </div>
+        <div class="grid3">
+          <button id="sel-a" class="active"><span class="dot-a"></span> Mesh A</button>
+          <button id="sel-b"><span class="dot-b"></span> Mesh B</button>
+          <button id="sel-c" disabled><span class="dot-c"></span> Mesh C</button>
         </div>
         <div class="grid3">
           <button id="mode-translate" class="active">Translate (W)</button>
@@ -195,11 +212,25 @@
             </select>
           </div>
         </div>
+        <div id="shape-c-row" style="display:none;">
+          <div class="sub" style="margin-bottom:3px;"><span class="dot-c"></span> Mesh C (3-Mesh General WNV)</div>
+          <select id="shape-c" style="width:100%;">
+            <option value="random16">Random Convex (16v)</option>
+            <option value="random32">Random Convex (32v)</option>
+            <option value="box" selected>Cube (12t)</option>
+            <option value="prism">Slanted Prism (12t)</option>
+            <option value="octa">Octahedron (8t)</option>
+            <option value="sphere1">Geodesic Sphere (80t)</option>
+            <option value="sphere2">Geodesic Sphere (320t)</option>
+            <option value="torus">Torus (256t)</option>
+          </select>
+        </div>
         <div class="grid2">
           <button data-preset="random">Random × Random</button>
           <button data-preset="coplanar">Fig.23a Coplanar</button>
           <button data-preset="edgetouch">Fig.23c Edge-Hit</button>
           <button data-preset="torus_rand">Torus × Random</button>
+          <button data-preset="multi3" style="grid-column:span 2;">3-Mesh Multi-Input WNV (A, B, C)</button>
         </div>
       </div>
 
@@ -210,6 +241,7 @@
           <label class="chk"><input type="checkbox" id="vis-edges" checked /> Exact N-gon Edges</label>
           <label class="chk"><input type="checkbox" id="vis-a" checked /> Mesh A Wire</label>
           <label class="chk"><input type="checkbox" id="vis-b" checked /> Mesh B Wire</label>
+          <label class="chk" id="vis-c-wrap" style="display:none;"><input type="checkbox" id="vis-c" checked /> Mesh C Wire</label>
         </div>
         <div class="grid2">
           <button id="btn-dl-obj">Download .obj</button>
