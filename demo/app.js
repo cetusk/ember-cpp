@@ -43,6 +43,14 @@ let freeDragPointerId = null;
 let freeDragMoved = false;
 let lastLiveRunMs = 0;
 let lastRunDurationMs = 0;
+let liveRunTimerId = 0;
+
+function cancelPendingLiveRun() {
+  if (liveRunTimerId) {
+    clearTimeout(liveRunTimerId);
+    liveRunTimerId = 0;
+  }
+}
 
 function syncOrbitEnabled() {
   orbit.enabled = !isGizmoDragging && !freeDragSlot;
@@ -51,20 +59,33 @@ function syncOrbitEnabled() {
 
 function maybeLiveRunBoolean() {
   if (!emberMod || !document.getElementById("chk-autorun").checked) return;
-  if (inputA.triCount + inputB.triCount > 160) return;
+  if (inputA.triCount + inputB.triCount > 1200) return;
   const now = performance.now();
-  const minInterval = Math.max(45, lastRunDurationMs * 1.8);
-  if (now - lastLiveRunMs >= minInterval) {
+  const minInterval = Math.max(20, Math.min(250, lastRunDurationMs * 1.15));
+  const remaining = minInterval - (now - lastLiveRunMs);
+  if (remaining <= 0) {
+    cancelPendingLiveRun();
     lastLiveRunMs = now;
     runBoolean();
+  } else if (!liveRunTimerId) {
+    liveRunTimerId = setTimeout(() => {
+      liveRunTimerId = 0;
+      if (!isGizmoDragging && !freeDragSlot) return;
+      if (!emberMod || !document.getElementById("chk-autorun").checked) return;
+      lastLiveRunMs = performance.now();
+      runBoolean();
+    }, Math.ceil(remaining));
   }
 }
 
 transform.addEventListener("dragging-changed", (ev) => {
   isGizmoDragging = ev.value;
   syncOrbitEnabled();
-  if (!ev.value && document.getElementById("chk-autorun").checked) {
-    runBoolean();
+  if (!ev.value) {
+    cancelPendingLiveRun();
+    if (document.getElementById("chk-autorun").checked) {
+      runBoolean();
+    }
   }
 });
 
@@ -77,7 +98,7 @@ let emberMod = null;
 let currentOp = 0; // 0=unite, 1=intersect, 2=subtract
 let randomSeed = 42;
 let lastObjText = "";
-let lastSoupText = "";
+let hasValidResult = false;
 
 function flatTrisToBufferGeometry(positionsF64) {
   const f32 = new Float32Array(positionsF64.length);
@@ -291,7 +312,7 @@ function runBoolean() {
       setText("st-ms", "—");
       clearResultStats();
       lastObjText = "";
-      lastSoupText = "";
+      hasValidResult = false;
       updateResultGeometry(null);
       return;
     }
@@ -307,7 +328,7 @@ function runBoolean() {
     setText("st-ms", "—");
     clearResultStats();
     lastObjText = "";
-    lastSoupText = "";
+    hasValidResult = false;
     updateResultGeometry(null);
     console.error("ember-wasm error:", err);
     return;
@@ -324,13 +345,13 @@ function runBoolean() {
     runBadgeEl.className = "badge err";
     clearResultStats();
     lastObjText = "";
-    lastSoupText = "";
+    hasValidResult = false;
     updateResultGeometry(null);
     return;
   }
 
   lastObjText = emberMod.UTF8ToString(emberMod._ember_wasm_get_obj());
-  lastSoupText = emberMod.UTF8ToString(emberMod._ember_wasm_get_soup());
+  hasValidResult = true;
   const parsed = parseResultObj(lastObjText);
   updateResultGeometry(parsed);
 
@@ -459,7 +480,10 @@ document.querySelectorAll("[data-preset]").forEach((btn) => {
 });
 
 document.getElementById("btn-dl-obj").addEventListener("click", () => downloadText("ember_result.obj", lastObjText));
-document.getElementById("btn-dl-soup").addEventListener("click", () => downloadText("ember_result.soup", lastSoupText));
+document.getElementById("btn-dl-soup").addEventListener("click", () => {
+  if (!emberMod || !hasValidResult) return;
+  downloadText("ember_result.soup", emberMod.UTF8ToString(emberMod._ember_wasm_get_soup()));
+});
 
 // ---- Direct Click-to-Select & Free-Drag on 3D Meshes ----
 const raycaster = new THREE.Raycaster();
@@ -489,6 +513,7 @@ function pickInputSlot(ev) {
 
 function endFreeDrag(runFinal) {
   if (!freeDragSlot) return;
+  cancelPendingLiveRun();
   const shouldRun = runFinal && freeDragMoved && document.getElementById("chk-autorun").checked;
   const pid = freeDragPointerId;
   freeDragSlot = null;

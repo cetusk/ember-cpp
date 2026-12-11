@@ -20,6 +20,18 @@ constexpr int kWasmMaxInputTris = 20000;
 std::string g_last_obj;
 std::string g_last_soup;
 std::string g_last_json;
+bool g_has_cached_arena = false;
+ArenaLimits g_cached_lim{};
+BooleanArena g_cached_arena;
+
+bool same_arena_limits(const ArenaLimits& a, const ArenaLimits& b) {
+  return a.max_faces == b.max_faces && a.max_depth == b.max_depth && a.max_cells == b.max_cells &&
+         a.leaf_threshold == b.leaf_threshold && a.max_leaf_fragments == b.max_leaf_fragments &&
+         a.max_fragments_total == b.max_fragments_total &&
+         a.max_bounds_total == b.max_bounds_total &&
+         a.max_bounds_per_face == b.max_bounds_per_face && a.defer_leaf_bsp == b.defer_leaf_bsp &&
+         a.extra_supports == b.extra_supports && a.extra_edges == b.extra_edges;
+}
 
 std::vector<RawTri> unpack_flat_tris(const double* ptr, int n_tris) {
   std::vector<RawTri> out;
@@ -99,11 +111,16 @@ const char* run_impl(int op_id, const double* tris_a, int na, const double* tris
     g_last_json = "{\"ok\":false,\"error\":\"arena_limits_failed\"}";
     return g_last_json.c_str();
   }
-  BooleanArena arena;
-  ArenaError ae = ArenaError::bad_limits;
-  if (!BooleanArena::create(lim, &arena, &ae)) {
-    g_last_json = "{\"ok\":false,\"error\":\"arena_create_failed\"}";
-    return g_last_json.c_str();
+  if (!g_has_cached_arena || !same_arena_limits(g_cached_lim, lim)) {
+    BooleanArena fresh;
+    ArenaError ae = ArenaError::bad_limits;
+    if (!BooleanArena::create(lim, &fresh, &ae)) {
+      g_last_json = "{\"ok\":false,\"error\":\"arena_create_failed\"}";
+      return g_last_json.c_str();
+    }
+    g_cached_arena = std::move(fresh);
+    g_cached_lim = lim;
+    g_has_cached_arena = true;
   }
 
   CandidateBudget budget = budget_fixed_v1();
@@ -116,7 +133,7 @@ const char* run_impl(int op_id, const double* tris_a, int na, const double* tris
   Failure fail;
   RunOutput ro;
   const Exit ex =
-      compute(qa, qb, op, false, tr, budget, 1, &arena, &fail, &ro, true, opt.assumptions);
+      compute(qa, qb, op, false, tr, budget, 1, &g_cached_arena, &fail, &ro, true, opt.assumptions);
   if (ex != Exit::ok) {
     char buf[256];
     std::snprintf(buf, sizeof(buf),
