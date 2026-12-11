@@ -54,6 +54,7 @@
 
 #include "ember/gpu_buffers.hpp"
 #include "ember_tool/fp_guard.hpp"
+#include "ember_tool/multi_run.hpp"
 #include "ember_tool/run.hpp"
 #include "ember_tool/soup_io.hpp"
 #include "tool_judge.hpp"
@@ -4100,6 +4101,177 @@ void t_trackI_parallel_tree_and_gpu_buffers() {
   if (all) bump("tool_trackI_parallel_tree_and_gpu_buffers");
 }
 
+// ---- Step 2 & 3: 厳密スープ再入力（反復 CSG）・ESUP v1 バイナリ・Binary STL・三角形化 OBJ ----
+void t_iterated_soup_and_binary_stl() {
+  bool all = true;
+  Transform tr = {{0.0, 0.0, 0.0}, 1};
+  std::vector<RawTri> rb0, rb1, rb2, rb3;
+  box_tris(0, 0, 0, 8, 8, 8, &rb0);     // vol = 512
+  box_tris(4, 0, 0, 12, 8, 8, &rb1);    // union with b0 -> [0,12]x[0,8]x[0,8] (vol = 768)
+  box_tris(2, 2, -2, 6, 6, 10, &rb2);   // subtract -> cuts 4x4x8 = 128 -> vol = 640
+  box_tris(8, 2, -2, 10, 6, 10, &rb3);  // subtract -> cuts 2x4x8 = 64  -> vol = 576
+  std::vector<ember::TriangleInput> q0, q1, q2, q3;
+  int bad = -1;
+  all = CHECK(quantize_mesh(tr, rb0, &q0, &bad) == QuantizeError::ok) && all;
+  all = CHECK(quantize_mesh(tr, rb1, &q1, &bad) == QuantizeError::ok) && all;
+  all = CHECK(quantize_mesh(tr, rb2, &q2, &bad) == QuantizeError::ok) && all;
+  all = CHECK(quantize_mesh(tr, rb3, &q3, &bad) == QuantizeError::ok) && all;
+
+  // Step 1: q0 U q1 -> binary ESUP v1 + STL + triangulated OBJ
+  ArenaLimits lim;
+  lim.max_faces = 32;
+  BooleanArena arena;
+  ArenaError ae = ArenaError::not_reserved;
+  all = CHECK(BooleanArena::create(lim, &arena, &ae)) && all;
+  Failure f1;
+  RunOutput ro_bin, ro_txt;
+  all = CHECK(compute(q0, q1, ember::BoolOp::unite, false, tr, budget_fixed_v1(), 1, &arena, &f1,
+                      &ro_bin, /*want_obj=*/true, ember::InputAssumptions(), false,
+                      /*binary_out=*/true, /*triangulate=*/true, /*want_stl=*/true) == Exit::ok) &&
+        all;
+  all = CHECK(compute(q0, q1, ember::BoolOp::unite, false, tr, budget_fixed_v1(), 1, &arena, &f1,
+                      &ro_txt, false, ember::InputAssumptions(), false, false, false, false) ==
+              Exit::ok) &&
+        all;
+
+  // Verify Binary STL format: 80B header + 4B tri_count + 50B * tri_count
+  all = CHECK(ro_bin.stl_bytes.size() >= 84u) && all;
+  if (ro_bin.stl_bytes.size() >= 84u) {
+    std::uint32_t tri_cnt = 0;
+    std::memcpy(&tri_cnt, ro_bin.stl_bytes.data() + 80, 4);
+    all = CHECK(tri_cnt >= 12u) && all;
+    all = CHECK(ro_bin.stl_bytes.size() == 84u + static_cast<std::size_t>(tri_cnt) * 50u) && all;
+  }
+  // Verify --triangulate OBJ only has 3-vertex faces
+  {
+    std::size_t pos = 0;
+    int tri_lines = 0;
+    while (pos < ro_bin.obj_text.size()) {
+      std::size_t end = ro_bin.obj_text.find('\n', pos);
+      if (end == std::string::npos) end = ro_bin.obj_text.size();
+      if (end > pos + 2 && ro_bin.obj_text[pos] == 'f' && ro_bin.obj_text[pos + 1] == ' ') {
+        int spaces = 0;
+        for (std::size_t k = pos; k < end; ++k)
+          if (ro_bin.obj_text[k] == ' ') ++spaces;
+        all = CHECK(spaces == 3) && all;
+        ++tri_lines;
+      }
+      pos = end + 1;
+    }
+    all = CHECK(tri_lines >= 12) && all;
+  }
+
+  // Verify lossless binary vs text exact soup loading
+  LoadedExactSoup s_from_bin, s_from_txt;
+  std::string perr;
+  all = CHECK(read_exact_soup_binary(ro_bin.exact_text, -1, &s_from_bin, &perr)) && all;
+  all = CHECK(read_exact_soup_text(ro_txt.exact_text, -1, &s_from_txt, &perr)) && all;
+  all = CHECK(s_from_bin.polys.size() == s_from_txt.polys.size() &&
+              s_from_bin.supports.size() == s_from_txt.supports.size() &&
+              s_from_bin.edges.size() == s_from_txt.edges.size()) &&
+        all;
+
+  // Step 2 (Iterated CSG): (q0 U q1) \ q2 using exact soup from binary
+  LoadedExactSoup s_q2, s_q3;
+  all = CHECK(triangle_mesh_to_exact_soup(q2, tr, &s_q2, &perr)) && all;
+  all = CHECK(triangle_mesh_to_exact_soup(q3, tr, &s_q3, &perr)) && all;
+  RunOutput ro_step2, ro_step3;
+  all = CHECK(compute_exact_soups(s_from_bin, s_q2, ember::BoolOp::subtract, false,
+                                  budget_fixed_v1(), 25, 12, 2, &f1, &ro_step2, false,
+                                  ember::InputAssumptions(), false, /*binary_out=*/true) ==
+              Exit::ok) &&
+        all;
+
+  // Step 3 (Iterated CSG): ((q0 U q1) \ q2) \ q3 -> output as text soup & verify with GMP oracle!
+  LoadedExactSoup s_step2;
+  all = CHECK(read_exact_soup_binary(ro_step2.exact_text, -1, &s_step2, &perr)) && all;
+  all = CHECK(compute_exact_soups(s_step2, s_q3, ember::BoolOp::subtract, false, budget_fixed_v1(),
+                                  25, 12, 2, &f1, &ro_step3, false, ember::InputAssumptions(),
+                                  false, /*binary_out=*/false) == Exit::ok) &&
+        all;
+  {
+    const tool_judge::Soup js = tool_judge::read_soup(ro_step3.exact_text);
+    oracle::Q expect6;
+    mpq_set_si(expect6.v, 576LL * 6LL, 1);
+    const tool_judge::JudgeReport jr = tool_judge::judge(js, expect6, false);
+    all = CHECK(jr.ok) && all;
+  }
+
+  // Negative check: mismatched transform must be rejected with Exit::bad_quantize
+  LoadedExactSoup s_bad_tr = s_q2;
+  s_bad_tr.transform.scale = 2;
+  RunOutput ro_bad;
+  all = CHECK(compute_exact_soups(s_from_bin, s_bad_tr, ember::BoolOp::unite, false,
+                                  budget_fixed_v1(), 25, 12, 1, &f1, &ro_bad, false) ==
+              Exit::bad_quantize) &&
+        all;
+
+  if (all) bump("tool_iterated_soup_and_binary_stl");
+}
+
+// ---- Step 4: Multi-Input General WNV (dim = 3, 4) & Face-Attribute Propagation ----
+void t_multi_input_wnv() {
+  bool all = true;
+  Transform tr = {{0.0, 0.0, 0.0}, 1};
+  std::vector<RawTri> r0, r1, r2, r3;
+  box_tris(0, 0, 0, 4, 4, 4, &r0);  // [0,4]^3 (vol 64)
+  box_tris(2, 0, 0, 6, 4, 4, &r1);  // [2,6]x[0,4]x[0,4] (vol 64)
+  box_tris(2, 2, 0, 6, 6, 4, &r2);  // [2,6]x[2,6]x[0,4] (vol 64)
+  box_tris(0, 2, 0, 4, 6, 4, &r3);  // [0,4]x[2,6]x[0,4] (vol 64)
+
+  std::vector<std::vector<ember::TriangleInput>> q3(3), q4(4);
+  int bad = -1;
+  all = CHECK(quantize_mesh(tr, r0, &q3[0], &bad) == QuantizeError::ok) && all;
+  all = CHECK(quantize_mesh(tr, r1, &q3[1], &bad) == QuantizeError::ok) && all;
+  all = CHECK(quantize_mesh(tr, r2, &q3[2], &bad) == QuantizeError::ok) && all;
+  q4[0] = q3[0];
+  q4[1] = q3[1];
+  q4[2] = q3[2];
+  all = CHECK(quantize_mesh(tr, r3, &q4[3], &bad) == QuantizeError::ok) && all;
+
+  std::vector<std::vector<std::int32_t>> attrs3(3);
+  for (int m = 0; m < 3; ++m) {
+    attrs3[static_cast<std::size_t>(m)].resize(12);
+    for (int f = 0; f < 12; ++f)
+      attrs3[static_cast<std::size_t>(m)][static_cast<std::size_t>(f)] = (m + 1) * 100 + f;
+  }
+
+  auto check_multi = [&](const std::vector<std::vector<ember::TriangleInput>>& qm,
+                         const std::vector<std::vector<std::int32_t>>* attr,
+                         ember::MultiBoolOp op, std::uint64_t mask, long long expect_vol) {
+    Failure f;
+    MultiRunOutput mro;
+    const Exit e = compute_multi(qm, attr, op, mask, false, tr, budget_fixed_v1(), 25, 12, 2, &f,
+                                 &mro, false);
+    all = CHECK(e == Exit::ok) && all;
+    const tool_judge::Soup js = tool_judge::read_soup(mro.exact_text);
+    oracle::Q expect6;
+    mpq_set_si(expect6.v, expect_vol * 6LL, 1);
+    const tool_judge::JudgeReport jr = tool_judge::judge(js, expect6, false);
+    all = CHECK(jr.ok) && all;
+    all = CHECK(static_cast<int>(mro.face_meta.size()) == mro.counts.poly_count) && all;
+    if (attr != nullptr) {
+      for (const ember::OutputFaceMeta& fm : mro.face_meta) {
+        all = CHECK(fm.mesh_id >= 0 && fm.mesh_id < static_cast<int>(qm.size())) && all;
+        all = CHECK(fm.orig_face_id >= 0 && fm.orig_face_id < 12) && all;
+        all = CHECK(fm.attr_id == (fm.mesh_id + 1) * 100 + fm.orig_face_id) && all;
+      }
+    }
+  };
+
+  // 3-mesh: unite = 128, intersect = 16, subtract_all = 32, xor_parity = 96, custom(exactly 2 of 3 = 0x68) = 32
+  check_multi(q3, &attrs3, ember::MultiBoolOp::unite, 0ULL, 128);
+  check_multi(q3, &attrs3, ember::MultiBoolOp::intersect, 0ULL, 16);
+  check_multi(q3, &attrs3, ember::MultiBoolOp::subtract_all, 0ULL, 32);
+  check_multi(q3, &attrs3, ember::MultiBoolOp::xor_parity, 0ULL, 96);
+  check_multi(q3, &attrs3, ember::MultiBoolOp::custom_mask, 0x68ULL, 32);
+  // 4-mesh: [0,6]x[0,6]x[0,4] = 144; intersect of all 4 = [2,4]x[2,4]x[0,4] = 16
+  check_multi(q4, nullptr, ember::MultiBoolOp::unite, 0ULL, 144);
+  check_multi(q4, nullptr, ember::MultiBoolOp::intersect, 0ULL, 16);
+
+  if (all) bump("tool_multi_input_wnv");
+}
+
 // ---- 名簿（★ この実行主体が自分で照合する）-------------------------------------
 const char* const required[] = {
     "tool_parse_numbers",         "tool_quantize_empty",
@@ -4127,6 +4299,8 @@ const char* const required[] = {
     "tool_cells_parallel_one_pass",
     "tool_paper_opt_invariance",
     "tool_trackI_parallel_tree_and_gpu_buffers",
+    "tool_iterated_soup_and_binary_stl",
+    "tool_multi_input_wnv",
 };
 
 }  // namespace
@@ -4165,14 +4339,16 @@ int main() {
   t_cells_parallel_one_pass();
   t_paper_opt_invariance();
   t_trackI_parallel_tree_and_gpu_buffers();
+  t_iterated_soup_and_binary_stl();
+  t_multi_input_wnv();
 
   for (const auto& kv : g_count) std::printf("%-32s %ld\n", kv.first.c_str(), kv.second);
   // ★ 名簿そのものが縮んでいないこと（名簿を空にすれば無検査で緑になる）
   {
     const std::size_t required_n = sizeof(required) / sizeof(required[0]);
-    if (required_n < 44) {
+    if (required_n < 46) {
       ++g_failures;
-      std::printf("ROSTER FAIL: required の件数 %zu < 44\n", required_n);
+      std::printf("ROSTER FAIL: required の件数 %zu < 46\n", required_n);
     }
   }
   for (const char* name : required)

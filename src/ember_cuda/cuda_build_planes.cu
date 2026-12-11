@@ -99,6 +99,12 @@ bool cuda_is_available() {
   return count > 0;
 }
 
+bool cuda_warmup() {
+  if (!cuda_is_available()) return false;
+  if (cudaSetDevice(0) != cudaSuccess) return false;
+  return cudaFree(nullptr) == cudaSuccess;
+}
+
 std::string cuda_get_device_name() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) return "";

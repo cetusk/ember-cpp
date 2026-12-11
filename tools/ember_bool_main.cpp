@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "ember_tool/fp_guard.hpp"
+#include "ember_tool/multi_run.hpp"
 #include "ember_tool/run.hpp"
 
 namespace {
@@ -21,12 +22,14 @@ using namespace ember_tool;
 
 void usage() {
   std::fprintf(stderr,
-               "ember-bool --op <unite|intersect|subtract> --a <f> --b <f> --out <f>\n"
+               "ember-bool --op <unite|intersect|subtract|xor> (--a <f> | --a-soup <f>) (--b <f> | --b-soup <f>) --out <f>\n"
+               "   or:     --op <unite|intersect|subtract|xor> --mesh <f1> --mesh <f2> [--mesh <f3> ... (up to 8)] --out <f>\n"
                "           [--quantize-scale <int> --quantize-origin <x> <y> <z>]\n"
                "           [--max-faces <int>] [--leaf-threshold <int>] [--max-depth <int>]\n"
                "           [--threads <int>] [--gpu] [--budget-preset fixed-v1]\n"
                "           [--assume-nsi] [--assume-nnc]\n"
-               "           [--report <f>] [--export-obj <f>] [--dry-run]\n"
+               "           [--binary-out] [--triangulate]\n"
+               "           [--report <f>] [--export-obj <f>] [--export-stl <f>] [--dry-run]\n"
                "  defaults: --max-faces %d --leaf-threshold %d --max-depth %d --threads %d\n",
                kDefaultCliMaxFaces, kDefaultCliLeafThreshold, kDefaultCliMaxDepth,
                kDefaultCliThreads);
@@ -95,18 +98,34 @@ int run_main(int argc, char** argv) {
   bool have_scale = false, have_origin = false, have_preset = false;
   bool have_max_faces = false, have_leaf_thresh = false, have_max_depth = false;
   bool have_threads = false, have_nsi = false, have_nnc = false;
-  bool seen_op = false, seen_a = false, seen_b = false, seen_out = false;
-  bool seen_report = false, seen_export = false;
+  bool seen_op = false, seen_a = false, seen_b = false, seen_a_soup = false, seen_b_soup = false;
+  bool seen_out = false, seen_report = false, seen_export = false, seen_export_stl = false;
   for (int i = 1; i < argc; ++i) {
     const std::string k = argv[i];
     const auto need = [&](int n) { return i + n < argc; };
     if (k == "--op" && need(1)) { if (!set_once(&op_s, &seen_op, argv[++i], "--op")) return 1; }
     else if (k == "--a" && need(1)) { if (!set_once(&o.a, &seen_a, argv[++i], "--a")) return 1; }
     else if (k == "--b" && need(1)) { if (!set_once(&o.b, &seen_b, argv[++i], "--b")) return 1; }
+    else if (k == "--a-soup" && need(1)) { if (!set_once(&o.a_soup, &seen_a_soup, argv[++i], "--a-soup")) return 1; }
+    else if (k == "--b-soup" && need(1)) { if (!set_once(&o.b_soup, &seen_b_soup, argv[++i], "--b-soup")) return 1; }
+    else if (k == "--mesh" && need(1)) {
+      if (static_cast<int>(o.multi_meshes.size()) >= ember::kMaxMultiDim) {
+        std::fprintf(stderr, "error: at most %d --mesh inputs are supported\n", ember::kMaxMultiDim);
+        return 1;
+      }
+      o.multi_meshes.emplace_back(argv[++i]);
+    }
     else if (k == "--out" && need(1)) { if (!set_once(&o.out, &seen_out, argv[++i], "--out")) return 1; }
     else if (k == "--report" && need(1)) { if (!set_once(&o.report, &seen_report, argv[++i], "--report")) return 1; }
     else if (k == "--export-obj" && need(1)) { if (!set_once(&o.export_obj, &seen_export, argv[++i], "--export-obj")) return 1; }
-    else if (k == "--max-faces" && need(1)) {
+    else if (k == "--export-stl" && need(1)) { if (!set_once(&o.export_stl, &seen_export_stl, argv[++i], "--export-stl")) return 1; }
+    else if (k == "--binary-out") {
+      if (o.binary_out) { std::fprintf(stderr, "error: --binary-out given twice\n"); return 1; }
+      o.binary_out = true;
+    } else if (k == "--triangulate") {
+      if (o.triangulate) { std::fprintf(stderr, "error: --triangulate given twice\n"); return 1; }
+      o.triangulate = true;
+    } else if (k == "--max-faces" && need(1)) {
       if (!set_once(&max_faces_s, &have_max_faces, argv[++i], "--max-faces")) return 1;
     } else if (k == "--leaf-threshold" && need(1)) {
       if (!set_once(&leaf_thresh_s, &have_leaf_thresh, argv[++i], "--leaf-threshold")) return 1;
@@ -158,12 +177,39 @@ int run_main(int argc, char** argv) {
     }
   }
 
-  if (op_s == "unite") o.op = ember::BoolOp::unite;
-  else if (op_s == "intersect") o.op = ember::BoolOp::intersect;
-  else if (op_s == "subtract") o.op = ember::BoolOp::subtract;
-  else { std::fprintf(stderr, "error: --op must be unite|intersect|subtract\n"); usage(); return 1; }
-  if (o.a.empty() || o.b.empty() || o.out.empty()) {
-    std::fprintf(stderr, "error: --a, --b and --out are required\n");
+  const bool is_multi_mode = !o.multi_meshes.empty();
+  ember::MultiBoolOp multi_op = ember::MultiBoolOp::unite;
+  bool op_is_xor = false;
+  if (op_s == "unite") { o.op = ember::BoolOp::unite; multi_op = ember::MultiBoolOp::unite; }
+  else if (op_s == "intersect") { o.op = ember::BoolOp::intersect; multi_op = ember::MultiBoolOp::intersect; }
+  else if (op_s == "subtract") { o.op = ember::BoolOp::subtract; multi_op = ember::MultiBoolOp::subtract_all; }
+  else if (op_s == "xor") { multi_op = ember::MultiBoolOp::xor_parity; op_is_xor = true; }
+  else { std::fprintf(stderr, "error: --op must be unite|intersect|subtract|xor\n"); usage(); return 1; }
+
+  if (seen_a && seen_a_soup) {
+    std::fprintf(stderr, "error: --a and --a-soup cannot be combined\n");
+    return 1;
+  }
+  if (seen_b && seen_b_soup) {
+    std::fprintf(stderr, "error: --b and --b-soup cannot be combined\n");
+    return 1;
+  }
+  if (is_multi_mode && (seen_a || seen_b || seen_a_soup || seen_b_soup)) {
+    std::fprintf(stderr, "error: --mesh cannot be combined with --a/--b/--a-soup/--b-soup\n");
+    return 1;
+  }
+  if (is_multi_mode && o.multi_meshes.size() < 2) {
+    std::fprintf(stderr, "error: at least 2 --mesh inputs are required\n");
+    return 1;
+  }
+  if (op_is_xor && (seen_a_soup || seen_b_soup)) {
+    std::fprintf(stderr, "error: --op xor is supported with --mesh or --a/--b OBJ inputs\n");
+    return 1;
+  }
+  const std::string path_a = seen_a_soup ? o.a_soup : o.a;
+  const std::string path_b = seen_b_soup ? o.b_soup : o.b;
+  if ((!is_multi_mode && (path_a.empty() || path_b.empty())) || o.out.empty()) {
+    std::fprintf(stderr, "error: (--a|--a-soup) & (--b|--b-soup) (or --mesh x2..8) and --out are required\n");
     usage();
     return 1;
   }
@@ -171,9 +217,19 @@ int run_main(int argc, char** argv) {
     std::fprintf(stderr, "error: --quantize-scale and --quantize-origin must be given together\n");
     return 1;
   }
-  // ★ --dry-run と --export-obj の同時指定は拒否する（黙って無視しない）
-  if (o.dry_run && !o.export_obj.empty()) {
-    std::fprintf(stderr, "error: --dry-run and --export-obj cannot be combined\n");
+  if ((seen_export && o.export_obj.empty()) || (seen_export_stl && o.export_stl.empty()) ||
+      (seen_report && o.report.empty())) {
+    std::fprintf(stderr, "error: output path must not be empty\n");
+    return 1;
+  }
+  // ★ --dry-run と --export-obj / --export-stl の同時指定は拒否する（黙って無視しない）
+  if (o.dry_run && (seen_export || seen_export_stl)) {
+    std::fprintf(stderr, "error: --dry-run and --export-obj/--export-stl cannot be combined\n");
+    return 1;
+  }
+  if ((is_multi_mode || op_is_xor) && (o.use_gpu || have_nsi || have_nnc)) {
+    std::fprintf(stderr,
+                 "error: --gpu / --assume-nsi / --assume-nnc are not supported with --mesh or --op xor\n");
     return 1;
   }
   // ★ --assume-nnc は自己交差なし（--assume-nsi）を前提とする（暗黙に有効化しない）
@@ -239,6 +295,7 @@ int run_main(int argc, char** argv) {
   std::vector<std::string> writes;
   writes.push_back(o.out);
   if (!o.export_obj.empty()) writes.push_back(o.export_obj);
+  if (!o.export_stl.empty()) writes.push_back(o.export_stl);
   if (!o.report.empty()) writes.push_back(o.report);
   std::vector<PathId> wid, rid;
   for (std::size_t i = 0; i < writes.size(); ++i) {
@@ -256,12 +313,21 @@ int run_main(int argc, char** argv) {
     }
     wid.push_back(id);
   }
-  for (int i = 0; i < 2; ++i) {
-    const std::string& p = (i == 0) ? o.a : o.b;
-    const PathId id = probe_path(p);
-    if (id.probe == PathProbe::probe_failed)
-      return fail(Exit::bad_args, Diagnosis::path_probe_failed, p.c_str());
-    rid.push_back(id);  // ★ 入力が未存在でも、ここでは拒否しない（読み取りの段で open が失敗する）
+  if (is_multi_mode) {
+    for (const std::string& p : o.multi_meshes) {
+      const PathId id = probe_path(p);
+      if (id.probe == PathProbe::probe_failed)
+        return fail(Exit::bad_args, Diagnosis::path_probe_failed, p.c_str());
+      rid.push_back(id);
+    }
+  } else {
+    for (int i = 0; i < 2; ++i) {
+      const std::string& p = (i == 0) ? path_a : path_b;
+      const PathId id = probe_path(p);
+      if (id.probe == PathProbe::probe_failed)
+        return fail(Exit::bad_args, Diagnosis::path_probe_failed, p.c_str());
+      rid.push_back(id);  // ★ 入力が未存在でも、ここでは拒否しない（読み取りの段で open が失敗する）
+    }
   }
   for (std::size_t i = 0; i < wid.size(); ++i) {
     for (std::size_t j = i + 1; j < wid.size(); ++j)
@@ -277,78 +343,220 @@ int run_main(int argc, char** argv) {
       }
   }
 
-  // ---- 入力を読む（★ 総面数上限 o.max_faces + 1 面目で止める）----
-  std::vector<RawTri> ra, rb;
-  ParseResult pa = read_obj_subset(o.a.c_str(), o.max_faces, &ra);
-  if (pa.err != ParseError::ok) {
-    const Exit e = (pa.err == ParseError::too_many_faces) ? Exit::too_many_faces : Exit::bad_input;
-    // ★ read_failed も bad_input（入力を読めない）へ写す。未公開のまま終わる。
-    std::fprintf(stderr, "error: %s:%lld: %s %s\n", o.a.c_str(), pa.line, name_of(pa.err),
-                 pa.detail.c_str());
-    if (e == Exit::too_many_faces)
-      std::fprintf(stderr, "  faces: %lld or more (limit %d)\n",
-                   static_cast<long long>(o.max_faces) + 1, o.max_faces);
-    return static_cast<int>(e);
-  }
-  const int budget_b = o.max_faces - static_cast<int>(ra.size());
-  ParseResult pb = read_obj_subset(o.b.c_str(), budget_b < 0 ? 0 : budget_b, &rb);
-  if (pb.err != ParseError::ok) {
-    const Exit e = (pb.err == ParseError::too_many_faces) ? Exit::too_many_faces : Exit::bad_input;
-    std::fprintf(stderr, "error: %s:%lld: %s %s\n", o.b.c_str(), pb.line, name_of(pb.err),
-                 pb.detail.c_str());
-    if (e == Exit::too_many_faces)
-      std::fprintf(stderr, "  faces: %lld or more (limit %d)\n",
-                   static_cast<long long>(o.max_faces) + 1, o.max_faces);
-    return static_cast<int>(e);
-  }
-
-  // ---- 量子化 ----
+  // ---- 入力読込み・量子化・演算（厳密スープ再入力 / 通常 OBJ 入力）----
   Transform tr = o.transform;
-  if (!o.explicit_transform) {
-    const QuantizeError qe = derive_transform(ra, rb, &tr);
-    if (qe != QuantizeError::ok) {
-      std::fprintf(stderr, "error: quantize: code %d\n", static_cast<int>(qe));
-      return static_cast<int>(Exit::bad_quantize);
-    }
-  }
-  std::vector<ember::TriangleInput> qa, qb;
-  int bad = -1;
-  QuantizeError qe = quantize_mesh(tr, ra, &qa, &bad);
-  if (qe != QuantizeError::ok) {
-    std::fprintf(stderr, "error: quantize %s: triangle %d: code %d\n", o.a.c_str(), bad,
-                 static_cast<int>(qe));
-    return static_cast<int>(Exit::bad_quantize);
-  }
-  qe = quantize_mesh(tr, rb, &qb, &bad);
-  if (qe != QuantizeError::ok) {
-    std::fprintf(stderr, "error: quantize %s: triangle %d: code %d\n", o.b.c_str(), bad,
-                 static_cast<int>(qe));
-    return static_cast<int>(Exit::bad_quantize);
-  }
-
-  // ---- 演算 ----
-  if (qa.size() > static_cast<std::size_t>(ember::kBoolArithMaxFaces) ||
-      qb.size() > static_cast<std::size_t>(ember::kBoolArithMaxFaces) - qa.size()) {
-    std::fprintf(stderr, "error: face count exceeds arithmetic limit\n");
-    return static_cast<int>(Exit::too_many_faces);
-  }
-  const int total_faces = static_cast<int>(qa.size() + qb.size());
-  ArenaLimits lim;
-  if (!make_cli_arena_limits(total_faces, o, &lim)) {
-    std::fprintf(stderr, "error: arena limits out of range (faces=%d, L=%d, D=%d)\n",
-                 total_faces, o.leaf_threshold, o.max_depth);
-    return static_cast<int>(Exit::alloc);
-  }
-  BooleanArena arena;
-  ArenaError ae = ArenaError::bad_limits;
-  if (!BooleanArena::create(lim, &arena, &ae)) {
-    std::fprintf(stderr, "error: arena: code %d\n", static_cast<int>(ae));
-    return static_cast<int>(Exit::alloc);
-  }
+  int faces_a_cnt = 0;
+  int faces_b_cnt = 0;
   Failure f;
   RunOutput ro;
-  const Exit e = compute(qa, qb, o.op, o.dry_run, tr, budget_fixed_v1(), o.threads, &arena, &f, &ro,
-                         /*want_obj=*/!o.export_obj.empty(), o.assumptions, o.use_gpu);
+  Exit e = Exit::ok;
+
+  if (is_multi_mode || op_is_xor) {
+    std::vector<std::string> paths = is_multi_mode ? o.multi_meshes
+                                                   : std::vector<std::string>{o.a, o.b};
+    std::vector<std::vector<RawTri>> raw_meshes(paths.size());
+    int rem = o.max_faces;
+    for (std::size_t mi = 0; mi < paths.size(); ++mi) {
+      ParseResult pm = read_obj_subset(paths[mi].c_str(), rem < 0 ? 0 : rem, &raw_meshes[mi]);
+      if (pm.err != ParseError::ok) {
+        const Exit pe = (pm.err == ParseError::too_many_faces) ? Exit::too_many_faces : Exit::bad_input;
+        std::fprintf(stderr, "error: %s:%lld: %s %s\n", paths[mi].c_str(), pm.line, name_of(pm.err),
+                     pm.detail.c_str());
+        return static_cast<int>(pe);
+      }
+      rem -= static_cast<int>(raw_meshes[mi].size());
+    }
+    if (!o.explicit_transform) {
+      const QuantizeError qe = derive_transform_multi(raw_meshes, &tr);
+      if (qe != QuantizeError::ok) {
+        std::fprintf(stderr, "error: quantize: code %d\n", static_cast<int>(qe));
+        return static_cast<int>(Exit::bad_quantize);
+      }
+    }
+    std::vector<std::vector<ember::TriangleInput>> qmeshes(paths.size());
+    int total_rest = 0;
+    for (std::size_t mi = 0; mi < paths.size(); ++mi) {
+      int bad = -1;
+      QuantizeError qe = quantize_mesh(tr, raw_meshes[mi], &qmeshes[mi], &bad);
+      if (qe != QuantizeError::ok) {
+        std::fprintf(stderr, "error: quantize %s: triangle %d: code %d\n", paths[mi].c_str(), bad,
+                     static_cast<int>(qe));
+        return static_cast<int>(Exit::bad_quantize);
+      }
+      if (mi == 0) faces_a_cnt = static_cast<int>(qmeshes[mi].size());
+      else total_rest += static_cast<int>(qmeshes[mi].size());
+    }
+    faces_b_cnt = total_rest;
+    MultiRunOutput mro;
+    e = compute_multi(qmeshes, nullptr, multi_op, 0ULL, o.dry_run, tr, budget_fixed_v1(),
+                      o.leaf_threshold, o.max_depth, o.threads, &f, &mro,
+                      /*want_obj=*/!o.export_obj.empty(), o.binary_out, o.triangulate,
+                      /*want_stl=*/!o.export_stl.empty(), /*keep_in_memory=*/false);
+    ro.counts = mro.counts;
+    ro.exact_text = std::move(mro.exact_text);
+    ro.obj_text = std::move(mro.obj_text);
+    ro.stl_bytes = std::move(mro.stl_bytes);
+    ro.is_binary_exact = mro.is_binary_exact;
+    ro.cells = mro.cells;
+    ro.used_cells = true;
+  } else if (seen_a_soup || seen_b_soup) {
+    LoadedExactSoup sa, sb;
+    std::string soup_err;
+    if (seen_a_soup) {
+      if (!read_exact_soup_file(o.a_soup.c_str(), o.max_faces, &sa, &soup_err)) {
+        const Exit se = (soup_err.find("too many") != std::string::npos) ? Exit::too_many_faces
+                                                                         : Exit::bad_input;
+        std::fprintf(stderr, "error: %s: %s\n", o.a_soup.c_str(), soup_err.c_str());
+        return static_cast<int>(se);
+      }
+    }
+    if (seen_b_soup) {
+      const int rem = seen_a_soup ? (o.max_faces - static_cast<int>(sa.polys.size())) : o.max_faces;
+      if (!read_exact_soup_file(o.b_soup.c_str(), rem < 0 ? 0 : rem, &sb, &soup_err)) {
+        const Exit se = (soup_err.find("too many") != std::string::npos) ? Exit::too_many_faces
+                                                                         : Exit::bad_input;
+        std::fprintf(stderr, "error: %s: %s\n", o.b_soup.c_str(), soup_err.c_str());
+        return static_cast<int>(se);
+      }
+    }
+    if (seen_a_soup && seen_b_soup) {
+      if (!transforms_exact_equal(sa.transform, sb.transform)) {
+        std::fprintf(stderr, "error: --a-soup and --b-soup have different quantization transforms\n");
+        return static_cast<int>(Exit::bad_quantize);
+      }
+      tr = sa.transform;
+    } else if (seen_a_soup) {
+      tr = sa.transform;
+    } else {
+      tr = sb.transform;
+    }
+    if (o.explicit_transform && !transforms_exact_equal(o.transform, tr)) {
+      std::fprintf(stderr, "error: explicit --quantize-* does not match exact soup transform\n");
+      return static_cast<int>(Exit::bad_quantize);
+    }
+    if (!seen_a_soup) {
+      std::vector<RawTri> ra;
+      const int rem = o.max_faces - static_cast<int>(sb.polys.size());
+      ParseResult pa = read_obj_subset(o.a.c_str(), rem < 0 ? 0 : rem, &ra);
+      if (pa.err != ParseError::ok) {
+        const Exit pe = (pa.err == ParseError::too_many_faces) ? Exit::too_many_faces : Exit::bad_input;
+        std::fprintf(stderr, "error: %s:%lld: %s %s\n", o.a.c_str(), pa.line, name_of(pa.err),
+                     pa.detail.c_str());
+        return static_cast<int>(pe);
+      }
+      std::vector<ember::TriangleInput> qa;
+      int bad = -1;
+      QuantizeError qe = quantize_mesh(tr, ra, &qa, &bad);
+      if (qe != QuantizeError::ok) {
+        std::fprintf(stderr, "error: quantize %s: triangle %d: code %d\n", o.a.c_str(), bad,
+                     static_cast<int>(qe));
+        return static_cast<int>(Exit::bad_quantize);
+      }
+      if (!triangle_mesh_to_exact_soup(qa, tr, &sa, &soup_err)) {
+        std::fprintf(stderr, "error: %s: %s\n", o.a.c_str(), soup_err.c_str());
+        return static_cast<int>(Exit::bad_input);
+      }
+    }
+    if (!seen_b_soup) {
+      std::vector<RawTri> rb;
+      const int rem = o.max_faces - static_cast<int>(sa.polys.size());
+      ParseResult pb = read_obj_subset(o.b.c_str(), rem < 0 ? 0 : rem, &rb);
+      if (pb.err != ParseError::ok) {
+        const Exit pe = (pb.err == ParseError::too_many_faces) ? Exit::too_many_faces : Exit::bad_input;
+        std::fprintf(stderr, "error: %s:%lld: %s %s\n", o.b.c_str(), pb.line, name_of(pb.err),
+                     pb.detail.c_str());
+        return static_cast<int>(pe);
+      }
+      std::vector<ember::TriangleInput> qb;
+      int bad = -1;
+      QuantizeError qe = quantize_mesh(tr, rb, &qb, &bad);
+      if (qe != QuantizeError::ok) {
+        std::fprintf(stderr, "error: quantize %s: triangle %d: code %d\n", o.b.c_str(), bad,
+                     static_cast<int>(qe));
+        return static_cast<int>(Exit::bad_quantize);
+      }
+      if (!triangle_mesh_to_exact_soup(qb, tr, &sb, &soup_err)) {
+        std::fprintf(stderr, "error: %s: %s\n", o.b.c_str(), soup_err.c_str());
+        return static_cast<int>(Exit::bad_input);
+      }
+    }
+    faces_a_cnt = static_cast<int>(sa.polys.size());
+    faces_b_cnt = static_cast<int>(sb.polys.size());
+    e = compute_exact_soups(sa, sb, o.op, o.dry_run, budget_fixed_v1(), o.leaf_threshold,
+                            o.max_depth, o.threads, &f, &ro, /*want_obj=*/!o.export_obj.empty(),
+                            o.assumptions, o.use_gpu, o.binary_out, o.triangulate,
+                            /*want_stl=*/!o.export_stl.empty());
+  } else {
+    // ---- 通常 OBJ 入力を読む（★ 総面数上限 o.max_faces + 1 面目で止める）----
+    std::vector<RawTri> ra, rb;
+    ParseResult pa = read_obj_subset(o.a.c_str(), o.max_faces, &ra);
+    if (pa.err != ParseError::ok) {
+      const Exit pe = (pa.err == ParseError::too_many_faces) ? Exit::too_many_faces : Exit::bad_input;
+      std::fprintf(stderr, "error: %s:%lld: %s %s\n", o.a.c_str(), pa.line, name_of(pa.err),
+                   pa.detail.c_str());
+      if (pe == Exit::too_many_faces)
+        std::fprintf(stderr, "  faces: %lld or more (limit %d)\n",
+                     static_cast<long long>(o.max_faces) + 1, o.max_faces);
+      return static_cast<int>(pe);
+    }
+    const int budget_b = o.max_faces - static_cast<int>(ra.size());
+    ParseResult pb = read_obj_subset(o.b.c_str(), budget_b < 0 ? 0 : budget_b, &rb);
+    if (pb.err != ParseError::ok) {
+      const Exit pe = (pb.err == ParseError::too_many_faces) ? Exit::too_many_faces : Exit::bad_input;
+      std::fprintf(stderr, "error: %s:%lld: %s %s\n", o.b.c_str(), pb.line, name_of(pb.err),
+                   pb.detail.c_str());
+      if (pe == Exit::too_many_faces)
+        std::fprintf(stderr, "  faces: %lld or more (limit %d)\n",
+                     static_cast<long long>(o.max_faces) + 1, o.max_faces);
+      return static_cast<int>(pe);
+    }
+
+    if (!o.explicit_transform) {
+      const QuantizeError qe = derive_transform(ra, rb, &tr);
+      if (qe != QuantizeError::ok) {
+        std::fprintf(stderr, "error: quantize: code %d\n", static_cast<int>(qe));
+        return static_cast<int>(Exit::bad_quantize);
+      }
+    }
+    std::vector<ember::TriangleInput> qa, qb;
+    int bad = -1;
+    QuantizeError qe = quantize_mesh(tr, ra, &qa, &bad);
+    if (qe != QuantizeError::ok) {
+      std::fprintf(stderr, "error: quantize %s: triangle %d: code %d\n", o.a.c_str(), bad,
+                   static_cast<int>(qe));
+      return static_cast<int>(Exit::bad_quantize);
+    }
+    qe = quantize_mesh(tr, rb, &qb, &bad);
+    if (qe != QuantizeError::ok) {
+      std::fprintf(stderr, "error: quantize %s: triangle %d: code %d\n", o.b.c_str(), bad,
+                   static_cast<int>(qe));
+      return static_cast<int>(Exit::bad_quantize);
+    }
+
+    if (qa.size() > static_cast<std::size_t>(ember::kBoolArithMaxFaces) ||
+        qb.size() > static_cast<std::size_t>(ember::kBoolArithMaxFaces) - qa.size()) {
+      std::fprintf(stderr, "error: face count exceeds arithmetic limit\n");
+      return static_cast<int>(Exit::too_many_faces);
+    }
+    const int total_faces = static_cast<int>(qa.size() + qb.size());
+    ArenaLimits lim;
+    if (!make_cli_arena_limits(total_faces, o, &lim)) {
+      std::fprintf(stderr, "error: arena limits out of range (faces=%d, L=%d, D=%d)\n",
+                   total_faces, o.leaf_threshold, o.max_depth);
+      return static_cast<int>(Exit::alloc);
+    }
+    BooleanArena arena;
+    ArenaError ae = ArenaError::bad_limits;
+    if (!BooleanArena::create(lim, &arena, &ae)) {
+      std::fprintf(stderr, "error: arena: code %d\n", static_cast<int>(ae));
+      return static_cast<int>(Exit::alloc);
+    }
+    faces_a_cnt = static_cast<int>(qa.size());
+    faces_b_cnt = static_cast<int>(qb.size());
+    e = compute(qa, qb, o.op, o.dry_run, tr, budget_fixed_v1(), o.threads, &arena, &f, &ro,
+                /*want_obj=*/!o.export_obj.empty(), o.assumptions, o.use_gpu, o.binary_out,
+                o.triangulate, /*want_stl=*/!o.export_stl.empty());
+  }
   if (e != Exit::ok) {
     std::fprintf(stderr, "error: boolean failed (exit=%s", name_of(e));
     if (f.has_stage) std::fprintf(stderr, ", stage=%d", static_cast<int>(f.stage));
@@ -372,7 +580,7 @@ int run_main(int argc, char** argv) {
                   "note approximate-export=staged-rounding (no error bound)\n",
                   ro.counts.poly_count, ro.counts.bound_count,
                   static_cast<long long>(tr.scale), tr.origin[0], tr.origin[1], tr.origin[2],
-                  static_cast<int>(qa.size()), static_cast<int>(qb.size()));
+                  faces_a_cnt, faces_b_cnt);
     ro.report_text = buf;
     if (ro.used_cells) {
       char cbuf[256];
@@ -425,6 +633,11 @@ int run_main(int argc, char** argv) {
     int err = 0;
     if (ro.obj_text.empty() || !write_plain(o.export_obj, ro.obj_text, &err))
       return fail(Exit::save, Diagnosis::published_but_side_output_failed, o.export_obj.c_str());
+  }
+  if (!o.export_stl.empty()) {
+    int err = 0;
+    if (ro.stl_bytes.empty() || !write_plain(o.export_stl, ro.stl_bytes, &err))
+      return fail(Exit::save, Diagnosis::published_but_side_output_failed, o.export_stl.c_str());
   }
   if (!o.report.empty()) {
     int err = 0;

@@ -129,6 +129,11 @@ inline GpuEdgePlane pack_edge_plane(const EdgePlane& e) {
   return g;
 }
 
+inline Fallible<EdgePlane, PlaneEntryError> unpack_edge_plane(const GpuEdgePlane& g) {
+  return Entry::make_edge_plane(static_cast<std::int64_t>(g.a), static_cast<std::int64_t>(g.b),
+                                static_cast<std::int64_t>(g.c), g.d, static_cast<int>(g.axis));
+}
+
 inline GpuAabb pack_aabb(const FaceAabb& a) {
   GpuAabb g;
   for (int i = 0; i < 3; ++i) {

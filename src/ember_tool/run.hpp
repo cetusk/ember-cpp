@@ -53,8 +53,11 @@ constexpr int kInitialWorkerOutBounds = 2048;
 
 struct Options {
   ember::BoolOp op = ember::BoolOp::unite;
-  std::string a, b, out, report, export_obj;
+  std::string a, b, a_soup, b_soup, out, report, export_obj, export_stl;
+  std::vector<std::string> multi_meshes;
   bool dry_run = false;
+  bool binary_out = false;
+  bool triangulate = false;
   bool explicit_transform = false;
   Transform transform = {{0.0, 0.0, 0.0}, 1};
   int max_faces = kDefaultCliMaxFaces;
@@ -182,9 +185,11 @@ struct GpuTelemetry {
 
 struct RunOutput {
   ember::BooleanCounts counts;  // 公開された件数（--dry-run なら計数だけ）
-  std::string exact_text;       // 厳密表現（--dry-run では空）
+  std::string exact_text;       // 厳密表現（テキスト ember-soup 3 またはバイナリ ESUP v1。--dry-run では空）
   std::string obj_text;         // 近似 OBJ（--export-obj を求めたときだけ）
+  std::string stl_bytes;        // 近似 Binary STL（--export-stl を求めたときだけ）
   std::string report_text;
+  bool is_binary_exact = false;
   // ★★ セル木の診断（★ 番人へ接続するために公開する。★ 器がセル木を持たないときは 0 のまま）
   ember::CellDiagnostics cells;
   bool used_cells = false;
@@ -1041,6 +1046,16 @@ inline ParallelTreeOutcome build_leaves_parallel_tree(
   }
 }
 
+inline Exit execute_collected_leaves(const std::vector<ember::CellLeafJob>& leaves,
+                                     const ember::CellTreePlan& plan,
+                                     const ember::CellDiagnostics& cd, ember::BoolOp op,
+                                     bool dry_run, const CandidateBudget& budget, int num_threads,
+                                     const ember::InputAssumptions& assumptions,
+                                     const SupportPlane& sproto, const ember::CellWork& cw,
+                                     BooleanArena* arena, ember::PlanePools* pools,
+                                     ember::OutputSoup* out, Failure* fail, RunOutput* ro,
+                                     bool use_gpu);
+
 inline Exit compute_cells_one_pass(const ember::MeshInput& A, const ember::MeshInput& B,
                                    ember::BoolOp op, bool dry_run, const CandidateBudget& budget,
                                    int num_threads, const ember::InputAssumptions& assumptions,
@@ -1121,7 +1136,20 @@ inline Exit compute_cells_one_pass(const ember::MeshInput& A, const ember::MeshI
       return e;
     }
   }
+  return execute_collected_leaves(leaves, plan, cd, op, dry_run, budget, num_threads, assumptions,
+                                  sproto, cw, arena, pools, out, fail, ro, use_gpu);
+}
 
+inline Exit execute_collected_leaves(const std::vector<ember::CellLeafJob>& leaves,
+                                     const ember::CellTreePlan& plan,
+                                     const ember::CellDiagnostics& cd, ember::BoolOp op,
+                                     bool dry_run, const CandidateBudget& budget, int num_threads,
+                                     const ember::InputAssumptions& assumptions,
+                                     const SupportPlane& sproto, const ember::CellWork& cw,
+                                     BooleanArena* arena, ember::PlanePools* pools,
+                                     ember::OutputSoup* out, Failure* fail, RunOutput* ro,
+                                     bool use_gpu) {
+  const ember::CellLimits& clim = arena->cell_limits();
   // 2. 葉実行（1 パス・GPU+CPU フォールバック、または CPU 並列/直列）
   const int leaf_count = plan.leaf_count;
   std::vector<LeafResult> results;
@@ -1606,6 +1634,40 @@ inline Exit compute_cells_one_pass(const ember::MeshInput& A, const ember::MeshI
   return Exit::ok;
 }
 
+inline Exit finalize_outputs(const ember::OutputSoup& out, const ember::PlanePools& pools,
+                             const Transform& tr, int count_a, int count_b, int vwork_cap,
+                             bool binary_out, bool want_obj, bool triangulate, bool want_stl,
+                             Failure* fail, RunOutput* ro) {
+  ro->is_binary_exact = binary_out;
+  const bool exact_ok = binary_out
+                            ? build_exact_binary(out, pools, tr, count_a, count_b, &ro->exact_text)
+                            : build_exact_text(out, pools, tr, count_a, count_b, &ro->exact_text);
+  if (!exact_ok) {
+    if (fail != nullptr) fail->code = Exit::internal_contract;
+    return Exit::internal_contract;
+  }
+  if (want_obj || want_stl) {
+    int cap = (vwork_cap < 16) ? 16 : vwork_cap;
+    for (int i = 0; i < out.poly_count; ++i) {
+      if (out.polys[i].bounds_count > cap) cap = out.polys[i].bounds_count;
+    }
+    std::vector<VertexSlot> vwork(static_cast<std::size_t>(cap), VertexSlot());
+    if (want_obj) {
+      if (!build_approx_obj(out, pools, tr, &vwork, &ro->obj_text, triangulate)) {
+        if (fail != nullptr) fail->code = Exit::internal_contract;
+        return Exit::internal_contract;
+      }
+    }
+    if (want_stl) {
+      if (!build_approx_stl_binary(out, pools, tr, &vwork, &ro->stl_bytes)) {
+        if (fail != nullptr) fail->code = Exit::internal_contract;
+        return Exit::internal_contract;
+      }
+    }
+  }
+  return Exit::ok;
+}
+
 }  // namespace detail_run
 
 // 量子化済みの 2 メッシュを回して、厳密表現の文字列まで作る（明示予算・スレッド数・入力仮定指定版）。
@@ -1615,7 +1677,8 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
                     const Transform& tr, const CandidateBudget& budget, int num_threads,
                     BooleanArena* arena, Failure* fail, RunOutput* ro, bool want_obj,
                     const ember::InputAssumptions& assumptions = ember::InputAssumptions(),
-                    bool use_gpu = false) {
+                    bool use_gpu = false, bool binary_out = false, bool triangulate = false,
+                    bool want_stl = false) {
   failure_reset(fail);
   if (arena == nullptr || ro == nullptr || num_threads < 1 || num_threads > kMaxCliThreads) {
     if (fail != nullptr) fail->code = Exit::internal_contract;
@@ -1629,6 +1692,8 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
   ro->gpu = GpuTelemetry{};
   ro->exact_text.clear();
   ro->obj_text.clear();
+  ro->stl_bytes.clear();
+  ro->is_binary_exact = binary_out;
 
   ember::MeshInput A, B;
   A.tris = qa.empty() ? nullptr : qa.data();
@@ -1689,21 +1754,385 @@ inline Exit compute(const std::vector<ember::TriangleInput>& qa,
     }
   }
 
-  // 6. 厳密表現を組む
-  if (!build_exact_text(out, pools, tr, A.count, B.count, &ro->exact_text)) {
+  return detail_run::finalize_outputs(out, pools, tr, A.count, B.count,
+                                      arena->sizes().leaf_bounds, binary_out, want_obj,
+                                      triangulate, want_stl, fail, ro);
+}
+
+// EMBER §6 反復 CSG: 厳密凸多角形スープ（--a-soup / --b-soup / 混合入力）の再量子化なし演算。
+inline Exit compute_exact_soups(const LoadedExactSoup& sa, const LoadedExactSoup& sb,
+                                ember::BoolOp op, bool dry_run, const CandidateBudget& budget,
+                                int leaf_threshold, int max_depth, int num_threads, Failure* fail,
+                                RunOutput* ro, bool want_obj,
+                                const ember::InputAssumptions& assumptions =
+                                    ember::InputAssumptions(),
+                                bool use_gpu = false, bool binary_out = false,
+                                bool triangulate = false, bool want_stl = false) {
+  failure_reset(fail);
+  if (ro == nullptr || num_threads < 1 || num_threads > kMaxCliThreads || leaf_threshold < 1 ||
+      max_depth < 1 || max_depth > ember::kCellMaxDepth) {
     if (fail != nullptr) fail->code = Exit::internal_contract;
     return Exit::internal_contract;
   }
-  // 7. 近似 OBJ（求められたときだけ）。★ 厳密保存の代用にはしない。
-  if (want_obj) {
-    std::vector<VertexSlot> vwork(static_cast<std::size_t>(arena->sizes().leaf_bounds),
-                                  VertexSlot());
-    if (!build_approx_obj(out, pools, tr, &vwork, &ro->obj_text)) {
-      if (fail != nullptr) fail->code = Exit::internal_contract;
-      return Exit::internal_contract;
+  ro->counts.poly_count = 0;
+  ro->counts.bound_count = 0;
+  ember::cell_diag_reset(&ro->cells);
+  ro->used_cells = false;
+  ro->used_gpu = false;
+  ro->gpu = GpuTelemetry{};
+  ro->exact_text.clear();
+  ro->obj_text.clear();
+  ro->stl_bytes.clear();
+  ro->is_binary_exact = binary_out;
+
+  if (op != ember::BoolOp::unite && op != ember::BoolOp::intersect &&
+      op != ember::BoolOp::subtract) {
+    if (fail != nullptr) fail->code = Exit::internal_contract;
+    return Exit::internal_contract;
+  }
+  if (!transforms_exact_equal(sa.transform, sb.transform)) {
+    if (fail != nullptr) fail->code = Exit::bad_quantize;
+    return Exit::bad_quantize;
+  }
+  const Transform& tr = sa.transform;
+  const std::size_t fa_sz = sa.polys.size();
+  const std::size_t fb_sz = sb.polys.size();
+  if (fa_sz > static_cast<std::size_t>(ember::kBoolArithMaxFaces) ||
+      fb_sz > static_cast<std::size_t>(ember::kBoolArithMaxFaces) - fa_sz) {
+    if (fail != nullptr) fail->code = Exit::too_many_faces;
+    return Exit::too_many_faces;
+  }
+  const int fa = static_cast<int>(fa_sz);
+  const int fb = static_cast<int>(fb_sz);
+  const int total = fa + fb;
+
+  if (total == 0) {
+    if (dry_run) return Exit::ok;
+    ember::PlanePools empty_pools = {nullptr, 0, 0, nullptr, 0, 0};
+    ember::OutputSoup empty_out = {nullptr, 0, 0, nullptr, nullptr, 0, 0};
+    return detail_run::finalize_outputs(empty_out, empty_pools, tr, 0, 0, 16, binary_out, want_obj,
+                                        triangulate, want_stl, fail, ro);
+  }
+
+  try {
+  // 1. 参照される境界平面のユニーク数と最大辺数・総境界数を集計
+  int max_b = 3;
+  long long root_bounds_ll = 0;
+  std::vector<int> sup_map_a(sa.supports.size(), -1);
+  std::vector<int> edg_map_a(sa.edges.size(), -1);
+  std::vector<int> sup_map_b(sb.supports.size(), -1);
+  std::vector<int> edg_map_b(sb.edges.size(), -1);
+  long long uniq_sup_bounds = 0;
+  long long uniq_edg_bounds = 0;
+
+  auto scan_soup = [&](const LoadedExactSoup& s, std::vector<int>* smap, std::vector<int>* emap) {
+    if (s.bound_kind.size() != s.bound_index.size()) return false;
+    const std::size_t nb = s.bound_index.size();
+    for (const LoadedExactPoly& lp : s.polys) {
+      if (lp.support_index < 0 || static_cast<std::size_t>(lp.support_index) >= s.supports.size())
+        return false;
+      if (lp.bounds_count < 3 || lp.bounds_begin < 0 ||
+          static_cast<std::size_t>(lp.bounds_begin) > nb ||
+          static_cast<std::size_t>(lp.bounds_count) > nb - static_cast<std::size_t>(lp.bounds_begin))
+        return false;
+      if (lp.bounds_count > max_b) max_b = lp.bounds_count;
+      root_bounds_ll += lp.bounds_count;
+      for (int k = 0; k < lp.bounds_count; ++k) {
+        const std::size_t j = static_cast<std::size_t>(lp.bounds_begin + k);
+        const int idx = s.bound_index[j];
+        if (s.bound_kind[j] == BoundKind::support) {
+          if (idx < 0 || static_cast<std::size_t>(idx) >= smap->size()) return false;
+          if ((*smap)[static_cast<std::size_t>(idx)] < 0) {
+            (*smap)[static_cast<std::size_t>(idx)] = static_cast<int>(uniq_sup_bounds++);
+          }
+        } else {
+          if (idx < 0 || static_cast<std::size_t>(idx) >= emap->size()) return false;
+          if ((*emap)[static_cast<std::size_t>(idx)] < 0) {
+            (*emap)[static_cast<std::size_t>(idx)] = static_cast<int>(uniq_edg_bounds++);
+          }
+        }
+      }
+    }
+    return true;
+  };
+  if (!scan_soup(sa, &sup_map_a, &edg_map_a) || !scan_soup(sb, &sup_map_b, &edg_map_b)) {
+    if (fail != nullptr) fail->code = Exit::bad_input;
+    return Exit::bad_input;
+  }
+  const long long kIntMaxLL = static_cast<long long>(std::numeric_limits<int>::max());
+  if (root_bounds_ll > kIntMaxLL || 2LL * uniq_sup_bounds > kIntMaxLL ||
+      2LL * uniq_edg_bounds > kIntMaxLL) {
+    if (fail != nullptr) fail->code = Exit::alloc;
+    return Exit::alloc;
+  }
+  const int root_bounds = static_cast<int>(root_bounds_ll);
+
+  // 2. ArenaLimits を構成（セル木 1 パス・一般多角形境界数 max_b + extra 平面プール）
+  ArenaLimits lim;
+  lim.max_faces = total;
+  lim.max_bounds_per_face = max_b;
+  lim.max_depth = max_depth;
+  const long long F = total;
+  const long long mlf_target = static_cast<long long>(leaf_threshold) + kDefaultCliLeafHeadroom;
+  const long long mlf = (F < mlf_target) ? F : mlf_target;
+  const long long cells_raw = 8LL * F + 1;
+  const long long max_cells =
+      (cells_raw < 4095LL) ? 4095LL : ((cells_raw > 262143LL) ? 262143LL : cells_raw);
+  const long long frag_raw = 32LL * F;
+  const long long max_frags = (frag_raw < 65536LL) ? 65536LL : frag_raw;
+  long long bound_raw = 256LL * F;
+  if (bound_raw < 32LL * root_bounds_ll) bound_raw = 32LL * root_bounds_ll;
+  const long long max_bounds = (bound_raw < 524288LL) ? 524288LL : bound_raw;
+  if (mlf < 1 || mlf > kIntMaxLL || max_cells > kIntMaxLL || max_frags > kIntMaxLL ||
+      max_bounds > kIntMaxLL) {
+    if (fail != nullptr) fail->code = Exit::alloc;
+    return Exit::alloc;
+  }
+  lim.max_cells = static_cast<int>(max_cells);
+  lim.leaf_threshold = leaf_threshold;
+  lim.max_leaf_fragments = static_cast<int>(mlf);
+  lim.max_fragments_total = max_frags;
+  lim.max_bounds_total = max_bounds;
+  lim.defer_leaf_bsp = true;
+  lim.extra_supports = static_cast<int>(2LL * uniq_sup_bounds);
+  lim.extra_edges = static_cast<int>(2LL * uniq_edg_bounds);
+
+  BooleanArena arena;
+  ArenaError ae = ArenaError::bad_limits;
+  if (!BooleanArena::create(lim, &arena, &ae)) {
+    if (fail != nullptr) fail->code = Exit::alloc;
+    return Exit::alloc;
+  }
+
+  ember::PlanePools pools;
+  ember::BooleanWork work;
+  ember::OutputSoup out;
+  ember::CellWork cw;
+  arena.bind(&pools, &work, &out);
+  arena.bind_cells(&cw);
+
+  // 3. 平面プールへ (S_f, -S_f) [0..2F-1]、参照境界の support ペア、edge ペアを配置
+  auto push_sup_pair = [&](const SupportPlane& s) -> int {
+    const int idx = pools.support_count;
+    if (idx + 2 > pools.support_capacity) return -1;
+    pools.supports[idx] = s;
+    pools.supports[idx + 1] = negate_plane(s);
+    pools.support_count += 2;
+    return idx;
+  };
+  auto push_edg_pair = [&](const EdgePlane& e) -> int {
+    const int idx = pools.edge_count;
+    if (idx + 2 > pools.edge_capacity) return -1;
+    pools.edges[idx] = e;
+    pools.edges[idx + 1] = negate_plane(e);
+    pools.edge_count += 2;
+    return idx;
+  };
+
+  for (int i = 0; i < fa; ++i) {
+    if (push_sup_pair(sa.supports[static_cast<std::size_t>(sa.polys[static_cast<std::size_t>(i)].support_index)]) < 0) {
+      if (fail != nullptr) fail->code = Exit::alloc;
+      return Exit::alloc;
     }
   }
-  return Exit::ok;
+  for (int i = 0; i < fb; ++i) {
+    if (push_sup_pair(sb.supports[static_cast<std::size_t>(sb.polys[static_cast<std::size_t>(i)].support_index)]) < 0) {
+      if (fail != nullptr) fail->code = Exit::alloc;
+      return Exit::alloc;
+    }
+  }
+
+  // 境界平面ペアをプールへ配置して実添字へ置換
+  auto populate_maps = [&](const LoadedExactSoup& s, std::vector<int>* smap,
+                           std::vector<int>* emap) -> bool {
+    for (std::size_t i = 0; i < smap->size(); ++i) {
+      if ((*smap)[i] >= 0) {
+        const int ni = push_sup_pair(s.supports[i]);
+        if (ni < 0) return false;
+        (*smap)[i] = ni;
+      }
+    }
+    for (std::size_t i = 0; i < emap->size(); ++i) {
+      if ((*emap)[i] >= 0) {
+        const int ni = push_edg_pair(s.edges[i]);
+        if (ni < 0) return false;
+        (*emap)[i] = ni;
+      }
+    }
+    return true;
+  };
+  if (!populate_maps(sa, &sup_map_a, &edg_map_a) || !populate_maps(sb, &sup_map_b, &edg_map_b)) {
+    if (fail != nullptr) fail->code = Exit::alloc;
+    return Exit::alloc;
+  }
+
+  // 4. 全面の SoupFace・bkind/bindex/bref・FaceAabb を構築し全体整数 Box を算出
+  std::vector<VertexSlot> vwork(static_cast<std::size_t>(max_b), VertexSlot());
+  bool any_box = false;
+  std::int64_t glo[3] = {0, 0, 0};
+  std::int64_t ghi[3] = {0, 0, 0};
+  int bpos = 0;
+
+  auto append_faces = [&](const LoadedExactSoup& s, const std::vector<int>& smap,
+                          const std::vector<int>& emap, int face_base, bool is_a) -> bool {
+    for (std::size_t i = 0; i < s.polys.size(); ++i) {
+      const int f = face_base + static_cast<int>(i);
+      const LoadedExactPoly& lp = s.polys[i];
+      const int begin = bpos;
+      for (int k = 0; k < lp.bounds_count; ++k) {
+        const std::size_t j = static_cast<std::size_t>(lp.bounds_begin + k);
+        const BoundKind bk = s.bound_kind[j];
+        const int new_idx = (bk == BoundKind::support)
+                                ? smap[static_cast<std::size_t>(s.bound_index[j])]
+                                : emap[static_cast<std::size_t>(s.bound_index[j])];
+        cw.bkind[bpos] = bk;
+        cw.bindex[bpos] = new_idx;
+        cw.bref[bpos].kind = bk;
+        cw.bref[bpos].index = new_idx;
+        cw.bref[bpos].index_neg = new_idx + 1;
+        ++bpos;
+      }
+      work.face_dw[2 * f + 0] = is_a ? 1 : 0;
+      work.face_dw[2 * f + 1] = is_a ? 0 : 1;
+
+      SoupFace sf;
+      sf.bounds.kind = &cw.bkind[begin];
+      sf.bounds.index = &cw.bindex[begin];
+      sf.bounds.edges = pools.edges;
+      sf.bounds.supports = pools.supports;
+      sf.bounds.count = lp.bounds_count;
+      sf.support_index = 2 * f;
+      sf.dw = &work.face_dw[2 * f];
+      sf.id = static_cast<long long>(f);
+      cw.frag[f] = sf;
+
+      Fallible<int, VertexEnumError> vr =
+          enumerate_vertices(pools.supports[sf.support_index], sf.bounds, vwork.data(), max_b);
+      if (!vr.ok() || vr.value() < 3) return false;
+      ember::FaceAabb faabb = ember::point_aabb(vwork[0].point());
+      if (!faabb.bounded) return false;
+      for (int k = 1; k < vr.value(); ++k) {
+        const ember::FaceAabb pa = ember::point_aabb(vwork[static_cast<std::size_t>(k)].point());
+        if (!pa.bounded) return false;
+        for (int c = 0; c < 3; ++c) {
+          if (pa.lo[c] < faabb.lo[c]) faabb.lo[c] = pa.lo[c];
+          if (pa.hi[c] > faabb.hi[c]) faabb.hi[c] = pa.hi[c];
+        }
+      }
+      if (cw.frag_aabb != nullptr) cw.frag_aabb[f] = faabb;
+      if (!any_box) {
+        for (int c = 0; c < 3; ++c) {
+          glo[c] = faabb.lo[c];
+          ghi[c] = faabb.hi[c];
+        }
+        any_box = true;
+      } else {
+        for (int c = 0; c < 3; ++c) {
+          if (faabb.lo[c] < glo[c]) glo[c] = faabb.lo[c];
+          if (faabb.hi[c] > ghi[c]) ghi[c] = faabb.hi[c];
+        }
+      }
+    }
+    return true;
+  };
+  if (!append_faces(sa, sup_map_a, edg_map_a, 0, true) ||
+      !append_faces(sb, sup_map_b, edg_map_b, fa, false)) {
+    if (fail != nullptr) fail->code = Exit::bad_input;
+    return Exit::bad_input;
+  }
+
+  // 5. 全体 Box の 6 面と root_ref を構成（boolean_build と同一の符号規約）
+  ember::Box root_box;
+  for (int c = 0; c < 3; ++c) {
+    if (glo[c] < -ember::kCoordLimitV || ghi[c] > ember::kCoordLimitV) {
+      if (fail != nullptr) fail->code = Exit::bad_input;
+      return Exit::bad_input;
+    }
+    glo[c] -= 1;
+    ghi[c] += 1;
+    if (glo[c] < -ember::kCoordLimitV) glo[c] = -ember::kCoordLimitV;
+    if (ghi[c] > ember::kCoordLimitV) ghi[c] = ember::kCoordLimitV;
+    root_box.lo[c] = glo[c];
+    root_box.hi[c] = ghi[c];
+  }
+  auto make_box_plane = [](int axis, std::int64_t val, int sgn) -> Fallible<SupportPlane, PlaneEntryError> {
+    BoundedInt<2> n[3];
+    for (int i = 0; i < 3; ++i) {
+      if (!BoundedInt<2>::try_from_i64((i == axis) ? sgn : 0, n[i]))
+        return Fallible<SupportPlane, PlaneEntryError>::failure(PlaneEntryError::out_of_range);
+    }
+    BoundedInt<63> d;
+    if (!BoundedInt<63>::try_from_i64((sgn > 0) ? -val : val, d))
+      return Fallible<SupportPlane, PlaneEntryError>::failure(PlaneEntryError::out_of_range);
+    return Entry::make_plane(n[0], n[1], n[2], d);
+  };
+  for (int axis = 0; axis < 3; ++axis) {
+    auto ph = make_box_plane(axis, ghi[axis], 1);
+    auto pl = make_box_plane(axis, glo[axis], -1);
+    if (!ph.ok() || !pl.ok()) {
+      if (fail != nullptr) fail->code = Exit::bad_input;
+      return Exit::bad_input;
+    }
+    if (pools.support_count + 2 > pools.support_capacity) {
+      if (fail != nullptr) fail->code = Exit::alloc;
+      return Exit::alloc;
+    }
+    root_box.face[2 * axis] = pools.support_count;
+    pools.supports[pools.support_count++] = ph.value();
+    root_box.face[2 * axis + 1] = pools.support_count;
+    pools.supports[pools.support_count++] = pl.value();
+  }
+  auto rp = intersect_3_planes(pools.supports[root_box.face[1]], pools.supports[root_box.face[3]],
+                               pools.supports[root_box.face[5]]);
+  if (!rp.ok()) {
+    if (fail != nullptr) fail->code = Exit::bad_input;
+    return Exit::bad_input;
+  }
+  ember::DefinedPoint root_ref;
+  root_ref.slot.assign(rp.value());
+  root_ref.def[0] = root_box.face[1];
+  root_ref.def[1] = root_box.face[3];
+  root_ref.def[2] = root_box.face[5];
+
+  // 6. セル木構築 & 葉並列/GPU 実行
+  const ember::CellLimits& clim = arena.cell_limits();
+  const long long max_leaves_ll = (static_cast<long long>(clim.max_cells) + 1) / 2;
+  auto sp = detail::proto_support();
+  if (!sp.ok() || max_leaves_ll < 1 || max_leaves_ll > kIntMaxLL) {
+    if (fail != nullptr) fail->code = Exit::alloc;
+    return Exit::alloc;
+  }
+  const SupportPlane sproto = sp.value();
+  std::vector<ember::CellLeafJob> leaves(static_cast<std::size_t>(max_leaves_ll),
+                                         ember::CellLeafJob(sproto));
+  ember::CellTreePlan plan;
+  ember::CellDiagnostics cd;
+  ember::CellFailure cf;
+  Fallible<int, ember::CellError> built = ember::whole_build_leaves_preloaded(
+      fa, total, root_bounds, root_box, root_ref, op, clim, budget, &pools, &work, &cw,
+      leaves.data(), static_cast<int>(leaves.size()), &plan, &cd, &cf);
+  if (!built.ok()) {
+    adopt_cell(fail, cell_error_of(built), cf);
+    const Exit e = exit_of_cell(built, cf);
+    if (fail != nullptr) fail->code = e;
+    return e;
+  }
+
+  const Exit ce = detail_run::execute_collected_leaves(
+      leaves, plan, cd, op, dry_run, budget, num_threads, assumptions, sproto, cw, &arena, &pools,
+      &out, fail, ro, use_gpu);
+  if (ce != Exit::ok) return ce;
+  if (dry_run) return Exit::ok;
+
+  return detail_run::finalize_outputs(out, pools, tr, fa, fb, arena.sizes().leaf_bounds,
+                                      binary_out, want_obj, triangulate, want_stl, fail, ro);
+  } catch (const std::bad_alloc&) {
+    if (fail != nullptr) fail->code = Exit::alloc;
+    return Exit::alloc;
+  } catch (const std::length_error&) {
+    if (fail != nullptr) fail->code = Exit::alloc;
+    return Exit::alloc;
+  }
 }
 
 // 明示予算・単一スレッド互換入口。

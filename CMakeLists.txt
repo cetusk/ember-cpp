@@ -15,6 +15,8 @@ option(EMBER_BUILD_BENCH "A0 ベンチをビルドする（Linux + msr PMU + CAP
 option(EMBER_BUILD_TOOL "ember-bool（CLI）と単体・端から端までの試験をビルドする" OFF)
 # Stage 2 Optional CUDA GPU Backend（既定 OFF。CPU コア src/ember/*.hpp は一切変更しない）
 option(EMBER_ENABLE_CUDA "Optional CUDA GPU backend (requires nvcc, compiled with --fmad=false)" OFF)
+# Persistent C/C++ Shared Library API (for Python ctypes/NumPy & FFI)
+option(EMBER_BUILD_API "Build shared C/C++ library libember_api for Python/FFI" OFF)
 
 if(EMBER_ENABLE_CUDA)
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -35,6 +37,7 @@ if(EMBER_ENABLE_CUDA)
     CUDA_STANDARD 17
     CUDA_STANDARD_REQUIRED ON
     CUDA_EXTENSIONS OFF
+    POSITION_INDEPENDENT_CODE ON
   )
   # ★ --fmad=false is MANDATORY so GPU IEEE-754 binary64 FP filters match CPU -ffp-contract=off
   target_compile_options(ember_cuda PRIVATE
@@ -142,6 +145,39 @@ if(EMBER_BUILD_TOOL)
         target_compile_options(ember_cuda_tests PRIVATE -Wall -Wextra -ffp-contract=off)
       endif()
       add_test(NAME cuda_unit COMMAND ember_cuda_tests)
+    endif()
+  endif()
+endif()
+
+if(EMBER_BUILD_API)
+  if(MSVC)
+    message(NOTICE "ember: libember_api は POSIX ツール層を共有するため MSVC では未構成。")
+  else()
+    find_package(Threads REQUIRED)
+    add_library(ember_api SHARED src/ember_api/ember_c_api.cpp)
+    target_include_directories(ember_api
+      PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(ember_api PRIVATE ember_core Threads::Threads)
+    target_compile_definitions(ember_api PRIVATE EMBER_API_SHARED=1 EMBER_API_EXPORTS=1)
+    if(EMBER_ENABLE_CUDA)
+      target_link_libraries(ember_api PRIVATE ember_cuda)
+      target_compile_definitions(ember_api PRIVATE EMBER_ENABLE_CUDA=1)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(ember_api PRIVATE -Wall -Wextra -ffp-contract=off)
+    endif()
+
+    if(EMBER_BUILD_TESTS)
+      enable_testing()
+      add_executable(ember_api_tests tests/test_api.cpp)
+      target_include_directories(ember_api_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+      target_link_libraries(ember_api_tests PRIVATE ember_api)
+      if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(ember_api_tests PRIVATE -Wall -Wextra -ffp-contract=off)
+      endif()
+      add_test(NAME api_unit COMMAND ember_api_tests)
     endif()
   endif()
 endif()

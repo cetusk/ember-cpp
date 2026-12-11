@@ -526,6 +526,32 @@ else
   echo "CHECK FAIL: /dev/full が使えない（R7 の対照を実施できない。前提不成立）"
 fi
 
+# ---- 新規 CLI 機能: 反復 CSG (--a-soup / --binary-out)・Binary STL・三角形化 OBJ・多入力 (--mesh / xor) ----
+rc1=$(run --op unite --a "$A" --b "$B" --out "$WORK/step1.esoup" --binary-out --export-obj "$WORK/tri.obj" --triangulate --export-stl "$WORK/out.stl")
+rc2=$(run --op subtract --a-soup "$WORK/step1.esoup" --b "$B" --out "$WORK/step2.soup")
+rc_dry_stl=$(run --op unite --a "$A" --b "$B" --out "$WORK/drystl.soup" --export-stl "$WORK/drystl.stl" --dry-run)
+if check "反復 CSG step1 (--binary-out + --export-stl + --triangulate)" "$rc1" "0" \
+   && check "反復 CSG step2 (--a-soup)" "$rc2" "0" \
+   && check "--dry-run + --export-stl 拒否" "$rc_dry_stl" "1" \
+   && [ -s "$WORK/step1.esoup" ] && [ -s "$WORK/step2.soup" ] \
+   && [ -s "$WORK/tri.obj" ] && [ -s "$WORK/out.stl" ]; then
+  bump "cli_iterated_soup_stl_triangulate"
+else
+  failures=$(( failures + 1 )); echo "CHECK FAIL: 反復 CSG / binary-out / export-stl / triangulate のいずれかが失敗"
+fi
+
+rc_m3=$(run --op unite --mesh "$A" --mesh "$B" --mesh "$B" --out "$WORK/m3.soup")
+rc_xor=$(run --op xor --a "$A" --b "$B" --out "$WORK/xor.soup")
+rc_mbad=$(run --op unite --mesh "$A" --a "$B" --out "$WORK/mbad.soup")
+if check "多入力 --mesh x3" "$rc_m3" "0" \
+   && check "--op xor" "$rc_xor" "0" \
+   && check "--mesh と --a 混在拒否" "$rc_mbad" "1" \
+   && [ -s "$WORK/m3.soup" ] && [ -s "$WORK/xor.soup" ]; then
+  bump "cli_multi_mesh_and_xor"
+else
+  failures=$(( failures + 1 )); echo "CHECK FAIL: 多入力 --mesh / --op xor のいずれかが失敗"
+fi
+
 # ---- 名簿（★ この実行主体が自分で照合する）-------------------------------------
 required=(
   cli_op_unite cli_op_intersect cli_op_subtract
@@ -543,15 +569,16 @@ required=(
   cli_stdout_failed_after_publish cli_stdout_failed_dry_run
   cli_rename_failure_not_published cli_side_output_failed_after_publish
   cli_dry_run_report_failed
+  cli_iterated_soup_stl_triangulate cli_multi_mesh_and_xor
 )
 # ★ 空の連想配列 + set -u は、古い bash（4.4 未満）で unbound variable になる。
 if [ "${#count[@]}" -gt 0 ]; then
   for k in "${!count[@]}"; do printf '%-32s %d\n' "$k" "${count[$k]}"; done
 fi
 # ★ 名簿そのものが縮んでいないこと（名簿を空にすれば無検査で緑になる）
-if [ "${#required[@]}" -lt 37 ]; then
+if [ "${#required[@]}" -lt 39 ]; then
   failures=$(( failures + 1 ))
-  echo "ROSTER FAIL: required の件数 ${#required[@]} < 37"
+  echo "ROSTER FAIL: required の件数 ${#required[@]} < 39"
 fi
 for name in "${required[@]}"; do
   if [ "${count[$name]:-0}" -le 0 ]; then

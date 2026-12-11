@@ -704,8 +704,41 @@ __global__ void k_general_leaf_fragments(DevLeafView v, const std::int32_t* frag
       }
       // Strictly same side -> no intersection (fast exit)
       if (cnt_zero == 0 && (cnt_neg == 0 || cnt_pos == 0)) continue;
-      // Coplanar pair -> delegate entire leaf to exact CPU BSP (guarantees exact t_id > other_id)
+      // Coplanar pair (all vertices of t lie on o's support plane):
+      // Exact separating-axis & containment check against o's convex boundary half-spaces:
+      //   - If some bound j of o has cls(t_verts[i], ob_j) >= 0 for ALL i:
+      //       t and int(o) are 100% disjoint (at most edge/vertex touch) -> no split, no drop!
+      //   - Else if ALL bounds j of o have cls(t_verts[i], ob_j) <= 0 for ALL i:
+      //       t is completely contained in o (t <= o):
+      //         * if orig_id(t) > orig_id(o): t is completely invalidated (drop t, return!)
+      //         * if orig_id(t) < orig_id(o): t wins tie-break and is unsplit -> continue!
+      //   - Otherwise (partial 2D coplanar overlap): delegate leaf to exact CPU BSP.
       if (cnt_zero == ft.bound_count) {
+        const std::uint8_t* obk = v.bound_kind + fo.bound_begin;
+        const std::int32_t* obi = v.bound_index + fo.bound_begin;
+        bool disjoint_2d = false;
+        bool all_inside_o = true;
+        for (int j = 0; j < fo.bound_count; ++j) {
+          bool all_ge0 = true;
+          bool all_le0 = true;
+          for (int i = 0; i < ft.bound_count; ++i) {
+            const int c = dev_classify_any(t_verts[i], obk[j], obi[j], v.supports, v.edges);
+            if (c < 0) all_ge0 = false;
+            if (c > 0) all_le0 = false;
+          }
+          if (all_ge0) {
+            disjoint_2d = true;
+            break;
+          }
+          if (!all_le0) {
+            all_inside_o = false;
+          }
+        }
+        if (disjoint_2d) continue;
+        if (all_inside_o) {
+          if (ft.orig_id > fo.orig_id) return;
+          if (ft.orig_id < fo.orig_id) continue;
+        }
         atomicOr(&leaf_fallback[L], 1);
         return;
       }

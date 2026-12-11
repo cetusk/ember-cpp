@@ -1419,6 +1419,165 @@ inline Fallible<int, CellError> whole_build_frontier(
                                      nullptr, cdiag, fail, stop_depth);
 }
 
+// ★ EMBER §6 反復 CSG（厳密スープ再入力）用:
+//   呼出側が事前構築した一般凸多角形スープ（cw->frag[0..total-1]、cw->bkind/bindex/bref[0..root_bounds-1]、
+//   pools->supports[0..R0-1]、pools->edges[0..E0-1]、root_box、root_ref）を根として、
+//   通常のセル木分割（stop_depth < 0 で全葉収集、stop_depth >= 0 でフロンティア収集）を実行する。
+inline Fallible<int, CellError> whole_build_leaves_preloaded(
+    int faces_a, int total, int root_bounds, const Box& root_box, const DefinedPoint& root_ref,
+    BoolOp op, const CellLimits& limits, const CandidateBudget& budget, PlanePools* pools,
+    BooleanWork* work, CellWork* cw, CellLeafJob* leaves, int leaf_capacity,
+    CellTreePlan* plan_out, CellDiagnostics* cdiag, CellFailure* fail, int stop_depth = -1) {
+  using F = Fallible<int, CellError>;
+  cell_diag_reset(cdiag);
+  cell_failure_reset(fail);
+  cell_tree_plan_reset(plan_out);
+  const auto at_cell = [fail](int depth, int frags) {
+    if (fail != nullptr) { fail->has_cell = true; fail->depth = depth; fail->fragments = frags; }
+  };
+  if (pools == nullptr || work == nullptr || cw == nullptr || leaves == nullptr ||
+      plan_out == nullptr || leaf_capacity < 0)
+    return F::failure(CellError::invalid_input);
+  if (op != BoolOp::unite && op != BoolOp::intersect && op != BoolOp::subtract)
+    return F::failure(CellError::invalid_input);
+  if (!cell_limits_valid(limits)) return F::failure(CellError::invalid_input);
+  if (faces_a < 0 || total < faces_a || total > kBoolArithMaxFaces || root_bounds < 0)
+    return F::failure(CellError::invalid_input);
+  if (pools->supports == nullptr || pools->support_count < 0 ||
+      pools->support_count > pools->support_capacity ||
+      (pools->edge_count > 0 && pools->edges == nullptr) || pools->edge_count < 0 ||
+      pools->edge_count > pools->edge_capacity)
+    return F::failure(CellError::invalid_input);
+  if (cw->frag == nullptr || cw->bkind == nullptr || cw->bindex == nullptr ||
+      cw->bref == nullptr || cw->frames == nullptr || cw->split_vertices == nullptr ||
+      cw->split_signs == nullptr || cw->sel_vertices == nullptr ||
+      cw->split_capacity < 0 || cw->sel_capacity < 0)
+    return F::failure(CellError::invalid_input);
+  if (static_cast<long long>(total) > limits.max_fragments_total) {
+    at_cell(0, total);
+    return F::failure(CellError::limit_fragments);
+  }
+  if (static_cast<long long>(root_bounds) > limits.max_bounds_total) {
+    at_cell(0, total);
+    return F::failure(CellError::limit_bounds);
+  }
+  if (total > cw->frag_capacity || root_bounds > cw->bound_capacity) {
+    at_cell(0, total);
+    return F::failure(CellError::insufficient_capacity);
+  }
+  if (total == 0) {
+    plan_out->total_faces = 0;
+    plan_out->faces_a = faces_a;
+    plan_out->support_count = pools->support_count;
+    plan_out->edge_count = pools->edge_count;
+    plan_out->leaf_count = 0;
+    plan_out->reserve_base = 0;
+    plan_out->permanent_base = 0;
+    return F::success(0);
+  }
+  const int R0 = pools->support_count;
+  if (R0 < 1) return F::failure(CellError::invalid_input);
+  for (int c = 0; c < 3; ++c) {
+    if (root_box.lo[c] >= root_box.hi[c] || root_box.lo[c] < -kCoordLimitV ||
+        root_box.hi[c] > kCoordLimitV)
+      return F::failure(CellError::invalid_input);
+  }
+  for (int k = 0; k < 6; ++k) {
+    if (root_box.face[k] < 0 || root_box.face[k] >= R0)
+      return F::failure(CellError::invalid_input);
+  }
+  for (int k = 0; k < 3; ++k) {
+    if (root_ref.def[k] < 0 || root_ref.def[k] >= R0)
+      return F::failure(CellError::invalid_input);
+  }
+  for (int i = 0; i < total; ++i) {
+    const SoupFace& sf = cw->frag[i];
+    if (sf.support_index < 0 || (sf.support_index & 1) != 0 || sf.support_index + 1 >= R0 ||
+        sf.dw == nullptr || sf.bounds.count < 3 || sf.bounds.kind == nullptr ||
+        sf.bounds.index == nullptr)
+      return F::failure(CellError::invalid_input);
+    const std::ptrdiff_t k_off = sf.bounds.kind - cw->bkind;
+    const std::ptrdiff_t i_off = sf.bounds.index - cw->bindex;
+    if (k_off < 0 || k_off != i_off || k_off > root_bounds ||
+        sf.bounds.count > root_bounds - static_cast<int>(k_off))
+      return F::failure(CellError::invalid_input);
+    const int off = static_cast<int>(k_off);
+    for (int j = 0; j < sf.bounds.count; ++j) {
+      const BoundKind bk = cw->bkind[off + j];
+      const int bi = cw->bindex[off + j];
+      const CutPlaneRef& r = cw->bref[off + j];
+      const int lim = (bk == BoundKind::edge) ? pools->edge_count : R0;
+      if (r.kind != bk || r.index != bi || bi < 0 || bi >= lim || r.index_neg < 0 ||
+          r.index_neg >= lim)
+        return F::failure(CellError::invalid_input);
+    }
+  }
+  const long long slots = 6LL * (static_cast<long long>(limits.max_depth) + 1);
+  work->ws.store.planes = pools->supports;
+  work->ws.store.prefix_count = R0;
+  work->ws.store.used = R0;
+  work->ws.store.capacity = pools->support_capacity;
+  const SupportPlane proto = pools->supports[0];
+  for (long long i = 0; i < slots; ++i) {
+    if (detail_a5g::store_push(&work->ws, proto) < 0) {
+      at_cell(0, total);
+      return F::failure(CellError::insufficient_capacity);
+    }
+  }
+  const int P0 = R0 + static_cast<int>(slots);
+  work->ws.store.prefix_count = P0;
+  pools->support_count = P0;
+  cw->reserve_base = R0;
+  cw->reserve_slots = static_cast<int>(slots);
+  cw->permanent_base = P0;
+
+  if (cdiag != nullptr) {
+    cdiag->fragments_made += total;
+    cdiag->bounds_made += root_bounds;
+  }
+  if (cw->frame_capacity < limits.max_depth + 2) {
+    at_cell(0, total);
+    return F::failure(CellError::insufficient_capacity);
+  }
+  {
+    CellFrame& r = cw->frames[0];
+    r.box = root_box;
+    r.reference = root_ref;
+    for (int i = 0; i < kBoolDim; ++i) r.w_ref[i] = 0;
+    r.frag_begin = 0;
+    r.frag_count = total;
+    r.depth = 0;
+    r.sibling = 0;
+  }
+  int frag_used = total;
+  int bound_used = root_bounds;
+  long long cells_made = 1;
+  long long frags_total = total;
+  long long bounds_total = root_bounds;
+  int leaf_count = 0;
+  int* const saved_fbb = work->face_bound_begin;
+  CutPlaneRef* const saved_fer = work->face_edge_ref;
+  const int saved_bcap = work->bound_capacity;
+
+  Fallible<int, CellError> loop_res = detail_cells::run_cell_loop(
+      faces_a, total, op, BooleanPass::count, /*collect_only=*/true, /*enable_early_out=*/true,
+      stop_depth, InputAssumptions(), limits, budget, proto, pools, work, cw, saved_fbb, saved_fer,
+      saved_bcap, &frag_used, &bound_used, &cells_made, &frags_total, &bounds_total, nullptr,
+      leaves, leaf_capacity, &leaf_count, nullptr, cdiag, fail);
+  if (!loop_res.ok()) return loop_res;
+
+  plan_out->total_faces = total;
+  plan_out->faces_a = faces_a;
+  plan_out->support_count = pools->support_count;
+  plan_out->edge_count = pools->edge_count;
+  plan_out->leaf_count = leaf_count;
+  plan_out->reserve_base = cw->reserve_base;
+  plan_out->permanent_base = cw->permanent_base;
+  plan_out->frag_used = frag_used;
+  plan_out->bound_used = bound_used;
+  return F::success(leaf_count);
+}
+
 // ★ EMBER §4.5.4 並列木分割用: 1 つのフロンティア節点（root_job.is_frontier == true）を
 //   ワーカー専有の local_pools / local_work / local_cw 上で完全に葉まで分割する（無確保・無スレッド）。
 inline Fallible<int, CellError> subtree_build_leaves(

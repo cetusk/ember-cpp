@@ -52,6 +52,9 @@ struct ArenaLimits {
   // ★ Track G: セル木並列（1 パス葉実行）時にメイン側の BSP 作業域（nodes_/bk_/bi_）を
   //   事前確保せずワーカー適応作業域へ委ねる。既定 false で既存 whole_execute 互換を維持。
   bool defer_leaf_bsp = false;
+  // ★ Iterated CSG（厳密スープ再入力）時の追加平面プール予約枠（既定 0 で既存動作完全互換）。
+  int extra_supports = 0;
+  int extra_edges = 0;
 };
 
 // ★★ 注意: ここで一般化したのは【容量の導出】だけである。
@@ -311,6 +314,7 @@ inline bool BooleanArena::create(const ArenaLimits& lim, BooleanArena* out, Aren
   if (out == nullptr) return fail(ArenaError::bad_limits);
   if (lim.max_faces < 1 || lim.max_faces > ember::kBoolArithMaxFaces) return fail(ArenaError::bad_limits);
   if (lim.max_bounds_per_face < 3) return fail(ArenaError::bad_limits);
+  if (lim.extra_supports < 0 || lim.extra_edges < 0) return fail(ArenaError::bad_limits);
   // ★★ セル木を使うなら、面あたりの境界は分割で増える（b <= 3 + D。設計案 §2.2）。
   //   葉の作業域は「葉の面片数の上限 max_leaf_fragments」と「b = 3 + D」で決まる
   //   （★ 葉閾値 L ではない。L は分割するかどうかの判断にだけ使う）。
@@ -334,7 +338,9 @@ inline bool BooleanArena::create(const ArenaLimits& lim, BooleanArena* out, Aren
     if (lim.max_leaf_fragments > lim.max_faces) return fail(ArenaError::bad_limits);
     with_cells = true;
     f_for_sizes = lim.max_leaf_fragments;
-    b_for_sizes = 3 + lim.max_depth;
+    if (lim.max_bounds_per_face > std::numeric_limits<int>::max() - lim.max_depth)
+      return fail(ArenaError::too_large);
+    b_for_sizes = lim.max_bounds_per_face + lim.max_depth;
   }
   DerivedSizes sz;
   if (!derive_sizes_general(f_for_sizes, b_for_sizes, &sz)) {
@@ -362,15 +368,15 @@ inline bool BooleanArena::create(const ArenaLimits& lim, BooleanArena* out, Aren
     //   機械的に b 倍しない（セル木・予約域の段で作り直す。設計案 §2.2）。
     // ★★ セル木を使うなら supports = 2F + 6 + 6(D+1) + 2·S_max + kAuxReserve（§2.2）。
     //   ★ S_max は緩い上界として N − 1 を使う（★ 「葉が N 個だから」ではない）。
-    long long sup_need = 2LL * lf + 6 + kAuxReserve;
+    long long sup_need = 2LL * lf + 6 + static_cast<long long>(lim.extra_supports) + kAuxReserve;
     if (with_cells) {
       const long long reserve = 6LL * (static_cast<long long>(lim.max_depth) + 1);
-      perm_base_ll = 2LL * lf + 6 + reserve;
+      perm_base_ll = 2LL * lf + 6 + static_cast<long long>(lim.extra_supports) + reserve;
       perm_slots_ll = 2LL * (static_cast<long long>(lim.max_cells) - 1);
       sup_need = perm_base_ll + perm_slots_ll + kAuxReserve;
     }
     if (sup_need > 0x7fffffffLL) return fail(ArenaError::too_large);
-    const long long edg_need = 6LL * lf;
+    const long long edg_need = 6LL * lf + static_cast<long long>(lim.extra_edges);
     const long long fdw_need = 2LL * lf;
     if (edg_need > 0x7fffffffLL || fdw_need > 0x7fffffffLL) return fail(ArenaError::too_large);
     out->sup_.assign(static_cast<std::size_t>(sup_need), sproto);

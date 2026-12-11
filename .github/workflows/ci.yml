@@ -1,0 +1,64 @@
+name: CI (Build, CTest & Paper Stress Suite)
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  linux-cpu:
+    name: Linux Release + CTest + Repro Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libgmp-dev
+
+      - name: Configure & Build (CPU + API, -Wall -Wextra -ffp-contract=off)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DEMBER_BUILD_TOOL=ON -DEMBER_BUILD_API=ON -DEMBER_ENABLE_CUDA=OFF
+          cmake --build build -j 2>&1 | tee build.log
+          if grep -qi "warning:" build.log; then
+            echo "Compiler warnings detected!"
+            exit 1
+          fi
+
+      - name: Run CTest
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Run Paper Stress Reproduction Script (Fig. 23-25)
+        run: python3 scripts/repro_paper_cases.py --bin ./build/ember_bool --threads 2
+
+      - name: Run Python Binding Smoke Test
+        run: |
+          python3 -m pip install --quiet numpy
+          PYTHONPATH=python EMBER_API_LIB=./build/libember_api.so python3 -c "
+          import numpy as np, ember_py
+          v = np.array([[0,0,0],[2,0,0],[2,2,0],[0,2,0],[0,0,2],[2,0,2],[2,2,2],[0,2,2]], dtype=np.float64)
+          t = np.array([[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[2,3,7],[2,7,6],[0,4,7],[0,7,3],[1,2,6],[1,6,5]], dtype=np.int32)
+          with ember_py.Session(use_gpu=False, threads=2) as s:
+              r = s.boolean(v, t, v + np.array([1.0, 0.0, 0.0]), t, op='unite', want_esoup=True)
+              assert r.tris.shape[0] >= 12 and r.esoup is not None
+          print('ember_py CI smoke PASS:', r.tris.shape[0], 'tris')
+          "
+
+  windows-msvc-smoke:
+    name: Windows MSVC Core Smoke
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure & Build Smoke
+        run: |
+          cmake -S . -B build -DEMBER_BUILD_TESTS=ON -DEMBER_BUILD_TOOL=OFF -DEMBER_ENABLE_CUDA=OFF
+          cmake --build build --config Release --target ember_a0_smoke
+
+      - name: Run MSVC Smoke Test
+        run: ctest --test-dir build -C Release --output-on-failure -R a0_smoke

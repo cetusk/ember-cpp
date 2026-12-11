@@ -152,6 +152,7 @@ class EdgePlane {
   EdgeOffset d_;
   int axis_;
   friend class TrianglePlanes;
+  friend struct Entry;
   // E2: 検査済みの辺平面の全係数を反転する（同幅・零軸を保つ）
   friend EdgePlane negate_plane(const EdgePlane&);
   friend Fallible<TrianglePlanes, PlaneFromPointsError> triangle_planes_from_points(
@@ -272,6 +273,29 @@ struct Entry {
     if (!try_narrow(nx, &a) || !try_narrow(ny, &b) || !try_narrow(nz, &c) || !try_narrow(d, &dd))
       return F::failure(PlaneEntryError::out_of_range);
     return F::success(SupportPlane(a, b, c, dd));
+  }
+
+  // E3: 厳密スープ再入力・GPU パック復元用の検査つき EdgePlane 入口。
+  // 契約: axis in {0,1,2}、|n_i| <= 2V、|d| <= 4V^2、axis 成分 == 0、非零法線。
+  static Fallible<EdgePlane, PlaneEntryError> make_edge_plane(std::int64_t a, std::int64_t b,
+                                                              std::int64_t c, std::int64_t d,
+                                                              int axis) {
+    using F = Fallible<EdgePlane, PlaneEntryError>;
+    if (axis < 0 || axis > 2) return F::failure(PlaneEntryError::out_of_range);
+    constexpr std::int64_t kEdgeNMax = 2 * kCoordLimitV;
+    constexpr std::int64_t kEdgeDMax = 4 * kCoordLimitV * kCoordLimitV;
+    if (a < -kEdgeNMax || a > kEdgeNMax || b < -kEdgeNMax || b > kEdgeNMax ||
+        c < -kEdgeNMax || c > kEdgeNMax || d < -kEdgeDMax || d > kEdgeDMax)
+      return F::failure(PlaneEntryError::out_of_range);
+    if ((axis == 0 && a != 0) || (axis == 1 && b != 0) || (axis == 2 && c != 0))
+      return F::failure(PlaneEntryError::out_of_range);
+    if (a == 0 && b == 0 && c == 0) return F::failure(PlaneEntryError::degenerate_plane);
+    EdgeNormalComp ea, eb, ec;
+    EdgeOffset ed;
+    if (!EdgeNormalComp::try_from_i64(a, ea) || !EdgeNormalComp::try_from_i64(b, eb) ||
+        !EdgeNormalComp::try_from_i64(c, ec) || !EdgeOffset::try_from_i64(d, ed))
+      return F::failure(PlaneEntryError::out_of_range);
+    return F::success(EdgePlane(ea, eb, ec, ed, axis));
   }
 };
 

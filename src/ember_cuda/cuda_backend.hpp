@@ -52,8 +52,9 @@ struct CudaLeafBatchOutput {
   std::vector<std::int32_t> bound_index;
 };
 
-// Device query
+// Device query & eager context warmup
 bool cuda_is_available();
+bool cuda_warmup();
 std::string cuda_get_device_name();
 
 // Kernel 1: Exact GPU triangle plane + AABB builder (bit-identical to CPU triangle_planes_from_points)
