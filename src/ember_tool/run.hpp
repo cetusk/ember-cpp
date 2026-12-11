@@ -27,7 +27,9 @@
 #include "ember_tool/fp_guard.hpp"
 #include "ember_tool/mesh_io.hpp"
 #include "ember_tool/quantize.hpp"
+#if !defined(_WIN32)
 #include "ember_tool/save.hpp"
+#endif
 #include "ember_tool/soup_io.hpp"
 #include "ember_tool/status.hpp"
 #ifdef EMBER_ENABLE_CUDA
