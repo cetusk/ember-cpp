@@ -552,6 +552,97 @@ else
   failures=$(( failures + 1 )); echo "CHECK FAIL: 多入力 --mesh / --op xor のいずれかが失敗"
 fi
 
+# ---- EMBER §6 厳密スープ再入力 詳細番人（--a-soup / --b-soup / 並列決定性 / 変換不一致 / dry-run）----
+cat > "$WORK/box_c.obj" <<'EOF'
+v 0.2 0.2 0.2
+v 1.2 0.2 0.2
+v 1.2 1.2 0.2
+v 0.2 1.2 0.2
+v 0.2 0.2 1.2
+v 1.2 0.2 1.2
+v 1.2 1.2 1.2
+v 0.2 1.2 1.2
+f 1 3 2
+f 1 4 3
+f 5 6 7
+f 5 7 8
+f 1 2 6
+f 1 6 5
+f 3 4 8
+f 3 8 7
+f 1 5 8
+f 1 8 4
+f 2 3 7
+f 2 7 6
+EOF
+
+# Step 1: OBJ + OBJ (explicit transform) -> s_step1.soup
+rc=$(run --op unite --a "$A" --b "$WORK/box_c.obj" --out "$WORK/s_step1.soup" \
+         --quantize-scale 1000 --quantize-origin 0 0 0)
+if check "soup step1 exit" "$rc" "0"; then
+  # Step 2: --a-soup + --b (inherits transform) -> s_step2.soup
+  rc=$(run --op subtract --a-soup "$WORK/s_step1.soup" --b "$B" --out "$WORK/s_step2.soup" \
+           --export-obj "$WORK/s_step2.obj")
+  if check "soup step2 (--a-soup + --b) exit" "$rc" "0"; then
+    # Step 3: --a + --b-soup (explicit matching transform) -> s_step3.soup
+    rc=$(run --op unite --a "$A" --b-soup "$WORK/s_step2.soup" --out "$WORK/s_step3.soup" \
+             --quantize-scale 1000 --quantize-origin 0 0 0)
+    if check "soup step3 (--a + --b-soup) exit" "$rc" "0" && [ -s "$WORK/s_step3.soup" ] && [ -s "$WORK/s_step2.obj" ]; then
+      bump "cli_soup_reinput_iterated"
+    else
+      failures=$(( failures + 1 )); echo "CHECK FAIL: soup iterated CSG failed"
+    fi
+  fi
+fi
+
+# Soup + Soup
+rc=$(run --op intersect --a-soup "$WORK/s_step1.soup" --b-soup "$WORK/s_step2.soup" --out "$WORK/both_soup.soup")
+if check "soup+soup exit" "$rc" "0" && [ -s "$WORK/both_soup.soup" ]; then
+  bump "cli_soup_both_inputs"
+else
+  failures=$(( failures + 1 )); echo "CHECK FAIL: --a-soup + --b-soup failed"
+fi
+
+# Parallel cell-tree bit-identity with soup input
+rc1=$(run --op subtract --a-soup "$WORK/s_step1.soup" --b "$WORK/box_c.obj" \
+          --leaf-threshold 8 --threads 1 --out "$WORK/soup_p1.soup")
+rc2=$(run --op subtract --a-soup "$WORK/s_step1.soup" --b "$WORK/box_c.obj" \
+          --leaf-threshold 8 --threads 2 --out "$WORK/soup_p2.soup")
+if check "soup parallel t=1" "$rc1" "0" && check "soup parallel t=2" "$rc2" "0"; then
+  if cmp -s "$WORK/soup_p1.soup" "$WORK/soup_p2.soup"; then
+    bump "cli_soup_parallel_deterministic"
+  else
+    failures=$(( failures + 1 )); echo "CHECK FAIL: soup t=1 and t=2 differ"
+  fi
+fi
+
+# Mutual exclusion & corrupt soup
+rc_ma=$(run --op unite --a "$A" --a-soup "$WORK/s_step1.soup" --b "$B" --out "$WORK/bad_ma.soup")
+rc_mb=$(run --op unite --a "$A" --b "$B" --b-soup "$WORK/s_step1.soup" --out "$WORK/bad_mb.soup")
+printf 'not-a-soup\n' > "$WORK/corrupt.soup"
+rc_cor=$(run --op unite --a-soup "$WORK/corrupt.soup" --b "$B" --out "$WORK/bad_cor.soup")
+if check "mutual excl a" "$rc_ma" "1" && check "mutual excl b" "$rc_mb" "1" && check "corrupt soup" "$rc_cor" "2"; then
+  bump "cli_soup_bad_args"
+fi
+
+# Transform mismatch (soup+soup and soup+explicit)
+rc_s2=$(run --op unite --a "$A" --b "$B" --out "$WORK/other_scale.soup" \
+            --quantize-scale 2000 --quantize-origin 0 0 0)
+rc_mm1=$(run --op unite --a-soup "$WORK/s_step1.soup" --b-soup "$WORK/other_scale.soup" --out "$WORK/mm1.soup")
+rc_mm2=$(run --op unite --a-soup "$WORK/s_step1.soup" --b "$B" --out "$WORK/mm2.soup" \
+             --quantize-scale 2000 --quantize-origin 0 0 0)
+if check "other_scale build" "$rc_s2" "0" && check "soup+soup mismatch" "$rc_mm1" "3" && check "soup+explicit mismatch" "$rc_mm2" "3"; then
+  bump "cli_soup_transform_mismatch"
+fi
+
+# Soup dry-run writes nothing
+rc_dr=$(run --op unite --a-soup "$WORK/s_step1.soup" --b "$B" --out "$WORK/soup_never.soup" --dry-run)
+if check "soup dry-run exit" "$rc_dr" "0" && [ ! -e "$WORK/soup_never.soup" ]; then
+  bump "cli_soup_dry_run"
+else
+  failures=$(( failures + 1 )); echo "CHECK FAIL: soup dry-run wrote output"
+fi
+
 # ---- 名簿（★ この実行主体が自分で照合する）-------------------------------------
 required=(
   cli_op_unite cli_op_intersect cli_op_subtract
@@ -570,15 +661,17 @@ required=(
   cli_rename_failure_not_published cli_side_output_failed_after_publish
   cli_dry_run_report_failed
   cli_iterated_soup_stl_triangulate cli_multi_mesh_and_xor
+  cli_soup_reinput_iterated cli_soup_both_inputs cli_soup_parallel_deterministic
+  cli_soup_bad_args cli_soup_transform_mismatch cli_soup_dry_run
 )
 # ★ 空の連想配列 + set -u は、古い bash（4.4 未満）で unbound variable になる。
 if [ "${#count[@]}" -gt 0 ]; then
   for k in "${!count[@]}"; do printf '%-32s %d\n' "$k" "${count[$k]}"; done
 fi
 # ★ 名簿そのものが縮んでいないこと（名簿を空にすれば無検査で緑になる）
-if [ "${#required[@]}" -lt 39 ]; then
+if [ "${#required[@]}" -lt 45 ]; then
   failures=$(( failures + 1 ))
-  echo "ROSTER FAIL: required の件数 ${#required[@]} < 39"
+  echo "ROSTER FAIL: required の件数 ${#required[@]} < 45"
 fi
 for name in "${required[@]}"; do
   if [ "${count[$name]:-0}" -le 0 ]; then

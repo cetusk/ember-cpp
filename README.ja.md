@@ -1,4 +1,4 @@
-# ember-cpp
+# EMBER++
 
 [English](README.md) | [日本語](README.ja.md)
 
@@ -28,9 +28,9 @@
 | **EMBER §5.4 論文難例**（`Fig. 23a–e`、`Fig. 24` 10×10 / 20×20 梁、`Fig. 25a/25b` 20 重共平面立方体） | **27 / 27 演算 GMP PASS**、`t1 == t2` SHA-256 完全一致 |
 | **大規模曲面メッシュ**（`L1`–`L6`、1,024〜5,120 面、測地線球・種数 1 トーラス） | **18 / 18 演算 GMP PASS**、Track G 比で最大 **13.2×**（1t）/ **16.3×**（2t）高速化 |
 | **EMBER Fig. 17 相当 Ablation**（1t、Early-Out / 純整数 AABB / 多軸 / NSI+NNC） | 各 §4.5 最適化の定性的寄与を実測確認 |
-| **Thingi10K 実 CAD 閉曲面スイープ**（閉多様体 25 ペア＝**75 一般 PWN 演算**、最大 28.4K 面・次数 128、外部取得評価のみ） | **25 / 25 ペア（75 / 75 演算）100% PASS**・**CPU 対 GPU 体積差 0 件**（23/25 で `0.00e+00`）、**24/25 ペアで GPU+12T が 12T CPU より高速**（`auto_leaf_threshold=True`、GPU ヒット 64.92%） |
+| **Thingi10K `benchmark-cases.json` ＋実 CAD 閉曲面スイープ**（論文 10 ペア＋閉多様体 25 ペア、外部取得評価のみ） | **`benchmark-cases.json` 全 10 / 10 ペア（30 / 30 演算）GMP PASS**（Pair `#5` は `L=320, D=20`・誤出力 0 件）＋**25 / 25 ペア（75 / 75 一般 PWN 演算）PASS**・**CPU 対 GPU 体積差 0 件**（23/25 で `0.00e+00`）、**24/25 ペアで GPU+12T が 12T CPU より高速**（`auto_leaf_threshold=True`、GPU ヒット 64.92%） |
 | **EMBER §6 Iterated CSG & 多入力 WNV GPU（`dim = 2..8`）**（5 段 `--a-soup` GPU 対 6 メッシュ `--mesh` GPU・4/6 トーラス `unite`/`subtract`/`xor`） | **独立 GMP `vol6_diff=0`**；多入力 GPU **86.3%–91.1% 葉ヒット**、6 トーラス 6K で GPU **790 ms 対 CPU12 854 ms**（`|vol_diff| <= 1.4e-14`） |
-| **強スケーリング（EMBER Fig. 18）＆ 200K 常駐セッション高速化**（`Torus_50K`–`200K`、NVIDIA L4 + 12 vCPU / 6 物理コア） | **200K `NNC(n=1)` 2,590 → 1,143 ms（2.27×）**・**200K `PWN(n=0)` 3,030 → 1,483 ms（2.04×、12T CPU 比 1.56× 高速）**；CPU 強スケーリング **4.38×**（1T→12T）；`t1 == t12` SHA-256 完全一致 |
+| **強スケーリング（EMBER Fig. 18）＆ 200K 常駐セッション高速化**（`Fig24_20x20`・`Torus_50K`–`200K`、NVIDIA L4 + 12 vCPU / 6 物理コア） | **200K `NNC(n=1)` 2,590 → 1,143 ms（2.27×）**・**200K `PWN(n=0)` 3,030 → 1,483 ms（2.04×、12T CPU 比 1.56× 高速）**；CPU 強スケーリング **`Fig24_20x20` 5.44×（6c）/ 5.85×（12t）**・`Torus_100K/200K` **4.39× / 4.38×**；`t1 == t12` SHA-256 完全一致 |
 | **適応的高次数極対応（`--auto-leaf-threshold`）**（256 面/極コーン × 箱、`unite`/`intersect`/`subtract`/`xor`） | 既定は安全停止（`exit=5`）、`--auto-leaf-threshold` で CPU/GPU とも **4/4 演算 PASS**（`|diff| = 0.00e+00`、包除誤差 `1.3e-9` / `3.6e-15`）＋ Stage-2 / `PlaneStore` 使用量レポート出力 |
 | **単体・CLI・CUDA・API・Windows DLL・変異試験** | **CTest 6/6（CPU+API）**・**7/7（CUDA+API）** PASS（警告 0 件、Linux GCC ＋ **Windows MSVC `ember_api.dll` + `api_unit`** CI）、**24 / 24** 変異検出 |
 

@@ -1,4 +1,4 @@
-# ember-cpp
+# EMBER++
 
 [English](README.md) | [日本語](README.ja.md)
 
@@ -28,9 +28,9 @@ All exactness checks below were verified against an **independent GMP rational o
 | **EMBER §5.4 Stress Cases** (`Fig. 23a–e`, `Fig. 24` 10×10 & 20×20 beams, `Fig. 25a/25b` 20 coplanar cubes) | **27 / 27 ops GMP PASS**, `t1 == t2` SHA-256 deterministic |
 | **Large-Scale Curved Meshes** (`L1`–`L6`, 1,024–5,120 tris, geodesic spheres & genus-1 tori) | **18 / 18 ops GMP PASS**, up to **13.2×** (1t) / **16.3×** (2t) speedup vs Track G |
 | **EMBER Fig. 17 Ablation** (1t, Early-Out / Pure-Int AABB / Multi-Axis / NSI+NNC) | Confirmed qualitative contribution of each §4.5 optimization |
-| **Thingi10K Real-CAD Sweep** (25 closed-orientable pairs = **75 general-PWN ops**, up to 28.4K tris & 128 valence, externally fetched on L4) | **25 / 25 pairs (75 / 75 ops) PASS**, **0 CPU-vs-GPU volume mismatches** (`0.00e+00` on 23/25), **GPU+12T beats 12T CPU on 24/25 pairs** (`auto_leaf_threshold=True`, 64.92% GPU hit) |
+| **Thingi10K `benchmark-cases.json` + Real-CAD Sweep** (10 sampled `benchmark-cases.json` pairs + 25 closed-orientable pairs, externally fetched) | **`benchmark-cases.json` 10 / 10 pairs (30 / 30 ops) GMP PASS** (Pair `#5` at `L=320, D=20`, 0 wrong outputs) + **25 / 25 pairs (75 / 75 general-PWN ops) PASS**, **0 CPU-vs-GPU volume mismatches** (`0.00e+00` on 23/25), **GPU+12T beats 12T CPU on 24/25 pairs** (`auto_leaf_threshold=True`, 64.92% GPU hit) |
 | **EMBER §6 Iterated CSG & Multi-Input WNV GPU (`dim = 2..8`)** (5-step `--a-soup` GPU vs 6-mesh `--mesh` GPU; 4-Tori & 6-Tori `unite`/`subtract`/`xor`) | **Exact GMP `vol6_diff=0`**; multi-input GPU **86.3%–91.1% leaf hit**, 6-Tori 6K GPU **790 ms vs 854 ms CPU12** (`|vol_diff| <= 1.4e-14`) |
-| **Strong Scaling (EMBER Fig. 18) & 200K Warm-Session Optimization** (`Torus_50K`–`200K`, NVIDIA L4 + 12 vCPU / 6 physical cores) | **200K `NNC(n=1)` 2,590 → 1,143 ms (2.27×)**; **200K `PWN(n=0)` 3,030 → 1,483 ms (2.04×, 1.56× faster than 12T CPU)**; CPU strong scaling **4.38×** (1T → 12T); `t1 == t12` SHA-256 bit-identical |
+| **Strong Scaling (EMBER Fig. 18) & 200K Warm-Session Optimization** (`Fig24_20x20` & `Torus_50K`–`200K`, NVIDIA L4 + 12 vCPU / 6 physical cores) | **200K `NNC(n=1)` 2,590 → 1,143 ms (2.27×)**; **200K `PWN(n=0)` 3,030 → 1,483 ms (2.04×, 1.56× faster than 12T CPU)**; CPU strong scaling **`Fig24_20x20` 5.44× (6c) / 5.85× (12t)**, `Torus_100K/200K` **4.39× / 4.38×**; `t1 == t12` SHA-256 bit-identical |
 | **Adaptive High-Valence Pole Handling (`--auto-leaf-threshold`)** (256-valence cone × box, `unite`/`intersect`/`subtract`/`xor`) | Strict default fails closed (`exit=5`); `--auto-leaf-threshold` **4/4 ops PASS** on CPU & GPU (`|diff| = 0.00e+00`, IE `1.3e-9` / `3.6e-15`) + Stage-2 / `PlaneStore` watermark report |
 | **Unit, CLI, CUDA, API, Windows DLL & Mutation Tests** | **CTest 6/6 (CPU+API)** & **7/7 (CUDA+API)** PASS (0 warnings, Linux GCC + **Windows MSVC `ember_api.dll` + `api_unit`** CI), **24 / 24** mutations detected |
 

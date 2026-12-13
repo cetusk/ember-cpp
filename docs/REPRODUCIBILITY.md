@@ -1,6 +1,6 @@
 # Paper Reproducibility Evidence
 
-This document records the empirical verification of `ember-cpp` against the reference papers:
+This document records the empirical verification of **EMBER++** (`ember-cpp`) against the reference papers:
 
 - P. Trettner, J. Nehring-Wirxel, and L. Kobbelt, *"EMBER: Exact Mesh Booleans via Efficient & Robust Local Arrangements"*, ACM Trans. Graph. 41(4), Article 39, July 2022.
 - J. Nehring-Wirxel, P. Trettner, and L. Kobbelt, *"Fast Exact Booleans for Iterated CSG using Octree-Embedded BSPs"*, CAD 135, 2021.
@@ -19,7 +19,7 @@ All test outputs below were verified with an **independent GMP rational oracle**
 | **Mutation Suite** | Track A (`M1`–`M17`) + Track B (`B1`–`B7`) | **24 / 24 mutations detected** | — |
 | **EMBER §5.4 Stress Suite** (`Fig. 23a–e`, `Fig. 24` 10×10 & 20×20 beams, `Fig. 25a/25b` 20 coplanar cubes) | 9 cases × 3 ops = **27 / 27 ops** | **27 / 27 GMP PASS** (`geom=1, U+I==A+B:1, S+I==A:1`) | `t1 == t2` SHA-256 identical |
 | **Large-Scale Curved Suite** (`L1`–`L6`: 1,024–5,120 tris, geodesic spheres, genus-1 tori, UV pole) | 6 cases × 3 ops = **18 / 18 ops** | **18 / 18 GMP PASS** | `t1 == t2 == NSI+NNC` SHA-256 identical |
-| **Thingi10K Real-CAD Sweeps** (externally fetched into `/tmp/`, deleted after evaluation) | (a) 10 `benchmark-cases.json` pairs; (b) **25 closed-orientable pairs = 75 general-PWN ops** (up to 28.4K tris, valence 128) | (a) 5 pairs 15/15 GMP PASS; (b) **25 / 25 pairs (75 / 75 ops) PASS**, **0 CPU-vs-GPU volume mismatches** (`auto_leaf_threshold=True`, GPU wins 24/25 pairs) | `t1 == t12` SHA-256 identical |
+| **Thingi10K Real-CAD Sweeps** (externally fetched into `/tmp/`, deleted after evaluation) | (a) 10 `benchmark-cases.json` pairs; (b) **25 closed-orientable pairs = 75 general-PWN ops** (up to 28.4K tris, valence 128) | (a) **10 / 10 pairs (30 / 30 ops) GMP PASS**; (b) **25 / 25 pairs (75 / 75 ops) PASS**, **0 CPU-vs-GPU volume mismatches** (`auto_leaf_threshold=True`, GPU wins 24/25 pairs) | `t1 == t12` SHA-256 identical |
 | **EMBER §6 Iterated CSG & Multi-Input WNV GPU (`dim = 2..8`)** | 5-step `--a-soup` GPU vs 6-mesh `--mesh` GPU; 4-Tori & 6-Tori `unite`/`subtract`/`xor` | **Exact GMP `vol6_diff=0`**; multi-input GPU **86.3%–91.1% leaf hit**, 6-Tori 6K **790 ms GPU vs 854 ms CPU12** (`|vol_diff| <= 1.4e-14`) | Exact |
 | **Stage 4 Host Acceleration, Fig. 18 Scaling & Adaptive Poles** (`NVIDIA L4 sm_89` + 12 vCPU) | 50K–200K warm-session (`NNC` & `PWN`), 1T–12T strong scaling, 256-valence cone (`U/I/S/XOR`) | **200K `NNC` 2.27× faster**, **200K `PWN` 2.04× faster (1.56× vs 12T CPU)**, **4.38× CPU strong scaling**; 256-cone **4/4 ops `|diff|=0.00e+00`** | `t1 == t12` bit-identical (`np.array_equal=True`) |
 
@@ -71,7 +71,11 @@ Using exact `id_a`, `id_b`, `transform_a`, and `transform_b` entries from EMBER'
 | `#15` | `113866 × 462514` | 3,026 | `L=48, D=20` | **3/3 PASS** | 2.34–2.82 s | 12,098 / 4,978 / 9,152 | 34.4 MiB | **PASS** |
 | `#12` | `240294 × 1207664` | 5,688 | `L=48, D=20` | **3/3 PASS** | 2.14–2.70 s | 14,022 / 4,386 / 8,421 | 56.6 MiB | **PASS** |
 | `#24` | `611676 × 110203` | 6,302 | `L=48, D=20` | **3/3 PASS** | 0.21–0.48 s | 15,979 / 121 / 7,680 | 65.1 MiB | **PASS** |
-| `#21`, `#1`, `#22`, `#5`, `#6` | 4.6K–18.9K tris | 4,582–18,886 | `L=48, D=20` | I/S pass on 4 pairs; U hits high-valence pole (`57–67` tris/vtx) → `exit=capacity` | 0.60–9.21 s | up to 37,879 | 121–165 MiB | Fail-closed (0 wrong outputs) |
+| `#6` | `37883 × 94888` | 4,582 | `L=80, D=20` | **3/3 PASS** | 0.90–1.05 s | 15,466 / 3,724 / 16,170 | — | **PASS** |
+| `#21` | `636813 × 736124` | 12,642 | `L=80, D=20` | **3/3 PASS** | 4.74–6.95 s | 49,288 / 16,249 / 31,008 | — | **PASS** |
+| `#22` | `1036658 × 93545` | 13,128 | `L=80, D=20` | **3/3 PASS** | 2.00–2.86 s | 24,106 / 18,943 / 23,901 | — | **PASS** |
+| `#1` | `80604 × 500107` | 12,696 | `L=80, D=20` | **3/3 PASS** | 3.25–4.67 s | 42,306 / 15,346 / 20,555 | — | **PASS** |
+| `#5` | `472148 × 497513` | 18,886 | `L=320, D=20` | **3/3 PASS** (`t1 == t2` SHA-256 identical) | 0.49–0.72 s | 27,972 / 313 / 15,936 | — | **PASS** |
 
 ---
 
@@ -137,6 +141,7 @@ All Stage 4 measurements were captured on the same **NVIDIA L4 (`sm_89`, 22.0 GB
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `Torus_100K` | 3,501.4 ms | 1,942.4 ms (1.80×) | 1,094.7 ms (3.20×) | **798.1 ms (4.39×)** | 803.1 ms (4.36×) | **4.39×** | `t1 == t12` SHA-256 |
 | `Torus_200K` | 5,260.7 ms | 2,942.6 ms (1.79×) | 1,702.9 ms (3.09×) | 1,246.1 ms (4.22×) | **1,201.4 ms (4.38×)** | **4.38×** | `np.array_equal=True` |
+| `Fig24_20x20` (CLI `unite`, 400 beams) | 3,548.7 ms | 1,827.1 ms (1.94×) | 943.3 ms (3.76×) | 617.4 ms (5.75×; 6T: **652.4 ms / 5.44×**) | **607.0 ms (5.85×)** | **5.85×** | `t1..t12` SHA-256 `64dd05070eb4` |
 
 *Multi-Input General WNV CUDA Backend (`dim = 2..8`, `cuda_run_multi_leaf_batch`):*
 - 4-Tori and 6-Tori (`unite`, `subtract`, `xor`): **86.3%–91.1% GPU leaf hit rate**, `|vol_diff| <= 1.4e-14`; 6-Tori 6K GPU **790 ms vs 854 ms CPU12**.
